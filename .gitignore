@@ -1,0 +1,35 @@
+# Python & окружение
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+
+# Сборка и тяжёлые бинари (ffmpeg, libmpv)
+build/
+dist/
+lib/
+*.exe
+*.msi
+*.zip
+
+# Локальные бэкапы, конфиги, граф, скриншоты и агентские файлы
+.backups/
+.agents/
+graphify-out/
+config/
+screenshots/
+silven-ffmpeg.cmd
+
+# Тесты и внутренние документы (не пушить в релизный репо)
+tests/
+test-pack/
+docs/
+AGENTS.md
+pytest.ini
+pyrightconfig.json
+run_tests.bat
+run_tests_fast.bat
+.pytest_cache/
+pytest-of-*/
+tmp*/
+silven-test-settings-*/

@@ -1,0 +1,1501 @@
+"""Редактор слоёв, кисть, палитра, пипетка, ластик, свободный поворот и обрезка для режима фото."""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform
+from PySide6.QtWidgets import (
+    QBoxLayout,
+    QColorDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QSlider,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import theme
+
+BRUSH_PALETTE = (
+    "#ffffff",
+    "#1c1c1e",
+    "#ff453a",
+    "#ff9f0a",
+    "#ffd60a",
+    "#30d158",
+    "#64d2ff",
+    "#0a84ff",
+    "#6e7bf2",
+    "#bf5af2",
+    "#ff375f",
+)
+
+
+def _rotate_point(pt: QPointF, center: QPointF, degrees: float) -> QPointF:
+    if abs(degrees) < 1e-6:
+        return pt
+    rad = math.radians(degrees)
+    c, s = math.cos(rad), math.sin(rad)
+    dx, dy = pt.x() - center.x(), pt.y() - center.y()
+    return QPointF(center.x() + dx * c - dy * s, center.y() + dx * s + dy * c)
+
+
+def _make_tool_icon(kind: str, color: str = theme.TEXT) -> QIcon:
+    """Чёткие векторные 16×16 иконки в едином стиле вместо неоднозначных глифов шрифта."""
+    pm = QPixmap(32, 32)
+    pm.setDevicePixelRatio(2.0)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    col = QColor(color)
+    pen = QPen(col, 1.45, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+
+    if kind == "pan":
+        # Стильная ладошка / рука для панорамирования холста
+        path = QPainterPath()
+        path.moveTo(4.0, 9.5)
+        path.lineTo(4.0, 5.2)
+        path.moveTo(6.5, 8.2)
+        path.lineTo(6.5, 3.0)
+        path.moveTo(9.0, 8.2)
+        path.lineTo(9.0, 2.5)
+        path.moveTo(11.5, 8.8)
+        path.lineTo(11.5, 4.2)
+        p.drawPath(path)
+        palm = QPainterPath()
+        palm.moveTo(3.8, 9.0)
+        palm.lineTo(2.4, 7.6)
+        palm.quadTo(1.7, 8.4, 2.7, 9.8)
+        palm.lineTo(5.0, 13.0)
+        palm.quadTo(6.2, 14.2, 8.5, 14.2)
+        palm.quadTo(11.8, 14.2, 12.2, 10.6)
+        palm.lineTo(12.2, 8.5)
+        p.drawPath(palm)
+    elif kind == "move":
+        # 4-сторонняя стрелка перемещения слоя
+        p.drawLine(QPointF(8.0, 2.2), QPointF(8.0, 13.8))
+        p.drawLine(QPointF(2.2, 8.0), QPointF(13.8, 8.0))
+        for pts in (
+            ((6.1, 4.1), (8.0, 2.0), (9.9, 4.1)),
+            ((6.1, 11.9), (8.0, 14.0), (9.9, 11.9)),
+            ((4.1, 6.1), (2.0, 8.0), (4.1, 9.9)),
+            ((11.9, 6.1), (14.0, 8.0), (11.9, 9.9)),
+        ):
+            path = QPainterPath()
+            path.moveTo(*pts[0])
+            path.lineTo(*pts[1])
+            path.lineTo(*pts[2])
+            p.drawPath(path)
+    elif kind == "brush":
+        # Диагональная кисточка
+        p.drawLine(QPointF(5.5, 10.5), QPointF(13.0, 3.0))
+        p.drawLine(QPointF(6.8, 11.8), QPointF(14.0, 4.6))
+        tip = QPainterPath()
+        tip.moveTo(5.4, 10.4)
+        tip.quadTo(3.4, 10.8, 2.4, 13.4)
+        tip.quadTo(5.2, 13.2, 6.8, 11.8)
+        tip.closeSubpath()
+        p.setBrush(col)
+        p.drawPath(tip)
+    elif kind == "eraser":
+        # Широкий двухсекционный брусок-ластик (резко отличается от кисти и пипетки)
+        p.save()
+        p.translate(8.0, 8.2)
+        p.rotate(-35.0)
+        top_half = QRectF(-3.6, -5.2, 7.2, 5.2)
+        bot_half = QRectF(-3.6, 0.0, 7.2, 4.6)
+        p.setBrush(col)
+        p.drawRoundedRect(top_half, 1.2, 1.2)
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(bot_half, 1.2, 1.2)
+        p.restore()
+        p.drawLine(QPointF(2.5, 13.6), QPointF(13.5, 13.6))
+    elif kind == "restore":
+        # Восстанавливающий ластик: брусок + акцентный плюсик возврата
+        p.save()
+        p.translate(6.8, 8.6)
+        p.rotate(-35.0)
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(QRectF(-3.0, -4.4, 6.0, 4.4), 1.0, 1.0)
+        p.setBrush(col)
+        p.drawRoundedRect(QRectF(-3.0, 0.0, 6.0, 3.8), 1.0, 1.0)
+        p.restore()
+        p.setPen(QPen(QColor("#30d158"), 1.8, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(12.2, 2.2), QPointF(12.2, 6.2))
+        p.drawLine(QPointF(10.2, 4.2), QPointF(14.2, 4.2))
+    elif kind == "magic_erase":
+        p.drawLine(QPointF(2.5, 13.5), QPointF(10.5, 5.5))
+        p.drawLine(QPointF(5.2, 10.8), QPointF(6.7, 12.3))
+        for x, y, radius in ((11.6, 3.6, 2.2), (12.8, 10.5, 1.4), (5.1, 4.5, 1.1)):
+            p.drawLine(QPointF(x - radius, y), QPointF(x + radius, y))
+            p.drawLine(QPointF(x, y - radius), QPointF(x, y + radius))
+    elif kind == "heal":
+        p.translate(8, 8)
+        p.rotate(-45)
+        p.drawRoundedRect(QRectF(-7, -3.2, 14, 6.4), 3.0, 3.0)
+        p.drawRect(QRectF(-2.2, -2.0, 4.4, 4.0))
+        p.drawPoint(QPointF(-4.7, 0))
+        p.drawPoint(QPointF(4.7, 0))
+    elif kind in ("lasso", "magnetic_lasso"):
+        loop = QPainterPath(QPointF(5.5, 10.5))
+        loop.cubicTo(-2, 9.5, 2.5, 1.0, 9.2, 2.7)
+        loop.cubicTo(16.0, 4.0, 13.3, 11.6, 5.5, 10.5)
+        loop.cubicTo(2.0, 10.5, 3.0, 15.0, 7.7, 13.6)
+        p.drawPath(loop)
+        if kind == "magnetic_lasso":
+            p.fillRect(QRectF(8.0, 1.0, 3.2, 3.2), col)
+            p.fillRect(QRectF(10.4, 7.3, 3.2, 3.2), col)
+    elif kind == "confirm":
+        p.drawLine(QPointF(2.5, 8.3), QPointF(6.2, 12.0))
+        p.drawLine(QPointF(6.2, 12.0), QPointF(13.7, 3.8))
+    elif kind == "erase_outside":
+        p.setPen(QPen(col, 1.1))
+        p.drawRect(QRectF(1.5, 1.5, 13, 13))
+        p.setBrush(col)
+        p.drawEllipse(QRectF(5, 5, 6, 6))
+    elif kind in ("delete_selection", "deselect"):
+        p.setPen(QPen(col, 1.1, Qt.DashLine))
+        p.drawRoundedRect(QRectF(2, 2, 11, 10), 2, 2)
+        p.setPen(QPen(col, 1.8, Qt.SolidLine, Qt.RoundCap))
+        if kind == "delete_selection":
+            p.drawLine(QPointF(7.5, 13), QPointF(14, 13))
+        else:
+            p.drawLine(QPointF(2, 14), QPointF(14, 2))
+    elif kind == "eyedropper":
+        # Пипетка
+        p.drawLine(QPointF(3.2, 12.8), QPointF(9.4, 6.6))
+        p.drawLine(QPointF(4.8, 13.2), QPointF(10.6, 7.4))
+        p.drawLine(QPointF(2.6, 13.4), QPointF(3.6, 12.4))
+        p.drawLine(QPointF(8.4, 5.2), QPointF(11.0, 7.8))
+        bulb = QPainterPath()
+        bulb.moveTo(9.4, 6.2)
+        bulb.lineTo(11.6, 3.8)
+        bulb.quadTo(13.2, 2.2, 14.0, 3.2)
+        bulb.quadTo(14.8, 4.2, 13.2, 5.8)
+        bulb.lineTo(10.8, 7.6)
+        p.setBrush(col)
+        p.drawPath(bulb)
+    elif kind == "trash":
+        # Корзина удаления слоя 2 — чёткий векторный значок ведра
+        p.drawLine(QPointF(3.2, 4.4), QPointF(12.8, 4.4))
+        p.drawLine(QPointF(6.2, 2.4), QPointF(9.8, 2.4))
+        p.drawLine(QPointF(6.2, 2.4), QPointF(5.8, 4.4))
+        p.drawLine(QPointF(9.8, 2.4), QPointF(10.2, 4.4))
+        body = QPainterPath()
+        body.moveTo(4.3, 4.6)
+        body.lineTo(5.1, 13.4)
+        body.lineTo(10.9, 13.4)
+        body.lineTo(11.7, 4.6)
+        p.drawPath(body)
+        p.drawLine(QPointF(6.8, 6.8), QPointF(6.9, 11.2))
+        p.drawLine(QPointF(9.2, 6.8), QPointF(9.1, 11.2))
+
+    p.end()
+    return QIcon(pm)
+
+
+@dataclass
+class OverlayLayer:
+    """Верхний слой (картинка, наложенная поверх основного фото)."""
+
+    image: QImage
+    rect: QRectF  # положение и размер в координатах базового холста
+    angle: float = 0.0
+    pristine: QImage | None = None
+
+    def copy(self) -> OverlayLayer:
+        return OverlayLayer(
+            image=QImage(self.image),
+            rect=QRectF(self.rect),
+            angle=self.angle,
+            pristine=QImage(self.pristine) if self.pristine is not None else None,
+        )
+
+    def _to_local(self, img_pt: QPointF) -> QPointF:
+        return _rotate_point(img_pt, self.rect.center(), -self.angle)
+
+    def hit_handle(self, img_pt: QPointF, radius: float) -> str | None:
+        """Определить, попал ли курсор в угловой маркер, тело слоя или мимо."""
+        local_pt = self._to_local(img_pt)
+        corners = (
+            ("tl", self.rect.topLeft()),
+            ("tr", self.rect.topRight()),
+            ("bl", self.rect.bottomLeft()),
+            ("br", self.rect.bottomRight()),
+        )
+        r2 = radius * radius
+        for name, c in corners:
+            dx = local_pt.x() - c.x()
+            dy = local_pt.y() - c.y()
+            if dx * dx + dy * dy <= r2:
+                return name
+        if self.rect.contains(local_pt):
+            return "body"
+        return None
+
+    def resize_from_corner(
+        self,
+        corner: str,
+        start_rect: QRectF,
+        img_pt: QPointF,
+        keep_aspect: bool = True,
+        min_size: float = 16.0,
+    ) -> None:
+        """Изменить размер слоя перетаскиванием углового маркера с фиксацией противоположного угла."""
+        anchor_map = {
+            "tl": start_rect.bottomRight(),
+            "tr": start_rect.bottomLeft(),
+            "bl": start_rect.topRight(),
+            "br": start_rect.topLeft(),
+        }
+        anchor_local = anchor_map[corner]
+        anchor_world = _rotate_point(anchor_local, start_rect.center(), self.angle)
+        rel = _rotate_point(img_pt, anchor_world, -self.angle) - anchor_world
+        dx = rel.x()
+        dy = rel.y()
+        sx = -1.0 if corner in ("tl", "bl") else 1.0
+        sy = -1.0 if corner in ("tl", "tr") else 1.0
+
+        w = max(min_size, dx * sx)
+        h = max(min_size, dy * sy)
+        if keep_aspect and start_rect.width() > 0 and start_rect.height() > 0:
+            aspect = start_rect.width() / start_rect.height()
+            if w / max(h, 1e-6) >= aspect:
+                h = max(min_size, w / aspect)
+                w = h * aspect
+            else:
+                w = max(min_size, h * aspect)
+                h = w / aspect
+
+        center_offset = _rotate_point(QPointF(sx * w * 0.5, sy * h * 0.5), QPointF(0.0, 0.0), self.angle)
+        new_center = anchor_world + center_offset
+        self.rect = QRectF(new_center.x() - w * 0.5, new_center.y() - h * 0.5, w, h)
+
+    def map_to_layer_xy(self, base_pt: QPointF) -> tuple[QPointF, float, float]:
+        """Перевести точку холста в локальные пиксели слоя и вернуть масштабы по осям (sx, sy)."""
+        u = self._to_local(base_pt)
+        sx = self.image.width() / max(self.rect.width(), 1e-6)
+        sy = self.image.height() / max(self.rect.height(), 1e-6)
+        return QPointF((u.x() - self.rect.left()) * sx, (u.y() - self.rect.top()) * sy), sx, sy
+
+    def map_to_layer(self, base_pt: QPointF) -> tuple[QPointF, float]:
+        """Перевести точку холста в локальные пиксели слоя и вернуть средний коэффициент масштаба."""
+        pt, sx, sy = self.map_to_layer_xy(base_pt)
+        return pt, (sx + sy) * 0.5
+
+    def erase_segment(self, p1_base: QPointF, p2_base: QPointF, brush_base_px: float) -> None:
+        """Стереть отрезок на верхнем слое, переводя координаты холста в пиксели слоя."""
+        if self.image.isNull() or self.rect.width() <= 0 or self.rect.height() <= 0:
+            return
+        lp1, sx, sy = self.map_to_layer_xy(p1_base)
+        lp2, _, _ = self.map_to_layer_xy(p2_base)
+        _draw_on_qimage(self.image, lp1, lp2, float(brush_base_px), erase=True, scale_xy=(sx, sy))
+
+    def restore_segment(self, p1_base: QPointF, p2_base: QPointF, brush_base_px: float) -> None:
+        """Восстановить стёртые пиксели верхнего слоя из исходного снимка pristine."""
+        if self.image.isNull() or self.pristine is None or self.pristine.isNull():
+            return
+        if self.rect.width() <= 0 or self.rect.height() <= 0:
+            return
+        lp1, sx, sy = self.map_to_layer_xy(p1_base)
+        lp2, _, _ = self.map_to_layer_xy(p2_base)
+        _restore_on_qimage(self.image, self.pristine, lp1, lp2, float(brush_base_px), scale_xy=(sx, sy))
+
+    def crop_to_base_rect(self, crop_rect: QRect) -> bool:
+        """Подрезать слой по прямоугольнику в координатах холста. False — если слой вне области."""
+        if abs(self.angle) > 1e-4:
+            return self._crop_rotated(QRectF(crop_rect))
+        inter = self.rect.intersected(QRectF(crop_rect))
+        if inter.width() < 2 or inter.height() < 2:
+            return False
+        iw, ih = self.image.width(), self.image.height()
+        if iw < 1 or ih < 1:
+            return False
+        sx = iw / max(self.rect.width(), 1e-6)
+        sy = ih / max(self.rect.height(), 1e-6)
+        x0 = max(0, min(iw - 1, math.floor((inter.left() - self.rect.left()) * sx)))
+        y0 = max(0, min(ih - 1, math.floor((inter.top() - self.rect.top()) * sy)))
+        x1 = max(x0 + 1, min(iw, math.ceil((inter.right() - self.rect.left()) * sx)))
+        y1 = max(y0 + 1, min(ih, math.ceil((inter.bottom() - self.rect.top()) * sy)))
+        src_x, src_y, src_w, src_h = x0, y0, x1 - x0, y1 - y0
+        if src_w < 1 or src_h < 1:
+            return False
+        self.image = self.image.copy(src_x, src_y, src_w, src_h).convertToFormat(
+            QImage.Format_ARGB32_Premultiplied
+        )
+        self.image.setDevicePixelRatio(1.0)
+        if self.pristine is not None and not self.pristine.isNull():
+            self.pristine = self.pristine.copy(src_x, src_y, src_w, src_h).convertToFormat(
+                QImage.Format_ARGB32_Premultiplied
+            )
+            self.pristine.setDevicePixelRatio(1.0)
+        self.rect = inter
+        return True
+
+    def _crop_rotated(self, crop_rect: QRectF) -> bool:
+        center = self.rect.center()
+        transform = QTransform()
+        transform.translate(center.x(), center.y())
+        transform.rotate(self.angle)
+        transform.translate(-center.x(), -center.y())
+        layer_path = QPainterPath()
+        layer_path.addRect(self.rect)
+        crop_path = QPainterPath()
+        crop_path.addRect(crop_rect)
+        visible = transform.map(layer_path).intersected(crop_path)
+        if visible.isEmpty():
+            return False
+        bounds = visible.boundingRect()
+        if bounds.width() <= 0 or bounds.height() <= 0:
+            return False
+        density = max(self.image.width() / max(self.rect.width(), 1e-6),
+                      self.image.height() / max(self.rect.height(), 1e-6))
+        width = max(1, math.ceil(bounds.width() * density))
+        height = max(1, math.ceil(bounds.height() * density))
+        # Защита от OOM при экстремально сжатом повёрнутом слое (<= 8192 px и <= 64 МП)
+        max_side, max_pixels = 8192, 64_000_000
+        scale_down = 1.0
+        if max(width, height) > max_side:
+            scale_down = min(scale_down, max_side / max(width, height))
+        if width * height * scale_down * scale_down > max_pixels:
+            scale_down = min(scale_down, math.sqrt(max_pixels / (width * height)))
+        if scale_down < 1.0:
+            width = max(1, int(width * scale_down))
+            height = max(1, int(height * scale_down))
+
+        image = QImage(width, height, QImage.Format_ARGB32_Premultiplied)
+        if image.isNull():
+            return False
+        image.setDevicePixelRatio(1.0)
+        image.fill(Qt.transparent)
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        painter.scale(width / bounds.width(), height / bounds.height())
+        painter.translate(center.x() - bounds.left(), center.y() - bounds.top())
+        painter.rotate(self.angle)
+        painter.drawImage(self.rect.translated(-center.x(), -center.y()), self.image)
+        painter.end()
+
+        new_pristine: QImage | None = None
+        if self.pristine is not None and not self.pristine.isNull():
+            p_img = QImage(width, height, QImage.Format_ARGB32_Premultiplied)
+            if p_img.isNull():
+                return False
+            p_img.setDevicePixelRatio(1.0)
+            p_img.fill(Qt.transparent)
+            pp = QPainter(p_img)
+            pp.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            pp.scale(width / bounds.width(), height / bounds.height())
+            pp.translate(center.x() - bounds.left(), center.y() - bounds.top())
+            pp.rotate(self.angle)
+            pp.drawImage(self.rect.translated(-center.x(), -center.y()), self.pristine)
+            pp.end()
+            new_pristine = p_img
+
+        self.image = image
+        if new_pristine is not None:
+            self.pristine = new_pristine
+        self.rect = bounds
+        self.angle = 0.0
+        return True
+
+
+@dataclass
+class _EditorSnapshot:
+    base_image: QImage | None
+    base_pristine: QImage | None
+    base_unrotated: QImage | None
+    base_angle: float
+    overlay: OverlayLayer | None
+    active_layer: str
+    dirty: bool
+    base_dirty: bool = False
+    base_pristine_unrotated: QImage | None = None
+
+
+def _restore_on_qimage(
+    dst: QImage,
+    src: QImage,
+    p1: QPointF,
+    p2: QPointF,
+    width_px: float,
+    *,
+    scale_xy: tuple[float, float] | None = None,
+) -> None:
+    """Восстановить стёртые пиксели из исходника src в dst по траектории кисти."""
+    if dst.isNull() or src.isNull():
+        return
+    p = QPainter(dst)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setCompositionMode(QPainter.CompositionMode_Source)
+    brush = QBrush(src)
+    if scale_xy is not None and scale_xy[0] > 0 and scale_xy[1] > 0:
+        sx, sy = scale_xy
+        p.scale(sx, sy)
+        brush.setTransform(QTransform.fromScale(1.0 / sx, 1.0 / sy))
+        p1 = QPointF(p1.x() / sx, p1.y() / sy)
+        p2 = QPointF(p2.x() / sx, p2.y() / sy)
+    w = max(1.0, float(width_px))
+    if p1 == p2:
+        p.setPen(Qt.NoPen)
+        p.setBrush(brush)
+        p.drawEllipse(p1, w * 0.5, w * 0.5)
+    else:
+        p.setPen(QPen(brush, w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawLine(p1, p2)
+    p.end()
+
+
+def _draw_on_qimage(
+    img: QImage,
+    p1: QPointF,
+    p2: QPointF,
+    width_px: float,
+    *,
+    erase: bool = False,
+    color: QColor | None = None,
+    scale_xy: tuple[float, float] | None = None,
+) -> None:
+    """Нарисовать или стереть сглаженный отрезок на QImage."""
+    p = QPainter(img)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    if scale_xy is not None and scale_xy[0] > 0 and scale_xy[1] > 0:
+        sx, sy = scale_xy
+        p.scale(sx, sy)
+        p1 = QPointF(p1.x() / sx, p1.y() / sy)
+        p2 = QPointF(p2.x() / sx, p2.y() / sy)
+    if erase:
+        p.setCompositionMode(QPainter.CompositionMode_Clear)
+        col = Qt.transparent
+    else:
+        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        col = color if color is not None else QColor("#ffffff")
+    w = max(1.0, float(width_px))
+    if p1 == p2:
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        p.drawEllipse(p1, w * 0.5, w * 0.5)
+    else:
+        pen = QPen(col, w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        p.drawLine(p1, p2)
+    p.end()
+
+
+def has_transparent_pixels(img: QImage) -> bool:
+    """Быстрая проверка, есть ли в изображении хотя бы один полупрозрачный/прозрачный пиксель."""
+    if img.isNull() or not img.hasAlphaChannel():
+        return False
+    argb = img if img.format() == QImage.Format_ARGB32_Premultiplied else img.convertToFormat(
+        QImage.Format_ARGB32_Premultiplied
+    )
+    mv = memoryview(argb.constBits())
+    bpl = argb.bytesPerLine()
+    row_bytes = argb.width() * 4
+    if bpl == row_bytes:
+        return any(a < 255 for a in mv[3::4])
+    for y in range(argb.height()):
+        start = y * bpl
+        if any(a < 255 for a in mv[start + 3 : start + row_bytes : 4]):
+            return True
+    return False
+
+
+def checkerboard_brush() -> QBrush:
+    """Шахматный фон для индикации прозрачных областей после ластика."""
+    tile = QPixmap(16, 16)
+    p = QPainter(tile)
+    p.fillRect(0, 0, 16, 16, QColor(44, 44, 50))
+    c2 = QColor(58, 58, 66)
+    p.fillRect(0, 0, 8, 8, c2)
+    p.fillRect(8, 8, 8, 8, c2)
+    p.end()
+    return QBrush(tile)
+
+
+class PhotoEditor:
+    """Состояние неразрушающего двухслойного редактирования для PhotoView."""
+
+    MAX_UNDO = 25
+    MIN_UNDO = 3
+    MAX_UNDO_BYTES = 256 * 1024 * 1024  # 256 МиБ на уникальные буферы Undo
+
+    def __init__(self):
+        self.open: bool = False
+        self.tool: str = "view"  # view | move | brush | eraser | eyedropper | crop
+        self.active_layer: str = "base"  # base | overlay
+        self.brush_size: int = 24
+        self.brush_color: QColor = QColor("#ff453a")
+        self.brush_opacity: float = 1.0  # 0.05..1.0
+        self.base_image: QImage | None = None
+        self.base_pristine: QImage | None = None
+        self._base_unrotated: QImage | None = None
+        self._base_pristine_unrotated: QImage | None = None
+        self._base_dirty_before_angle: bool | None = None
+        self.base_angle: float = 0.0
+        self.overlay: OverlayLayer | None = None
+        self.dirty: bool = False
+        self.base_dirty: bool = False
+        self._undo: list[_EditorSnapshot] = []
+        # Временный буфер одного мазка кисти (чтобы полупрозрачность не наслаивалась бусами)
+        self._stroke_buf: QImage | None = None
+        self._stroke_target: str = "base"
+
+    def reset(self) -> None:
+        self.open = False
+        self.tool = "view"
+        self.active_layer = "base"
+        self.base_image = None
+        self.base_pristine = None
+        self._base_unrotated = None
+        self._base_pristine_unrotated = None
+        self._base_dirty_before_angle = None
+        self.base_angle = 0.0
+        self.overlay = None
+        self.dirty = False
+        self.base_dirty = False
+        self._stroke_buf = None
+        self._undo.clear()
+
+    def set_default_brush_for(self, img: QImage) -> None:
+        if img.isNull():
+            return
+        side = min(img.width(), img.height())
+        self.brush_size = max(4, min(140, round(side / 32)))
+
+    def ensure_base(self, fallback: QImage) -> QImage:
+        if self.base_image is None or self.base_image.isNull():
+            self.base_image = fallback.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        elif self.base_image.format() != QImage.Format_ARGB32_Premultiplied:
+            self.base_image = self.base_image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        self.base_image.setDevicePixelRatio(1.0)
+        if self.base_pristine is None or self.base_pristine.isNull():
+            self.base_pristine = QImage(self.base_image)
+        self.base_pristine.setDevicePixelRatio(1.0)
+        return self.base_image
+
+    def current_base(self, fallback: QImage) -> QImage:
+        return self.base_image if (self.base_image is not None and not self.base_image.isNull()) else fallback
+
+    def active_angle(self) -> float:
+        if self.active_layer == "overlay" and self.overlay is not None:
+            return self.overlay.angle
+        return self.base_angle
+
+    def can_undo(self) -> bool:
+        return bool(self._undo)
+
+    def push_undo(self, fallback: QImage) -> None:
+        base_snap = (
+            QImage(self.base_image)
+            if self.base_image is not None
+            else fallback.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        )
+        snap = _EditorSnapshot(
+            base_image=base_snap,
+            base_pristine=QImage(self.base_pristine) if self.base_pristine is not None else None,
+            base_unrotated=QImage(self._base_unrotated) if self._base_unrotated is not None else None,
+            base_angle=self.base_angle,
+            overlay=self.overlay.copy() if self.overlay is not None else None,
+            active_layer=self.active_layer,
+            dirty=self.dirty,
+            base_dirty=self.base_dirty,
+            base_pristine_unrotated=(
+                QImage(self._base_pristine_unrotated)
+                if self._base_pristine_unrotated is not None
+                else None
+            ),
+        )
+        self._undo.append(snap)
+        self._trim_undo()
+
+    def _undo_bytes(self) -> int:
+        seen: set[int] = set()
+        total = 0
+        for snap in self._undo:
+            imgs = (
+                snap.base_image,
+                snap.base_pristine,
+                snap.base_unrotated,
+                snap.base_pristine_unrotated,
+                snap.overlay.image if snap.overlay is not None else None,
+                snap.overlay.pristine if snap.overlay is not None else None,
+            )
+            for img in imgs:
+                if img is None or img.isNull():
+                    continue
+                ck = int(img.cacheKey())
+                if ck not in seen:
+                    seen.add(ck)
+                    total += int(img.sizeInBytes())
+        return total
+
+    def _trim_undo(self) -> None:
+        if len(self._undo) > self.MAX_UNDO:
+            del self._undo[:-self.MAX_UNDO]
+        while len(self._undo) > self.MIN_UNDO and self._undo_bytes() > self.MAX_UNDO_BYTES:
+            self._undo.pop(0)
+
+    def undo(self) -> bool:
+        if not self._undo:
+            return False
+        snap = self._undo.pop()
+        self.base_image = snap.base_image
+        self.base_pristine = snap.base_pristine
+        self._base_unrotated = snap.base_unrotated
+        self._base_pristine_unrotated = snap.base_pristine_unrotated
+        self._base_dirty_before_angle = None
+        self.base_angle = snap.base_angle
+        self.overlay = snap.overlay
+        self.active_layer = snap.active_layer if (snap.overlay is not None or snap.active_layer == "base") else "base"
+        if self.overlay is None and self.tool == "move":
+            self.tool = "view"
+        self.dirty = snap.dirty
+        self.base_dirty = snap.base_dirty
+        self._stroke_buf = None
+        return True
+
+    def add_overlay(self, overlay_img: QImage, fallback_base: QImage) -> bool:
+        if overlay_img.isNull() or fallback_base.isNull():
+            return False
+        self.push_undo(fallback_base)
+        base = self.ensure_base(fallback_base)
+        ov = overlay_img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        ov.setDevicePixelRatio(1.0)
+        max_w = max(32.0, base.width() * 0.65)
+        max_h = max(32.0, base.height() * 0.65)
+        scale = min(max_w / max(ov.width(), 1), max_h / max(ov.height(), 1), 1.0)
+        w = max(16.0, ov.width() * scale)
+        h = max(16.0, ov.height() * scale)
+        x = (base.width() - w) * 0.5
+        y = (base.height() - h) * 0.5
+        self.overlay = OverlayLayer(image=ov, rect=QRectF(x, y, w, h), pristine=QImage(ov))
+        self.active_layer = "overlay"
+        self.tool = "move"
+        self.open = True
+        self.dirty = True
+        return True
+
+    def remove_overlay(self, fallback_base: QImage) -> bool:
+        if self.overlay is None:
+            return False
+        self.push_undo(fallback_base)
+        self.overlay = None
+        self.active_layer = "base"
+        if self.tool == "move":
+            self.tool = "view"
+        self.dirty = self.base_dirty
+        return True
+
+    def begin_brush_stroke(self, fallback_base: QImage) -> None:
+        self.push_undo(fallback_base)
+        if self.active_layer == "overlay" and self.overlay is not None:
+            self._stroke_target = "overlay"
+            size = self.overlay.image.size()
+        else:
+            self._stroke_target = "base"
+            size = self.ensure_base(fallback_base).size()
+        buf = QImage(size, QImage.Format_ARGB32_Premultiplied)
+        buf.fill(Qt.transparent)
+        self._stroke_buf = buf
+
+    def brush_segment(self, p1: QPointF, p2: QPointF, fallback_base: QImage) -> None:
+        if self._stroke_buf is None:
+            self.begin_brush_stroke(fallback_base)
+        assert self._stroke_buf is not None
+        solid = QColor(self.brush_color.red(), self.brush_color.green(), self.brush_color.blue(), 255)
+        if self._stroke_target == "overlay" and self.overlay is not None:
+            lp1, sx, sy = self.overlay.map_to_layer_xy(p1)
+            lp2, _, _ = self.overlay.map_to_layer_xy(p2)
+            _draw_on_qimage(self._stroke_buf, lp1, lp2, float(self.brush_size), color=solid, scale_xy=(sx, sy))
+        else:
+            _draw_on_qimage(self._stroke_buf, p1, p2, float(self.brush_size), color=solid)
+            self.base_dirty = True
+        self.dirty = True
+
+    def commit_brush_stroke(self, fallback_base: QImage) -> None:
+        if self._stroke_buf is None:
+            return
+        if self._stroke_target == "overlay" and self.overlay is None:
+            self._stroke_buf = None
+            return
+        target = (
+            self.overlay.image
+            if (self._stroke_target == "overlay" and self.overlay is not None)
+            else self.ensure_base(fallback_base)
+        )
+        p = QPainter(target)
+        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        p.setOpacity(max(0.05, min(1.0, float(self.brush_opacity))))
+        p.drawImage(0, 0, self._stroke_buf)
+        p.end()
+        if self._stroke_target == "base":
+            self._base_unrotated = None
+            self._base_pristine_unrotated = None
+            self.base_angle = 0.0
+            self.base_dirty = True
+        self._stroke_buf = None
+        self.dirty = True
+
+    def erase_segment(self, p1: QPointF, p2: QPointF, fallback_base: QImage) -> None:
+        if self.active_layer == "overlay" and self.overlay is not None:
+            self.overlay.erase_segment(p1, p2, float(self.brush_size))
+        else:
+            base = self.ensure_base(fallback_base)
+            _draw_on_qimage(base, p1, p2, float(self.brush_size), erase=True)
+            self._base_unrotated = None
+            self._base_pristine_unrotated = None
+            self.base_angle = 0.0
+            self.base_dirty = True
+        self.dirty = True
+
+    def replace_active_pixels(self, result: QImage, fallback_base: QImage) -> None:
+        self.push_undo(fallback_base)
+        if self.active_layer == "overlay" and self.overlay is not None:
+            self.overlay.image = result
+        else:
+            self.ensure_base(fallback_base)
+            self.base_image = result
+            self._base_unrotated = None
+            self._base_pristine_unrotated = None
+            self.base_angle = 0.0
+            self.base_dirty = True
+        self.dirty = True
+
+    def restore_segment(self, p1: QPointF, p2: QPointF, fallback_base: QImage) -> None:
+        """Восстанавливающий ластик: возвращает стёртые пиксели из исходного снимка активного слоя."""
+        if self.active_layer == "overlay" and self.overlay is not None:
+            self.overlay.restore_segment(p1, p2, float(self.brush_size))
+        else:
+            base = self.ensure_base(fallback_base)
+            if self.base_pristine is not None and not self.base_pristine.isNull():
+                _restore_on_qimage(base, self.base_pristine, p1, p2, float(self.brush_size))
+                self._base_unrotated = None
+                self.base_angle = 0.0
+                self.base_dirty = True
+        self.dirty = True
+
+    def pick_color(self, base_pt: QPointF, fallback_base: QImage) -> QColor | None:
+        """Пипетка: взять цвет видимого пикселя (с учётом SourceOver смешивания Layer 2 и базы)."""
+        base_col: QColor | None = None
+        base = self.current_base(fallback_base)
+        ix, iy = int(math.floor(base_pt.x())), int(math.floor(base_pt.y()))
+        if not base.isNull() and 0 <= ix < base.width() and 0 <= iy < base.height():
+            c = base.pixelColor(ix, iy)
+            if c.alpha() > 0:
+                base_col = c
+
+        ov_col: QColor | None = None
+        if self.overlay is not None and not self.overlay.image.isNull():
+            lp, _ = self.overlay.map_to_layer(base_pt)
+            ox, oy = int(math.floor(lp.x())), int(math.floor(lp.y()))
+            if 0 <= ox < self.overlay.image.width() and 0 <= oy < self.overlay.image.height():
+                c = self.overlay.image.pixelColor(ox, oy)
+                if c.alpha() > 0:
+                    ov_col = c
+
+        if ov_col is not None and ov_col.alpha() >= 255:
+            return QColor(ov_col.red(), ov_col.green(), ov_col.blue())
+        if ov_col is not None and base_col is not None:
+            oa = ov_col.alphaF()
+            ba = base_col.alphaF()
+            out_a = oa + ba * (1.0 - oa)
+            if out_a > 1e-6:
+                r = (ov_col.red() * oa + base_col.red() * ba * (1.0 - oa)) / out_a
+                g = (ov_col.green() * oa + base_col.green() * ba * (1.0 - oa)) / out_a
+                b = (ov_col.blue() * oa + base_col.blue() * ba * (1.0 - oa)) / out_a
+                return QColor(round(r), round(g), round(b))
+        if ov_col is not None and ov_col.alpha() > 10:
+            return QColor(ov_col.red(), ov_col.green(), ov_col.blue())
+        if base_col is not None:
+            return QColor(base_col.red(), base_col.green(), base_col.blue())
+        return None
+
+    def set_active_angle(self, angle: float, fallback_base: QImage) -> None:
+        """Свободный поворот активного слоя (или холста) на произвольный угол."""
+        norm = ((float(angle) + 180.0) % 360.0) - 180.0
+        if self.active_layer == "overlay" and self.overlay is not None:
+            self.overlay.angle = norm
+            self.dirty = True
+            return
+        if self._base_unrotated is None:
+            self._base_dirty_before_angle = self.base_dirty
+            self._base_unrotated = QImage(self.ensure_base(fallback_base))
+            self._base_pristine_unrotated = (
+                QImage(self.base_pristine)
+                if self.base_pristine is not None and not self.base_pristine.isNull()
+                else None
+            )
+        self.base_angle = norm
+        if abs(norm) < 1e-4:
+            self.base_image = QImage(self._base_unrotated)
+            if self._base_pristine_unrotated is not None:
+                self.base_pristine = QImage(self._base_pristine_unrotated)
+            if self._base_dirty_before_angle is not None:
+                self.base_dirty = self._base_dirty_before_angle
+            self.dirty = self.base_dirty or (self.overlay is not None)
+            return
+        src = self._base_unrotated
+        xf = QTransform().rotate(norm)
+        rotated = src.transformed(xf, Qt.SmoothTransformation).convertToFormat(
+            QImage.Format_ARGB32_Premultiplied
+        )
+        self.base_image = rotated
+        if self._base_pristine_unrotated is not None and not self._base_pristine_unrotated.isNull():
+            self.base_pristine = self._base_pristine_unrotated.transformed(
+                xf, Qt.SmoothTransformation
+            ).convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        self.base_dirty = True
+        self.dirty = True
+
+    def crop_active(self, crop_rect: QRect, fallback_base: QImage) -> tuple[bool, str]:
+        """Подрезать активный слой (overlay) или весь холст."""
+        if crop_rect.width() < 2 or crop_rect.height() < 2:
+            return False, ""
+        self.push_undo(fallback_base)
+        if self.active_layer == "overlay" and self.overlay is not None:
+            kept = self.overlay.crop_to_base_rect(crop_rect)
+            if not kept:
+                self.overlay = None
+                self.active_layer = "base"
+                if self.tool == "move":
+                    self.tool = "view"
+                self.dirty = self.base_dirty
+                return True, "Overlay removed (outside crop)"
+            self.dirty = True
+            return True, "Layer 2 cropped"
+
+        base = self.ensure_base(fallback_base)
+        r = crop_rect.intersected(base.rect())
+        if r.width() < 2 or r.height() < 2:
+            self._undo.pop()
+            return False, ""
+        self.base_image = base.copy(r).convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        if self.base_pristine is not None and not self.base_pristine.isNull():
+            self.base_pristine = self.base_pristine.copy(r).convertToFormat(
+                QImage.Format_ARGB32_Premultiplied
+            )
+        self._base_unrotated = None
+        self._base_pristine_unrotated = None
+        self._base_dirty_before_angle = None
+        self.base_angle = 0.0
+        if self.overlay is not None:
+            if self.overlay.crop_to_base_rect(r):
+                self.overlay.rect.translate(-r.left(), -r.top())
+            else:
+                self.overlay = None
+                self.active_layer = "base"
+        self.base_dirty = True
+        self.dirty = True
+        return True, "Canvas cropped"
+
+    def rotate(self, degrees: int, fallback_base: QImage) -> None:
+        """Повернуть оба слоя на 90/-90 градусов."""
+        self.push_undo(fallback_base)
+        base = self.ensure_base(fallback_base)
+        old_w, old_h = base.width(), base.height()
+        xf = QTransform().rotate(degrees)
+        self.base_image = base.transformed(xf, Qt.SmoothTransformation).convertToFormat(
+            QImage.Format_ARGB32_Premultiplied
+        )
+        if self.base_pristine is not None and not self.base_pristine.isNull():
+            self.base_pristine = self.base_pristine.transformed(xf, Qt.SmoothTransformation).convertToFormat(
+                QImage.Format_ARGB32_Premultiplied
+            )
+        self._base_unrotated = None
+        self._base_pristine_unrotated = None
+        self._base_dirty_before_angle = None
+        self.base_angle = 0.0
+        if self.overlay is not None:
+            ov = self.overlay
+            ov.image = ov.image.transformed(xf, Qt.SmoothTransformation).convertToFormat(
+                QImage.Format_ARGB32_Premultiplied
+            )
+            if ov.pristine is not None and not ov.pristine.isNull():
+                ov.pristine = ov.pristine.transformed(xf, Qt.SmoothTransformation).convertToFormat(
+                    QImage.Format_ARGB32_Premultiplied
+                )
+            r = ov.rect
+            deg = degrees % 360
+            if deg == 90:
+                ov.rect = QRectF(old_h - r.bottom(), r.left(), r.height(), r.width())
+            elif deg == 180:
+                ov.rect = QRectF(old_w - r.right(), old_h - r.bottom(), r.width(), r.height())
+            elif deg == 270:
+                ov.rect = QRectF(r.top(), old_w - r.right(), r.height(), r.width())
+        self.base_dirty = True
+        self.dirty = True
+
+    def flatten(self, fallback_base: QImage) -> QImage:
+        """Склеить базовый и верхний слой в одно изображение, сохраняя детализацию вставки и ICC."""
+        base = self.current_base(fallback_base)
+        if base.isNull():
+            return base
+        ov = self.overlay
+        if ov is None or ov.image.isNull() or ov.rect.width() <= 0 or ov.rect.height() <= 0:
+            return QImage(base)
+        out_scale = 1.0
+        ov_density = max(ov.image.width() / ov.rect.width(), ov.image.height() / ov.rect.height())
+        if ov_density > 1.05:
+            max_dim = max(base.width(), base.height(), 1)
+            out_scale = min(ov_density, max(1.0, 4096.0 / max_dim))
+
+        out_w = max(1, round(base.width() * out_scale))
+        out_h = max(1, round(base.height() * out_scale))
+        out = QImage(out_w, out_h, QImage.Format_ARGB32_Premultiplied)
+        out.setDevicePixelRatio(1.0)
+        cs = base.colorSpace()
+        if cs.isValid():
+            out.setColorSpace(cs)
+        out.fill(Qt.transparent)
+        p = QPainter(out)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        p.drawImage(QRectF(0, 0, out_w, out_h), base)
+        cx = ov.rect.center().x() * out_scale
+        cy = ov.rect.center().y() * out_scale
+        rw = ov.rect.width() * out_scale
+        rh = ov.rect.height() * out_scale
+        p.save()
+        p.translate(cx, cy)
+        if abs(ov.angle) > 1e-4:
+            p.rotate(ov.angle)
+        p.drawImage(QRectF(-rw * 0.5, -rh * 0.5, rw, rh), ov.image)
+        p.restore()
+        p.end()
+        return out
+
+
+class AngleDial(QWidget):
+    """Плавный круговой регулятор угла (-180°..+180°): 0.35°/px (Shift: 0.1°/px), колесо ±1°."""
+
+    rotation_started = Signal()
+    angle_changed = Signal(float)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._angle: float = 0.0
+        self._drag_start_x: float | None = None
+        self._drag_start_angle: float = 0.0
+        self._drag_started: bool = False
+        self._wheel_timer = QTimer(self, singleShot=True, interval=400)
+        self.setFixedSize(26, 26)
+        self.setCursor(Qt.SizeHorCursor)
+        self.setToolTip("Free rotation (drag left/right · Shift — fine · wheel ±1° · double-click resets)")
+
+    def angle(self) -> float:
+        return self._angle
+
+    def set_angle(self, angle: float) -> None:
+        norm = ((float(angle) + 180.0) % 360.0) - 180.0
+        if abs(norm - self._angle) > 1e-4:
+            self._angle = norm
+            self.update()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._drag_start_x = e.position().x()
+            self._drag_start_angle = self._angle
+            self._drag_started = False
+            e.accept()
+
+    def mouseMoveEvent(self, e):
+        if self._drag_start_x is not None and (e.buttons() & Qt.LeftButton):
+            dx = e.position().x() - self._drag_start_x
+            sens = 0.12 if (e.modifiers() & Qt.ShiftModifier) else 0.35
+            raw = self._drag_start_angle + dx * sens
+            snapped = float(round(raw))
+            ang = ((snapped + 180.0) % 360.0) - 180.0
+            if abs(ang - self._angle) >= 0.5:
+                if not self._drag_started:
+                    self._drag_started = True
+                    self.rotation_started.emit()
+                self._angle = 0.0 if abs(ang) < 1e-4 else ang
+                self.update()
+                self.angle_changed.emit(self._angle)
+            e.accept()
+
+    def mouseReleaseEvent(self, e):
+        if self._drag_start_x is not None:
+            self._drag_start_x = None
+            self._drag_started = False
+            e.accept()
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._drag_start_x = None
+            self._drag_started = False
+            if abs(self._angle) >= 1e-4:
+                self.rotation_started.emit()
+                self._angle = 0.0
+                self.update()
+                self.angle_changed.emit(0.0)
+            e.accept()
+
+    def wheelEvent(self, e):
+        dy = e.angleDelta().y()
+        if not dy:
+            return
+        step = 5.0 if (e.modifiers() & Qt.ShiftModifier) else 1.0
+        if not self._wheel_timer.isActive():
+            self.rotation_started.emit()
+        self._wheel_timer.start()
+        self.set_angle(self._angle + (step if dy > 0 else -step))
+        self.angle_changed.emit(self._angle)
+        e.accept()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        cx, cy = self.width() * 0.5, self.height() * 0.5
+        r = min(cx, cy) - 2.5
+        p.setPen(QPen(QColor(255, 255, 255, 110), 1.4))
+        p.setBrush(QColor(255, 255, 255, 18))
+        p.drawEllipse(QPointF(cx, cy), r, r)
+        rad = math.radians(self._angle - 90.0)
+        tip = QPointF(cx + math.cos(rad) * (r - 1.5), cy + math.sin(rad) * (r - 1.5))
+        p.setPen(QPen(QColor(theme.ACCENT), 2.0, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(cx, cy), tip)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#ffffff"))
+        p.drawEllipse(QPointF(cx, cy), 2.0, 2.0)
+        p.end()
+
+
+class _ColorSwatchButton(QToolButton):
+    """Круглая кнопка-индикатор цвета кисти с учётом прозрачности."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._color = QColor("#ff453a")
+        self._opacity = 1.0
+        self.setFixedSize(26, 26)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Brush color & opacity")
+
+    def set_brush(self, color: QColor, opacity: float) -> None:
+        self._color = QColor(color)
+        self._opacity = float(opacity)
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        cx, cy = self.width() * 0.5, self.height() * 0.5
+        r = 7.5
+        c = QColor(self._color)
+        c.setAlphaF(max(0.15, self._opacity))
+        p.setPen(QPen(QColor(255, 255, 255, 190), 1.5))
+        p.setBrush(c)
+        p.drawEllipse(QPointF(cx, cy), r, r)
+        p.end()
+
+
+class BrushPalettePopup(QFrame):
+    """Компактная всплывающая палитра цветов, пипетка и настройка прозрачности кисти."""
+
+    color_picked = Signal(QColor)
+    opacity_changed = Signal(float)
+    eyedropper_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint)
+        self.setObjectName("PhotoEditBar")
+        self.setAttribute(Qt.WA_StyledBackground)
+        self._color = QColor("#ff453a")
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(8)
+
+        grid = QGridLayout()
+        grid.setSpacing(5)
+        self._swatches: list[tuple[QColor, QToolButton]] = []
+        for idx, hex_col in enumerate(BRUSH_PALETTE):
+            col = QColor(hex_col)
+            b = QToolButton()
+            b.setFixedSize(20, 20)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setStyleSheet(
+                f"QToolButton {{ background: {hex_col}; border-radius: 10px; "
+                f"border: 1px solid rgba(255,255,255,0.28); }}"
+                f"QToolButton:hover {{ border: 2px solid #ffffff; }}"
+            )
+            b.clicked.connect(lambda _=False, c=col: self._select(c))
+            grid.addWidget(b, idx // 6, idx % 6)
+            self._swatches.append((col, b))
+
+        more = QToolButton()
+        more.setFixedSize(20, 20)
+        more.setText("…")
+        more.setToolTip("Custom color…")
+        more.setCursor(Qt.PointingHandCursor)
+        more.setFocusPolicy(Qt.NoFocus)
+        more.clicked.connect(self._open_dialog)
+        grid.addWidget(more, len(BRUSH_PALETTE) // 6, len(BRUSH_PALETTE) % 6)
+        root.addLayout(grid)
+
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        eye = QToolButton()
+        eye.setIcon(_make_tool_icon("eyedropper"))
+        eye.setIconSize(QSize(15, 15))
+        eye.setToolTip("Pick color from image (I)")
+        eye.setCursor(Qt.PointingHandCursor)
+        eye.setFocusPolicy(Qt.NoFocus)
+        eye.clicked.connect(self._pick_eyedropper)
+        row.addWidget(eye)
+
+        self.op_slider = QSlider(Qt.Horizontal)
+        self.op_slider.setRange(5, 100)
+        self.op_slider.setValue(100)
+        self.op_slider.setFixedWidth(100)
+        self.op_slider.setFocusPolicy(Qt.NoFocus)
+        self.op_slider.setToolTip("Brush opacity")
+        self.op_lbl = QLabel("100%", objectName="PhotoCounter")
+        self.op_lbl.setFixedWidth(36)
+        self.op_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.op_slider.valueChanged.connect(self._on_op)
+        row.addWidget(self.op_slider, 1)
+        row.addWidget(self.op_lbl)
+        root.addLayout(row)
+
+    def sync(self, color: QColor, opacity: float) -> None:
+        self._color = QColor(color)
+        pct = max(5, min(100, round(opacity * 100)))
+        self.op_slider.blockSignals(True)
+        self.op_slider.setValue(pct)
+        self.op_slider.blockSignals(False)
+        self.op_lbl.setText(f"{pct}%")
+
+    def _select(self, color: QColor) -> None:
+        self._color = QColor(color)
+        self.color_picked.emit(QColor(color))
+
+    def _open_dialog(self) -> None:
+        c = QColorDialog.getColor(self._color, self, "Brush color")
+        if c.isValid():
+            self._select(c)
+
+    def _pick_eyedropper(self) -> None:
+        self.hide()
+        self.eyedropper_requested.emit()
+
+    def _on_op(self, val: int) -> None:
+        self.op_lbl.setText(f"{val}%")
+        self.opacity_changed.emit(val / 100.0)
+
+
+class PhotoEditBar(QFrame):
+    """Компактная иконочная панель инструментов редактора фото (слои + кисть + ластик + компас + обрезка)."""
+
+    tool_selected = Signal(str)
+    layer_selected = Signal(str)
+    brush_changed = Signal(int)
+    tolerance_changed = Signal(int)
+    apply_preview_clicked = Signal()
+    delete_selection_clicked = Signal()
+    erase_outside_clicked = Signal()
+    deselect_clicked = Signal()
+    brush_color_changed = Signal(QColor)
+    brush_opacity_changed = Signal(float)
+    angle_started = Signal()
+    angle_changed = Signal(float)
+    add_layer_clicked = Signal()
+    remove_layer_clicked = Signal()
+    undo_clicked = Signal()
+    save_clicked = Signal()
+    close_clicked = Signal()
+    layout_changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("PhotoEditBar")
+        self.setAttribute(Qt.WA_StyledBackground)
+        self._color_mode = False
+        self._rows = QBoxLayout(QBoxLayout.LeftToRight, self)
+        self._rows.setContentsMargins(10, 5, 10, 5)
+        self._rows.setSpacing(7)
+        self._tools = QHBoxLayout()
+        self._details = QBoxLayout(QBoxLayout.LeftToRight)
+        self._details.setSpacing(7)
+        self._adjustments = QHBoxLayout()
+        self._actions = QHBoxLayout()
+        for group in (self._tools, self._adjustments, self._actions):
+            group.setSpacing(3)
+
+        def icon_btn(
+            icon_name: str,
+            tip: str,
+            *,
+            checkable: bool = False,
+            vector: bool = False,
+        ) -> QToolButton:
+            b = QToolButton()
+            b.setObjectName("PhotoEditButton")
+            if vector:
+                b.setIcon(_make_tool_icon(icon_name))
+                b.setIconSize(QSize(15, 15))
+            else:
+                f = theme.icon_font(11)
+                if f is not None:
+                    b.setFont(f)
+                b.setText(theme.icon(icon_name))
+            b.setToolTip(tip)
+            b.setAccessibleName(tip)
+            b.setCheckable(checkable)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setCursor(Qt.PointingHandCursor)
+            lay.addWidget(b)
+            return b
+
+        def badge_btn(text: str, tip: str) -> QToolButton:
+            b = QToolButton()
+            b.setObjectName("PhotoEditButton")
+            b.setText(text)
+            b.setToolTip(tip)
+            b.setCheckable(True)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setCursor(Qt.PointingHandCursor)
+            lay.addWidget(b)
+            return b
+
+        def divider() -> QFrame:
+            line = QFrame(objectName="PhotoSep")
+            line.setFixedSize(1, 18)
+            return line
+
+        def sep() -> None:
+            lay.addSpacing(4)
+            lay.addWidget(divider())
+            lay.addSpacing(4)
+
+        self._tool_divider = divider()
+        self._action_divider = divider()
+        self._rows.addLayout(self._tools)
+        self._rows.addWidget(self._tool_divider)
+        self._rows.addLayout(self._details)
+        self._details.addLayout(self._adjustments)
+        self._details.addWidget(self._action_divider)
+        self._details.addLayout(self._actions)
+        self._rows.setAlignment(self._tools, Qt.AlignHCenter)
+        self._rows.setAlignment(self._details, Qt.AlignHCenter)
+        self._details.setAlignment(self._adjustments, Qt.AlignHCenter)
+        self._details.setAlignment(self._actions, Qt.AlignHCenter)
+
+        lay = self._tools
+        self.pan_btn = icon_btn("pan", "Pan / view mode (Esc)", checkable=True, vector=True)
+        self.move_btn = icon_btn("move", "Move or resize Layer 2", checkable=True, vector=True)
+        sep()
+        self.brush_btn = icon_btn("brush", "Brush tool (D)", checkable=True, vector=True)
+        self.swatch_btn = _ColorSwatchButton(self)
+        self.swatch_btn.clicked.connect(self._toggle_palette)
+        lay.addWidget(self.swatch_btn)
+        self.eyedropper_btn = icon_btn("eyedropper", "Eyedropper: pick color (I)", checkable=True, vector=True)
+        sep()
+        self.region_buttons = {}
+
+        def region_btn(name, tip):
+            button = icon_btn(name, tip, checkable=True, vector=True)
+            button.clicked.connect(lambda: self.tool_selected.emit(name))
+            self.region_buttons[name] = button
+
+        region_btn("lasso", "Lasso — trace a loop, then drag inside to move")
+        region_btn("magnetic_lasso", "Magnetic lasso — trace near an edge to snap to it")
+        self.crop_btn = icon_btn("crop", "Crop active layer or canvas (C)", checkable=True)
+
+        self.palette_popup = BrushPalettePopup(self)
+        self.palette_popup.color_picked.connect(self._on_palette_color)
+        self.palette_popup.opacity_changed.connect(self.brush_opacity_changed)
+        self.palette_popup.eyedropper_requested.connect(lambda: self.tool_selected.emit("eyedropper"))
+
+        self.pan_btn.clicked.connect(lambda: self.tool_selected.emit("view"))
+        self.move_btn.clicked.connect(lambda: self.tool_selected.emit("move"))
+        self.brush_btn.clicked.connect(lambda: self.tool_selected.emit("brush"))
+        self.eyedropper_btn.clicked.connect(lambda: self.tool_selected.emit("eyedropper"))
+        self.crop_btn.clicked.connect(lambda: self.tool_selected.emit("crop"))
+        sep()
+
+        self.base_layer_btn = badge_btn("1", "Target Base layer (Layer 1)")
+        self.top_layer_btn = badge_btn("2", "Target overlaid image (Layer 2)")
+        self.base_layer_btn.clicked.connect(lambda: self.layer_selected.emit("base"))
+        self.top_layer_btn.clicked.connect(lambda: self.layer_selected.emit("overlay"))
+
+        lay = self._adjustments
+        self.eraser_btn = icon_btn("eraser", "Eraser (B, Alt+drag to restore)", checkable=True, vector=True)
+        self.restore_btn = icon_btn("restore", "Restore erased pixels (U)", checkable=True, vector=True)
+        self.eraser_btn.clicked.connect(lambda: self.tool_selected.emit("eraser"))
+        self.restore_btn.clicked.connect(lambda: self.tool_selected.emit("restore"))
+        region_btn("magic_erase", "Magic eraser — click a color, then apply (Enter)")
+        region_btn("heal", "Healing brush — paint over a blemish to fill it")
+        self._options_divider = divider()
+        lay.addWidget(self._options_divider)
+        self.dial = AngleDial(self)
+        self.dial.rotation_started.connect(self.angle_started)
+        self.dial.angle_changed.connect(self._on_angle)
+        self.angle_lbl = QLabel("0°", objectName="PhotoCounter")
+        self.angle_lbl.setFixedWidth(34)
+        self.angle_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        lay.addWidget(self.dial)
+        lay.addWidget(self.angle_lbl)
+
+        self.size_slider = QSlider(Qt.Horizontal)
+        self.size_slider.setRange(1, 180)
+        self.size_slider.setValue(24)
+        self.size_slider.setFixedWidth(68)
+        self.size_slider.setFocusPolicy(Qt.NoFocus)
+        self.size_slider.setToolTip("Brush / eraser width in px ([ / ])")
+        self.size_lbl = QLabel("24 px", objectName="PhotoCounter")
+        self.size_lbl.setFixedWidth(40)
+        self.size_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.size_slider.valueChanged.connect(self._on_size)
+        lay.addWidget(self.size_slider)
+        lay.addWidget(self.size_lbl)
+
+        lay = self._actions
+        self._apply_preview = icon_btn("confirm", "Apply color erase (Enter)", vector=True)
+        self._delete_selection = icon_btn("delete_selection", "Erase selected pixels (Delete)", vector=True)
+        self._erase_outside = icon_btn("erase_outside", "Erase everything outside selection (Shift+Delete)", vector=True)
+        self._deselect = icon_btn("deselect", "Cancel preview or clear selection (Esc)", vector=True)
+        self._apply_preview.clicked.connect(self.apply_preview_clicked)
+        self._delete_selection.clicked.connect(self.delete_selection_clicked)
+        self._erase_outside.clicked.connect(self.erase_outside_clicked)
+        self._deselect.clicked.connect(self.deselect_clicked)
+        self.add_btn = icon_btn("add", "Overlay another image on top")
+        self.del_layer_btn = icon_btn("trash", "Remove Layer 2", vector=True)
+        sep()
+        self.undo_btn = icon_btn("undo", "Undo (Ctrl+Z)")
+        self.save_btn = icon_btn("save", "Save composite copy (Ctrl+S)")
+        self.close_btn = icon_btn("close", "Hide edit bar")
+
+        self.add_btn.clicked.connect(self.add_layer_clicked)
+        self.del_layer_btn.clicked.connect(self.remove_layer_clicked)
+        self.undo_btn.clicked.connect(self.undo_clicked)
+        self.save_btn.clicked.connect(self.save_clicked)
+        self.close_btn.clicked.connect(self.close_clicked)
+
+    def measure_for_width(self, available_width: int) -> QSize:
+        for group in (self._adjustments, self._actions, self._details, self._tools, self._rows):
+            group.invalidate()
+        margins = self._rows.contentsMargins()
+        frame = self.contentsMargins()
+        inner_width = available_width - margins.left() - margins.right() - frame.left() - frame.right()
+        details_width = (self._adjustments.sizeHint().width() + self._actions.sizeHint().width()
+                         + self._action_divider.width() + 2 * self._details.spacing())
+        full_width = (self._tools.sizeHint().width() + details_width
+                      + self._tool_divider.width() + 2 * self._rows.spacing())
+
+        wrap_tools = inner_width < full_width
+        wrap_actions = inner_width < details_width
+        self._rows.setDirection(QBoxLayout.TopToBottom if wrap_tools else QBoxLayout.LeftToRight)
+        self._details.setDirection(QBoxLayout.TopToBottom if wrap_actions else QBoxLayout.LeftToRight)
+        self._tool_divider.setVisible(not wrap_tools)
+        self._action_divider.setVisible(not wrap_actions)
+        for group in (self._adjustments, self._actions, self._details, self._tools, self._rows):
+            group.activate()
+        return self.sizeHint()
+
+    def event(self, e) -> bool:
+        handled = super().event(e)
+        if e.type() == QEvent.LayoutRequest and self.isVisible():
+            self.layout_changed.emit()
+        return handled
+
+    def _toggle_palette(self) -> None:
+        if self.palette_popup.isVisible():
+            self.palette_popup.hide()
+            return
+        self.palette_popup.adjustSize()
+        pos = self.swatch_btn.mapToGlobal(self.swatch_btn.rect().topLeft())
+        self.palette_popup.move(pos.x() - self.palette_popup.width() // 2 + 12, pos.y() - self.palette_popup.height() - 8)
+        self.palette_popup.show()
+
+    def _on_palette_color(self, color: QColor) -> None:
+        self.brush_color_changed.emit(color)
+        self.tool_selected.emit("brush")
+
+    def _on_size(self, val: int) -> None:
+        if self._color_mode:
+            self.size_lbl.setText(f"Tolerance {val}")
+            self.tolerance_changed.emit(val)
+            return
+        self.size_lbl.setText(f"{val} px")
+        self.brush_changed.emit(val)
+
+    def _on_angle(self, deg: float) -> None:
+        self.angle_lbl.setText(f"{round(deg)}°")
+        self.angle_changed.emit(deg)
+
+    def sync(self, editor: PhotoEditor, *, has_image: bool, tolerance: int = 28,
+             has_preview: bool = False, has_selection: bool = False) -> None:
+        has_overlay = editor.overlay is not None
+        for tool_name, button in (
+            ("view", self.pan_btn),
+            ("move", self.move_btn),
+            ("brush", self.brush_btn),
+            ("eraser", self.eraser_btn),
+            ("restore", self.restore_btn),
+            ("eyedropper", self.eyedropper_btn),
+            ("crop", self.crop_btn),
+        ):
+            button.setChecked(editor.tool == tool_name)
+        self.move_btn.setEnabled(has_image and has_overlay)
+        self.brush_btn.setEnabled(has_image)
+        self.eraser_btn.setEnabled(has_image)
+        self.restore_btn.setEnabled(has_image)
+        self.eyedropper_btn.setEnabled(has_image)
+        self.crop_btn.setEnabled(has_image)
+        for name, button in self.region_buttons.items():
+            button.setChecked(editor.tool == name)
+            button.setEnabled(has_image)
+        self._apply_preview.setVisible(has_preview)
+        self._delete_selection.setVisible(has_selection)
+        self._erase_outside.setVisible(has_selection)
+        self._deselect.setVisible(has_preview or has_selection)
+        self.swatch_btn.setEnabled(has_image)
+        self.swatch_btn.set_brush(editor.brush_color, editor.brush_opacity)
+        self.palette_popup.sync(editor.brush_color, editor.brush_opacity)
+
+        self.base_layer_btn.setEnabled(has_image)
+        self.top_layer_btn.setEnabled(has_image and has_overlay)
+        self.base_layer_btn.setChecked(editor.active_layer == "base" or not has_overlay)
+        self.top_layer_btn.setChecked(has_overlay and editor.active_layer == "overlay")
+
+        ang = editor.active_angle()
+        self.dial.set_angle(ang)
+        self.dial.setEnabled(has_image)
+        self.angle_lbl.setText(f"{round(ang)}°")
+
+        self._color_mode = editor.tool == "magic_erase"
+        rotating = editor.tool in ("view", "move")
+        self.dial.setVisible(rotating)
+        self.angle_lbl.setVisible(rotating)
+        sizing = self._color_mode or editor.tool in ("brush", "eraser", "restore", "heal")
+        self._options_divider.setVisible(rotating or sizing)
+        self.size_slider.setVisible(sizing)
+        self.size_lbl.setVisible(sizing)
+        if self._color_mode:
+            self.size_lbl.setFixedWidth(self.size_lbl.fontMetrics().horizontalAdvance("Tolerance 100") + 4)
+        else:
+            self.size_lbl.setFixedWidth(40)
+        self.size_slider.blockSignals(True)
+        self.size_slider.setTracking(not self._color_mode)
+        minimum, maximum = (0, 100) if self._color_mode else (1, 180)
+        self.size_slider.setRange(minimum, maximum)
+        self.size_slider.setValue(tolerance if self._color_mode else editor.brush_size)
+        self.size_slider.blockSignals(False)
+        self.size_slider.setToolTip("Color tolerance" if self._color_mode else "Brush / eraser width in px ([ / ])")
+        self.size_lbl.setText(f"Tolerance {tolerance}" if self._color_mode else f"{editor.brush_size} px")
+
+        self.add_btn.setEnabled(has_image)
+        self.del_layer_btn.setEnabled(has_overlay)
+        self.undo_btn.setEnabled(editor.can_undo())
+        self.save_btn.setEnabled(has_image and (editor.dirty or has_overlay))

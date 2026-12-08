@@ -1,0 +1,771 @@
+"""Чтение и запись обложек и тегов аудиофайлов без перекодирования звука.
+
+Поддерживает быстрое чтение встроенных обложек/тегов из MP4 (M4A/M4B), ID3v2 (MP3),
+FLAC и OGG/Opus на чистом Python + резервный разбор и безопасную запись через ffmpeg (-c:a copy).
+"""
+from __future__ import annotations
+
+import base64
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+COVER_FILE_STEMS = ("cover", "folder", "front", "album", "artwork")
+COVER_FILE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+PIC_ATTACHED_FORMATS = frozenset({"m4a", "m4b", "mp4", "mp3", "flac"})
+VORBIS_PIC_FORMATS = frozenset({"ogg", "opus"})
+
+
+@dataclass
+class AudioTags:
+    """Метаданные аудиотрека и его обложка."""
+
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    album_artist: str = ""
+    date: str = ""
+    track: str = ""
+    genre: str = ""
+    cover_bytes: bytes | None = None
+    cover_mime: str = ""
+    cover_from_folder: bool = False
+
+
+def detect_image_mime(data: bytes | None) -> str:
+    """Определить MIME-тип картинки по сигнатуре байтов."""
+    if not data:
+        return ""
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"BM"):
+        return "image/bmp"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return "image/jpeg"
+
+
+def supports_embedded_cover(path: str | Path) -> bool:
+    """True, если контейнер позволяет безопасно вшить/удалить обложку через ffmpeg."""
+    ext = Path(path).suffix.lower().lstrip(".")
+    return ext in PIC_ATTACHED_FORMATS or ext in VORBIS_PIC_FORMATS
+
+
+def supports_metadata_write(path: str | Path) -> bool:
+    """True, если контейнер поддерживает перезапись тегов без перекодирования звука."""
+    ext = Path(path).suffix.lower().lstrip(".")
+    return ext in (PIC_ATTACHED_FORMATS | VORBIS_PIC_FORMATS | {"wav", "wma"})
+
+
+def find_folder_cover(audio_path: str | Path) -> Path | None:
+    """Найти файл обложки рядом с аудиотреком (cover.*, folder.*, <имя_трека>.*)."""
+    p = Path(audio_path)
+    parent = p.parent
+    if not parent.is_dir():
+        return None
+    stems = (p.stem.casefold(), *COVER_FILE_STEMS)
+    candidates: dict[str, Path] = {}
+    try:
+        for item in parent.iterdir():
+            if item.is_file() and item.suffix.lower() in COVER_FILE_EXTS:
+                candidates.setdefault(item.stem.casefold(), item)
+    except OSError:
+        return None
+    for s in stems:
+        if s in candidates:
+            return candidates[s]
+    return None
+
+
+# ==========================================================================
+# Быстрое чтение встроенных тегов и обложки без запуска подпроцессов
+# ==========================================================================
+def _iter_mp4_boxes(buf: bytes, start: int = 0, end: int | None = None):
+    if end is None:
+        end = len(buf)
+    pos = start
+    while pos + 8 <= end:
+        size = int.from_bytes(buf[pos:pos + 4], "big")
+        btype = buf[pos + 4:pos + 8]
+        hdr = 8
+        if size == 1:
+            if pos + 16 > end:
+                break
+            size = int.from_bytes(buf[pos + 8:pos + 16], "big")
+            hdr = 16
+        elif size == 0:
+            size = end - pos
+        if size < hdr or pos + size > end:
+            break
+        yield btype, pos + hdr, pos + size
+        pos += size
+
+
+def _read_mp4_ilst_stream(path: Path) -> bytes | None:
+    """Прочитать только атом moov/udta/meta/ilst, не загружая mdat-поток в память."""
+    size = path.stat().st_size
+    with path.open("rb") as f:
+        def walk_stream(start: int, end: int, trail: tuple[bytes, ...]) -> bytes | None:
+            pos = start
+            while pos + 8 <= end:
+                f.seek(pos)
+                hdr_bytes = f.read(16)
+                if len(hdr_bytes) < 8:
+                    break
+                box_sz = int.from_bytes(hdr_bytes[:4], "big")
+                btype = hdr_bytes[4:8]
+                hdr = 8
+                if box_sz == 1:
+                    if len(hdr_bytes) < 16:
+                        break
+                    box_sz = int.from_bytes(hdr_bytes[8:16], "big")
+                    hdr = 16
+                elif box_sz == 0:
+                    box_sz = end - pos
+                if box_sz < hdr or pos + box_sz > end:
+                    break
+                dstart, dend = pos + hdr, pos + box_sz
+                if btype == trail[0]:
+                    inner = dstart + (4 if btype == b"meta" else 0)
+                    if inner <= dend:
+                        if len(trail) == 1:
+                            if dend - inner <= 32 * 1024 * 1024:
+                                f.seek(inner)
+                                return f.read(dend - inner)
+                            return None
+                        found = walk_stream(inner, dend, trail[1:])
+                        if found is not None:
+                            return found
+                pos = dend
+            return None
+
+        return walk_stream(0, size, (b"moov", b"udta", b"meta", b"ilst"))
+
+
+_ID3V1_GENRES = (
+    "Blues", "Classic Rock", "Country", "Dance", "Disco", "Funk", "Grunge", "Hip-Hop",
+    "Jazz", "Metal", "New Age", "Oldies", "Other", "Pop", "R&B", "Rap", "Reggae", "Rock",
+    "Techno", "Industrial", "Alternative", "Ska", "Death Metal", "Pranks", "Soundtrack",
+    "Euro-Techno", "Ambient", "Trip-Hop", "Vocal", "Jazz+Funk", "Fusion", "Trance",
+    "Classical", "Instrumental", "Acid", "House", "Game", "Sound Clip", "Gospel", "Noise",
+    "AlternRock", "Bass", "Soul", "Punk", "Space", "Meditative", "Instrumental Pop",
+    "Instrumental Rock", "Ethnic", "Gothic", "Darkwave", "Techno-Industrial", "Electronic",
+    "Pop-Folk", "Eurodance", "Dream", "Southern Rock", "Comedy", "Cult", "Gangsta", "Top 40",
+    "Christian Rap", "Pop/Funk", "Jungle", "Native American", "Cabaret", "New Wave",
+    "Psychedelic", "Rave", "Showtunes", "Trailer", "Lo-Fi", "Tribal", "Acid Punk",
+    "Acid Jazz", "Polka", "Retro", "Musical", "Rock & Roll", "Hard Rock",
+)
+
+
+def _read_mp4(path: Path, *, include_cover: bool = True) -> AudioTags:
+    tags = AudioTags()
+    buf = _read_mp4_ilst_stream(path)
+    if not buf:
+        return tags
+    atom_map = {
+        b"\xa9nam": "title",
+        b"\xa9ART": "artist",
+        b"\xa9alb": "album",
+        b"aART": "album_artist",
+        b"\xa9day": "date",
+        b"\xa9gen": "genre",
+    }
+    numeric_genre = ""
+    for btype, dstart, dend in _iter_mp4_boxes(buf, 0, len(buf)):
+        if btype == b"covr" and not include_cover:
+            continue
+        for dtype, vs, ve in _iter_mp4_boxes(buf, dstart, dend):
+            if dtype != b"data" or vs + 8 > ve:
+                continue
+            ind = int.from_bytes(buf[vs:vs + 4], "big")
+            payload = buf[vs + 8:ve]
+            if btype == b"covr" and include_cover and tags.cover_bytes is None and len(payload) > 8:
+                tags.cover_bytes = payload
+                tags.cover_mime = "image/png" if ind == 14 else detect_image_mime(payload)
+            elif btype in atom_map and ind == 1:
+                setattr(tags, atom_map[btype], payload.decode("utf-8", errors="replace").strip("\x00 "))
+            elif btype == b"gnre" and len(payload) >= 2 and not numeric_genre:
+                code = int.from_bytes(payload[:2], "big") - 1
+                if 0 <= code < len(_ID3V1_GENRES):
+                    numeric_genre = _ID3V1_GENRES[code]
+            elif btype == b"trkn" and len(payload) >= 4:
+                num = int.from_bytes(payload[2:4], "big")
+                tot = int.from_bytes(payload[4:6], "big") if len(payload) >= 6 else 0
+                if num:
+                    tags.track = f"{num}/{tot}" if tot else str(num)
+    if not tags.genre and numeric_genre:
+        tags.genre = numeric_genre
+    return tags
+
+
+def _decode_id3_text(encoding: int, raw: bytes) -> str:
+    if encoding == 0:
+        return raw.split(b"\x00", 1)[0].decode("latin-1", errors="replace")
+    if encoding in (1, 2):
+        # UTF-16 с BOM (1) или BE (2): ищем NUL-разделитель строго на чётных границах 2-байтовых слов.
+        for i in range(0, len(raw) - 1, 2):
+            if raw[i] == 0 and raw[i + 1] == 0:
+                raw = raw[:i]
+                break
+        codec = "utf-16" if encoding == 1 else "utf-16-be"
+        return raw.decode(codec, errors="replace").strip("\x00")
+    return raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+
+
+def _split_id3_nul(encoding: int, data: bytes) -> tuple[bytes, bytes]:
+    if encoding in (1, 2):
+        i = 0
+        while i + 1 < len(data):
+            if data[i] == 0 and data[i + 1] == 0:
+                return data[:i], data[i + 2:]
+            i += 2
+        return data, b""
+    idx = data.find(b"\x00")
+    return (data[:idx], data[idx + 1:]) if idx != -1 else (data, b"")
+
+
+def _read_mp3(path: Path, *, include_cover: bool = True) -> AudioTags:
+    tags = AudioTags()
+    with path.open("rb") as f:
+        hdr = f.read(10)
+        if len(hdr) < 10 or hdr[:3] != b"ID3":
+            return tags
+        ver = hdr[3]
+        raw_sz = hdr[6:10]
+        tag_size = ((raw_sz[0] & 0x7F) << 21) | ((raw_sz[1] & 0x7F) << 14) | ((raw_sz[2] & 0x7F) << 7) | (raw_sz[3] & 0x7F)
+        body = f.read(min(tag_size, 32 * 1024 * 1024))
+    pos = 0
+    if hdr[5] & 0x40 and len(body) >= 4:  # extended header
+        ext_sz = int.from_bytes(body[:4], "big")
+        pos = ext_sz if ver == 4 else ext_sz + 4
+    text_map = {
+        "TIT2": "title", "TT2": "title",
+        "TPE1": "artist", "TP1": "artist",
+        "TALB": "album", "TAL": "album",
+        "TPE2": "album_artist", "TP2": "album_artist",
+        "TDRC": "date", "TYER": "date", "TYE": "date",
+        "TRCK": "track", "TRK": "track",
+        "TCON": "genre", "TCO": "genre",
+    }
+    while pos < len(body):
+        if ver == 2:
+            if pos + 6 > len(body):
+                break
+            fid = body[pos:pos + 3].decode("latin-1", errors="ignore")
+            fsz = int.from_bytes(body[pos + 3:pos + 6], "big")
+            fhdr = 6
+        else:
+            if pos + 10 > len(body):
+                break
+            fid = body[pos:pos + 4].decode("latin-1", errors="ignore")
+            raw_fsz = body[pos + 4:pos + 8]
+            if ver == 4:
+                fsz = ((raw_fsz[0] & 0x7F) << 21) | ((raw_fsz[1] & 0x7F) << 14) | ((raw_fsz[2] & 0x7F) << 7) | (raw_fsz[3] & 0x7F)
+            else:
+                fsz = int.from_bytes(raw_fsz, "big")
+            fhdr = 10
+        if not fid.strip("\x00") or fsz <= 0 or pos + fhdr + fsz > len(body):
+            break
+        payload = body[pos + fhdr:pos + fhdr + fsz]
+        pos += fhdr + fsz
+        if fid in text_map and payload:
+            val = _decode_id3_text(payload[0], payload[1:]).strip()
+            field = text_map[fid]
+            if val and not getattr(tags, field):
+                setattr(tags, field, val)
+        elif include_cover and fid == "APIC" and len(payload) > 4 and tags.cover_bytes is None:
+            enc = payload[0]
+            mime_raw, rest = payload[1:].split(b"\x00", 1) if b"\x00" in payload[1:] else (b"image/jpeg", b"")
+            if rest:
+                _pic_type = rest[0]
+                _, img_data = _split_id3_nul(enc, rest[1:])
+                if img_data:
+                    tags.cover_bytes = img_data
+                    mime = mime_raw.decode("latin-1", errors="ignore").strip().lower()
+                    tags.cover_mime = mime if "/" in mime else detect_image_mime(img_data)
+        elif include_cover and fid == "PIC" and len(payload) > 6 and tags.cover_bytes is None:
+            enc = payload[0]
+            _, img_data = _split_id3_nul(enc, payload[5:])
+            if img_data:
+                tags.cover_bytes = img_data
+                tags.cover_mime = detect_image_mime(img_data)
+    return tags
+
+
+def _parse_flac_picture(block: bytes) -> tuple[bytes | None, str]:
+    if len(block) < 32:
+        return None, ""
+    pos = 4  # picture type
+    mime_len = int.from_bytes(block[pos:pos + 4], "big")
+    pos += 4
+    if pos + mime_len + 4 > len(block):
+        return None, ""
+    mime = block[pos:pos + mime_len].decode("latin-1", errors="ignore").lower()
+    pos += mime_len
+    desc_len = int.from_bytes(block[pos:pos + 4], "big")
+    pos += 4 + desc_len + 16  # skip width, height, depth, colors
+    if pos + 4 > len(block):
+        return None, ""
+    data_len = int.from_bytes(block[pos:pos + 4], "big")
+    pos += 4
+    if data_len <= 0 or pos + data_len > len(block):
+        return None, ""
+    img = block[pos:pos + data_len]
+    return img, mime if "/" in mime else detect_image_mime(img)
+
+
+def _apply_vorbis_comment(tags: AudioTags, comment: str, *, include_cover: bool = True) -> None:
+    if "=" not in comment:
+        return
+    k, v = comment.split("=", 1)
+    ku = k.strip().upper()
+    if ku == "METADATA_BLOCK_PICTURE":
+        if include_cover and tags.cover_bytes is None:
+            try:
+                raw_pic = base64.b64decode(v.strip())
+                img, mime = _parse_flac_picture(raw_pic)
+                if img:
+                    tags.cover_bytes = img
+                    tags.cover_mime = mime
+            except Exception:
+                pass
+        return
+    mapping = {
+        "TITLE": "title",
+        "ARTIST": "artist",
+        "ALBUM": "album",
+        "ALBUMARTIST": "album_artist",
+        "ALBUM_ARTIST": "album_artist",
+        "DATE": "date",
+        "YEAR": "date",
+        "TRACKNUMBER": "track",
+        "TRACK": "track",
+        "GENRE": "genre",
+    }
+    if ku in mapping and not getattr(tags, mapping[ku]):
+        setattr(tags, mapping[ku], v.strip())
+
+
+def _read_vorbis_comments_block(tags: AudioTags, data: bytes, *, include_cover: bool = True) -> None:
+    if len(data) < 8:
+        return
+    vlen = int.from_bytes(data[:4], "little")
+    pos = 4 + vlen
+    if pos + 4 > len(data):
+        return
+    count = int.from_bytes(data[pos:pos + 4], "little")
+    pos += 4
+    for _ in range(min(count, 512)):
+        if pos + 4 > len(data):
+            break
+        clen = int.from_bytes(data[pos:pos + 4], "little")
+        pos += 4
+        if clen < 0 or pos + clen > len(data):
+            break
+        _apply_vorbis_comment(tags, data[pos:pos + clen].decode("utf-8", errors="replace"), include_cover=include_cover)
+        pos += clen
+
+
+def _read_flac(path: Path, *, include_cover: bool = True) -> AudioTags:
+    tags = AudioTags()
+    with path.open("rb") as f:
+        if f.read(4) != b"fLaC":
+            return tags
+        while True:
+            hdr = f.read(4)
+            if len(hdr) < 4:
+                break
+            is_last = bool(hdr[0] & 0x80)
+            btype = hdr[0] & 0x7F
+            length = int.from_bytes(hdr[1:4], "big")
+            if length > 32 * 1024 * 1024:
+                break
+            if btype == 6 and not include_cover:
+                f.seek(length, os.SEEK_CUR)
+                if is_last:
+                    break
+                continue
+            data = f.read(length)
+            if len(data) < length:
+                break
+            if btype == 4:
+                _read_vorbis_comments_block(tags, data, include_cover=include_cover)
+            elif btype == 6 and include_cover and tags.cover_bytes is None:
+                img, mime = _parse_flac_picture(data)
+                if img:
+                    tags.cover_bytes = img
+                    tags.cover_mime = mime
+            if is_last:
+                break
+    return tags
+
+
+def _extract_ogg_comments_raw(path: Path, *, max_bytes: int) -> tuple[bytes, list[str]]:
+    """Считать Ogg-пакеты заголовков и вернуть (буфер_после_сигнатуры, сырые_комментарии)."""
+    packets = bytearray()
+    with path.open("rb") as f:
+        head = f.read(max_bytes)
+    pos = 0
+    while pos + 27 <= len(head):
+        if head[pos:pos + 4] != b"OggS":
+            break
+        nsegs = head[pos + 26]
+        if pos + 27 + nsegs > len(head):
+            break
+        seg_table = head[pos + 27:pos + 27 + nsegs]
+        body_len = sum(seg_table)
+        body_start = pos + 27 + nsegs
+        packets.extend(head[body_start:body_start + body_len])
+        pos = body_start + body_len
+        if len(packets) >= max_bytes:
+            break
+    buf = bytes(packets)
+    for sig in (b"OpusTags", b"\x03vorbis"):
+        idx = buf.find(sig)
+        if idx != -1:
+            block = buf[idx + len(sig):]
+            raw: list[str] = []
+            if len(block) >= 8:
+                vlen = struct.unpack_from("<I", block, 0)[0]
+                cpos = 4 + vlen
+                if cpos + 4 <= len(block):
+                    count = struct.unpack_from("<I", block, cpos)[0]
+                    cpos += 4
+                    for _ in range(min(count, 4096)):
+                        if cpos + 4 > len(block):
+                            break
+                        clen = struct.unpack_from("<I", block, cpos)[0]
+                        cpos += 4
+                        if cpos + clen > len(block):
+                            break
+                        raw.append(block[cpos:cpos + clen].decode("utf-8", errors="replace"))
+                        cpos += clen
+            return block, raw
+    return b"", []
+
+
+def _read_ogg(path: Path, *, include_cover: bool = True) -> AudioTags:
+    """Считать Vorbis/Opus-комментарии (включая METADATA_BLOCK_PICTURE) из Ogg-пакетов."""
+    tags = AudioTags()
+    limit = 16 * 1024 * 1024 if include_cover else 512 * 1024
+    block, _ = _extract_ogg_comments_raw(path, max_bytes=limit)
+    if block:
+        _read_vorbis_comments_block(tags, block, include_cover=include_cover)
+    return tags
+
+
+def _unescape_ffmetadata(val: str) -> str:
+    """Снять экранирование формата ffmetadata (\\=, \\;, \\#, \\\\, \\n)."""
+    out: list[str] = []
+    i = 0
+    n = len(val)
+    while i < n:
+        ch = val[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = val[i + 1]
+            out.append("\n" if nxt == "n" else nxt)
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _escape_ffmetadata(val: str) -> str:
+    return (
+        val.replace("\\", "\\\\")
+        .replace("=", "\\=")
+        .replace(";", "\\;")
+        .replace("#", "\\#")
+        .replace("\n", "\\\n")
+    )
+
+
+def _read_tags_via_ffmpeg(path: Path, ffmpeg: str, *, include_cover: bool = True) -> AudioTags:
+    """Резервное чтение текстовых тегов и встроенной обложки через ffmpeg."""
+    tags = AudioTags()
+    flags = 0x08000000 if sys.platform == "win32" else 0
+    try:
+        meta = subprocess.run(
+            [ffmpeg, "-v", "error", "-i", str(path), "-f", "ffmetadata", "-"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, creationflags=flags,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return tags
+    key_map = {
+        "title": "title",
+        "artist": "artist",
+        "album": "album",
+        "album_artist": "album_artist",
+        "date": "date",
+        "track": "track",
+        "genre": "genre",
+    }
+    # Склеиваем логические строки с экранированным переносом ('\' в конце строки)
+    logical_lines: list[str] = []
+    buf_line = ""
+    for raw_line in meta.stdout.splitlines():
+        if buf_line:
+            buf_line += "\n" + raw_line
+        else:
+            buf_line = raw_line
+        # Считаем число подряд идущих '\' в конце строки: нечётное — перенос экранирован
+        bs = len(buf_line) - len(buf_line.rstrip("\\"))
+        if bs % 2 == 1:
+            buf_line = buf_line[:-1]
+            continue
+        logical_lines.append(buf_line)
+        buf_line = ""
+    if buf_line:
+        logical_lines.append(buf_line)
+
+    for line in logical_lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            # Началась секция [CHAPTER] или [STREAM] — глобальные теги трека закончились
+            break
+        if "=" in line and not line.startswith((";", "#")):
+            k, v = line.split("=", 1)
+            field = key_map.get(k.strip().lower())
+            val = _unescape_ffmetadata(v).strip()
+            if field and val:
+                setattr(tags, field, val)
+    # Пробуем вытащить attached picture, если она нужна и есть
+    if include_cover:
+        try:
+            pic = subprocess.run(
+                [ffmpeg, "-v", "error", "-i", str(path), "-map", "0:v:0", "-c:v", "copy", "-f", "image2pipe", "-"],
+                capture_output=True, timeout=15, creationflags=flags,
+            )
+            if pic.returncode == 0 and len(pic.stdout) > 16:
+                tags.cover_bytes = pic.stdout
+                tags.cover_mime = detect_image_mime(pic.stdout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return tags
+
+
+def read_audio_tags(
+    path: str | Path,
+    ffmpeg: str | None = None,
+    *,
+    include_folder_cover: bool = True,
+    include_cover: bool = True,
+) -> AudioTags:
+    """Прочитать теги и обложку аудиотрека (с быстрым парсером + резервом ffmpeg)."""
+    p = Path(path)
+    ext = p.suffix.lower().lstrip(".")
+    tags = AudioTags()
+    try:
+        if ext in ("m4a", "m4b", "mp4"):
+            tags = _read_mp4(p, include_cover=include_cover)
+        elif ext == "mp3":
+            tags = _read_mp3(p, include_cover=include_cover)
+        elif ext == "flac":
+            tags = _read_flac(p, include_cover=include_cover)
+        elif ext in ("ogg", "opus"):
+            tags = _read_ogg(p, include_cover=include_cover)
+    except OSError:
+        tags = AudioTags()
+
+    has_any_text = any((tags.title, tags.artist, tags.album, tags.date, tags.track, tags.genre))
+    if ffmpeg and not has_any_text and (not include_cover or tags.cover_bytes is None):
+        tags = _read_tags_via_ffmpeg(p, ffmpeg, include_cover=include_cover)
+
+    if include_cover and include_folder_cover and tags.cover_bytes is None:
+        cov = find_folder_cover(p)
+        if cov is not None:
+            try:
+                data = cov.read_bytes()
+                if data:
+                    tags.cover_bytes = data
+                    tags.cover_mime = detect_image_mime(data)
+                    tags.cover_from_folder = True
+            except OSError:
+                pass
+    return tags
+
+
+# ==========================================================================
+# Запись тегов и обложки без перекодирования звука
+# ==========================================================================
+def encode_flac_picture(img_bytes: bytes, mime: str | None = None, width: int = 0, height: int = 0) -> str:
+    """Собрать Base64-блок METADATA_BLOCK_PICTURE по спецификации FLAC (тип 3 = Front Cover)."""
+    mime_b = (mime or detect_image_mime(img_bytes) or "image/jpeg").encode("ascii", errors="ignore")
+    block = (
+        struct.pack(">II", 3, len(mime_b))
+        + mime_b
+        + struct.pack(">IIIII", 0, width, height, 24, 0)
+        + struct.pack(">I", len(img_bytes))
+        + img_bytes
+    )
+    return base64.b64encode(block).decode("ascii")
+
+
+def _atomic_replace(src_tmp: Path, dst: Path, *, orig_sig: tuple[int, int] | None = None) -> None:
+    """Атомарная замена файла с коротким ожиданием, если Windows ещё держит дескриптор."""
+    for attempt in range(10):
+        if orig_sig is not None:
+            cur_stat = dst.stat()
+            if (cur_stat.st_size, cur_stat.st_mtime_ns) != orig_sig:
+                raise OSError("Audio file was modified externally while saving tags.")
+        try:
+            os.replace(src_tmp, dst)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.06)
+
+
+def write_audio_tags(
+    path: str | Path,
+    tags: AudioTags,
+    *,
+    ffmpeg: str,
+    cover_action: str = "keep",
+    cover_bytes: bytes | None = None,
+    before_replace: Callable[[], None] | None = None,
+    fields: set[str] | None = None,
+) -> None:
+    """Сохранить теги и обложку в файл с копированием аудиопотока (-c:a copy).
+
+    cover_action:
+      - 'keep': сохранить прежнюю встроенную обложку файла;
+      - 'set': вшить cover_bytes как основную обложку;
+      - 'remove': удалить встроенную обложку из файла.
+    before_replace: опциональный хук (освободить файл в плеере перед os.replace).
+    """
+    p = Path(path)
+    ext = p.suffix.lower().lstrip(".")
+    if not p.is_file():
+        raise FileNotFoundError(f"Audio file not found: {p}")
+    orig_stat = p.stat()
+    orig_sig = (orig_stat.st_size, orig_stat.st_mtime_ns)
+    if cover_action not in ("keep", "set", "remove"):
+        raise ValueError(f"Unknown cover_action: {cover_action}")
+    if not supports_metadata_write(p):
+        raise ValueError(f"Editing tags for .{ext} files is not supported yet.")
+    if cover_action == "set":
+        if not cover_bytes:
+            raise ValueError("No cover image provided.")
+        if not supports_embedded_cover(p):
+            raise ValueError(f".{ext} container does not support embedded cover art.")
+
+    workdir = tempfile.mkdtemp(prefix="silven-tags-")
+    tmp_out = p.with_name(f".{p.stem}.{os.getpid()}.silven-tagtmp{p.suffix}")
+    flags = 0x08000000 if sys.platform == "win32" else 0
+    try:
+        cmd: list[str] = [ffmpeg, "-v", "error", "-y", "-i", str(p)]
+        if ext in VORBIS_PIC_FORMATS:
+            keep_cover: tuple[bytes | None, str] = (None, "")
+            _, raw_comments = _extract_ogg_comments_raw(p, max_bytes=16 * 1024 * 1024)
+            if cover_action == "keep":
+                existing = _read_ogg(p, include_cover=True)
+                keep_cover = (existing.cover_bytes, existing.cover_mime)
+            b64: str | None = None
+            if cover_action == "set" and cover_bytes:
+                b64 = encode_flac_picture(cover_bytes)
+            elif cover_action == "keep" and keep_cover[0]:
+                b64 = encode_flac_picture(keep_cover[0], keep_cover[1])
+            if b64 is not None:
+                # Передаём все исходные комментарии (REPLAYGAIN, DESCRIPTION…) + новую обложку через ffmetadata.
+                lines = [";FFMETADATA1"]
+                for entry in raw_comments:
+                    if "=" not in entry:
+                        continue
+                    ck, cv = entry.split("=", 1)
+                    if ck.strip().upper() == "METADATA_BLOCK_PICTURE":
+                        continue
+                    lines.append(f"{_escape_ffmetadata(ck)}={_escape_ffmetadata(cv)}")
+                lines.append(f"METADATA_BLOCK_PICTURE={_escape_ffmetadata(b64)}")
+                meta_path = Path(workdir) / "vorbis.ffmetadata"
+                meta_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                cmd += ["-i", str(meta_path), "-map", "0:a", "-map_metadata", "0", "-map_metadata:s:a:0", "1:g", "-c:a", "copy"]
+            else:
+                cmd += ["-map", "0:a", "-c:a", "copy"]
+                if cover_action == "remove":
+                    cmd += ["-metadata", "METADATA_BLOCK_PICTURE=", "-metadata:s:a:0", "METADATA_BLOCK_PICTURE="]
+        elif ext in PIC_ATTACHED_FORMATS:
+            if cover_action == "set":
+                cov_ext = {
+                    "image/png": ".png",
+                    "image/webp": ".webp",
+                    "image/bmp": ".bmp",
+                    "image/gif": ".gif",
+                }.get(detect_image_mime(cover_bytes), ".jpg")
+                cov_path = Path(workdir) / f"cover{cov_ext}"
+                cov_path.write_bytes(cover_bytes or b"")
+                cmd += [
+                    "-i", str(cov_path),
+                    "-map", "0:a", "-map", "1:0",
+                    "-c:a", "copy", "-c:v", "mjpeg", "-disposition:v:0", "attached_pic",
+                ]
+                if ext == "mp3":
+                    cmd += ["-id3v2_version", "3",
+                            "-metadata:s:v", "title=Album cover",
+                            "-metadata:s:v", "comment=Cover (front)"]
+            elif cover_action == "remove":
+                cmd += ["-map", "0:a", "-c:a", "copy"]
+                if ext == "mp3":
+                    cmd += ["-id3v2_version", "3"]
+            else:
+                cmd += ["-map", "0:a", "-map", "0:v?", "-c", "copy"]
+                if ext == "mp3":
+                    cmd += ["-id3v2_version", "3"]
+        else:  # wav / wma
+            cmd += ["-map", "0:a", "-c:a", "copy"]
+
+        # Очищаем или записываем каждое редактируемое поле (пустая строка стирает старый тег в ffmpeg)
+        meta_pairs = (
+            ("title", tags.title),
+            ("artist", tags.artist),
+            ("album", tags.album),
+            ("album_artist", tags.album_artist),
+            ("date", tags.date),
+            ("track", tags.track),
+            ("genre", tags.genre),
+        )
+        for key, val in meta_pairs:
+            if fields is not None and key not in fields:
+                continue
+            cmd += ["-metadata", f"{key}={val.strip()}"]
+            if ext in VORBIS_PIC_FORMATS:
+                cmd += ["-metadata:s:a:0", f"{key}={val.strip()}"]
+        cmd.append(str(tmp_out))
+
+        res = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=flags
+        )
+        if res.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+            err = (res.stderr or "").strip() or f"ffmpeg exited with code {res.returncode}"
+            raise RuntimeError(err)
+
+        if before_replace is not None:
+            before_replace()
+        _atomic_replace(tmp_out, p, orig_sig=orig_sig)
+    finally:
+        try:
+            if tmp_out.exists():
+                tmp_out.unlink()
+        except OSError:
+            pass
+        for item in Path(workdir).glob("*"):
+            try:
+                item.unlink()
+            except OSError:
+                pass
+        try:
+            Path(workdir).rmdir()
+        except OSError:
+            pass
