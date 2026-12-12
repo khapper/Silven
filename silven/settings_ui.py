@@ -926,17 +926,18 @@ class SettingsDialog(QDialog):
             [
                 ("Classic borderless (0px)", "legacy"),
                 ("Smooth resize (1px native frame)", "native_1px"),
+                ("Windows title bar (opaque, alpha)", "system"),
             ],
             settings.window_frame_mode,
         )
         card.add_row(
             "Window frame mode",
             self.window_frame_mode,
-            "Applies to all modes. Takes effect after restarting the player.",
+            "Applies to all modes after restart. Windows title bars disable window transparency.",
         )
         self.animations = Switch(settings.animations)
         anim_hint = (
-            "The editing panel slides open, title bar scrolls, fullscreen controls fade in and out"
+            "The editing panel fades in, title bar scrolls, fullscreen controls fade in and out"
             if self.mode == "video"
             else "Title bar scrolls long names and overlays fade smoothly"
         )
@@ -1086,11 +1087,10 @@ class SettingsDialog(QDialog):
         if info is None or not is_newer(info.version, __version__):
             QMessageBox.information(self, APP_NAME, f"You have the latest version of {APP_NAME} (v{__version__}).")
             return
-        notes = f"\n\n{info.notes[:400]}" if info.notes else ""
         ans = QMessageBox.question(
             self,
             f"{APP_NAME} v{info.version}",
-            f"{APP_NAME} v{info.version} is available (current: v{__version__}).{notes}\n\n"
+            f"{APP_NAME} v{info.version} is available (current: v{__version__}).\n\n"
             "Open the GitHub release page?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes,

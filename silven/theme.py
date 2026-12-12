@@ -476,23 +476,7 @@ POPUP_FRAME = ("border: none; border-radius: 0;" if WIN11
                else f"border: 1px solid {SEPARATOR}; border-radius: 0;")
 
 def playback_button_style(size: int, selector: str = "QToolButton") -> str:
-    """Общая кнопка воспроизведения для обеих панелей и мини-режимов."""
-    from PySide6.QtGui import QColor
-
-    def gradient(hex_color):
-        color = QColor(hex_color)
-        return ("qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-                f"stop:0 {color.lighter(117).name()}, stop:0.45 {color.name()}, "
-                f"stop:1 {color.darker(123).name()})")
-
-    inner = size - 2
-    return f"""
-{selector} {{ min-width: {inner}px; max-width: {inner}px; min-height: {inner}px; max-height: {inner}px;
-    border-radius: {size // 2}px; border: 1px solid rgba(255,255,255,65);
-    padding: 0; color: white; background: {gradient(ACCENT)}; }}
-{selector}:hover {{ background: {gradient(ACCENT_HI)}; border-color: rgba(255,255,255,115); }}
-{selector}:pressed {{ background: {QColor(ACCENT).darker(120).name()}; border-color: rgba(0,0,0,45); }}
-"""
+    return f"{selector} {{ padding: 0; border: none; background: transparent; color: {TEXT}; }}"
 
 
 def stylesheet() -> str:
@@ -587,6 +571,7 @@ QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
    нижние панели — полупрозрачные скруглённые плашки, как в просмотре фото */
 #Central[glass="false"] {{ background: {PANEL}; }}
 #Central[glass="true"] {{ background: {_rgba(TINT, TINT_ALPHA)}; }}
+#Central[restoring="true"] {{ background: #101115; }}
 #Central[pip="true"] {{ background: #101115; }}
 #Central[glass="true"] #Bottom {{ background: transparent; border: none; }}
 #Central[glass="true"] #ControlBar {{
@@ -618,17 +603,16 @@ QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
 #ControlBar QToolButton:disabled {{ color: #48484a; }}
 #ControlBar QToolButton::menu-indicator {{ image: none; width: 0; }}
 #ControlBar[mini="true"] QToolButton {{ padding: 0px; }}
-{playback_button_style(40, "#ControlBar QToolButton#PlayButton")}
-{playback_button_style(32, '#ControlBar[mini="true"] QToolButton#PlayButton')}
+#ControlBar QToolButton#PlayButton {{ padding: 0; border: none; background: transparent; }}
 #ControlBar QToolButton#SkipButton {{ min-width: 34px; max-width: 34px; padding: 4px 2px; font-size: 12px; }}
 #ControlBar[mini="true"] QToolButton#SkipButton {{ min-width: 30px; max-width: 30px; padding: 2px; }}
 #ControlBar[mini="true"] QToolButton#FileNavButton {{ padding: 0px; }}
-#ControlBar QToolButton#FrameButton {{ color: {SECONDARY}; font-size: 12px; padding: 4px 9px; }}
+#ControlBar QToolButton#FrameButton {{ color: {TEXT}; font-size: 12px; padding: 4px 9px; }}
 #ControlBar QToolButton#FrameButton:hover {{ color: {TEXT}; }}
-#ControlBar QToolButton#FileNavButton {{ color: {TERTIARY}; padding: 4px 6px; }}
+#ControlBar QToolButton#FileNavButton {{ color: {TEXT}; padding: 4px 6px; }}
 #ControlBar QToolButton#FileNavButton:hover {{ color: {TEXT}; }}
-#ControlBar QToolButton#FileNavButton:disabled {{ color: #3a3a3c; }}
-#ControlBar QToolButton#SpeedButton {{ font-weight: 600; min-width: 44px; }}
+#ControlBar QToolButton#FileNavButton:disabled {{ color: #74747a; }}
+#ControlBar QToolButton#SpeedButton {{ font-weight: 600; padding: 4px 0px; }}
 #ControlBar QToolButton#SpeedButton[changed="true"] {{ color: {ACCENT}; }}
 #ControlBar QToolButton#SubsButton {{
     font-size: 10px; font-weight: 700; color: {TEXT};
@@ -636,7 +620,7 @@ QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
 }}
 #ControlBar QToolButton#SubsButton[active="true"] {{ border-color: {ACCENT}; }}
 #ControlBar QToolButton#SubsButton:hover {{ background: rgba(255,255,255,0.08); }}
-#ControlBar QToolButton#AbButton {{ font-weight: 600; color: {SECONDARY}; }}
+#ControlBar QToolButton#AbButton {{ font-weight: 600; color: {TEXT}; }}
 #ControlBar QToolButton#AbButton[state="a"], #ControlBar QToolButton#AbButton[state="ab"] {{ color: {LOOP}; }}
 #ControlBar QLabel#Time {{ color: {SECONDARY}; font-size: 11px; }}
 #ControlBar QLabel#Time:hover {{ color: {TEXT}; }}

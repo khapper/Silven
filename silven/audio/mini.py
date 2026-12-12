@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import theme
+from ..widgets.common import PlaybackButton
 from ..widgets.sliders import AppleSlider
 from .common import MarqueeLabel, paint_repeat_icon
 
@@ -370,7 +371,7 @@ class MiniPlayerBar(QWidget):
         self.prev_btn = self._icon_btn("prev_file", 11.5, 26)
         self.prev_btn.clicked.connect(self.prev_clicked)
 
-        self.play_btn = QToolButton()
+        self.play_btn = PlaybackButton()
         pf = theme.icon_font(12)
         if pf is not None:
             self.play_btn.setFont(pf)

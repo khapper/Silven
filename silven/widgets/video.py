@@ -189,10 +189,11 @@ class VideoFrame(QWidget):
         self.video.setGeometry((w - vw) // 2, (h - vh) // 2, vw, vh)
 
     def paintEvent(self, e):
-        if self.solid:
-            p = QPainter(self)
-            p.fillRect(self.rect(), QColor(theme.BG))
-            p.end()
+        # Keep an opaque backing under the native mpv surface even when its
+        # swap chain is resizing. Only the letterbox margins may show glass.
+        p = QPainter(self)
+        p.fillRect(self.rect() if self.solid else self.video.geometry(), QColor(theme.BG))
+        p.end()
 
 
 # ==========================================================================

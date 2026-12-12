@@ -667,6 +667,8 @@ def attach_window_chrome(
 ) -> "WindowTitleController":
     """Единая точка настройки безрамочного окна Silven:
     базовый chrome + согласованный режим 0px/1px + _q_windowsCustomMargins + WindowTitleController."""
+    system = frame_mode == "system"
+    translucent = translucent and not system
     glass_frame, highlight = window_frame_options(translucent, frame_mode)
     setup_window_chrome(
         window,
@@ -682,6 +684,7 @@ def attach_window_chrome(
         window,
         mode=mode,
         glass_frame=glass_frame,
+        system_frame=system,
         highlight_active=highlight,
         **titlebar_kwargs,
     )
@@ -696,7 +699,7 @@ def apply_backdrop(
 ) -> bool:
     """Однократно включить DWM/blur backdrop на окне и сохранить результат в window.backdrop."""
     current = bool(getattr(window, "backdrop", False))
-    if not enabled or current:
+    if not enabled or current or getattr(window, "_system_frame", False):
         return current
     if enable_fn is None:
         from .winintegration import enable_backdrop as enable_fn
@@ -918,7 +921,7 @@ class TitleBarContent(QFrame):
         title = self._target.windowTitle() or APP_NAME
         self.title_lbl.set_marquee_enabled(Settings().animations)
         self.title_lbl.setText(title)
-        is_max = self._target.isMaximized() or getattr(self._target, "video_mini_active", False)
+        is_max = self._target.isMaximized()
         self.max_btn.setText(theme.icon("win_restore" if is_max else "win_max"))
         if self._tooltips:
             self.max_btn.setToolTip("Restore" if is_max else "Maximize")
@@ -926,7 +929,7 @@ class TitleBarContent(QFrame):
             self.pin_btn.setChecked(bool(getattr(self._target, "on_top", False)))
         if self.mini_btn.isVisible():
             is_mini = bool(getattr(self._target, "video_mini_active", False) or getattr(self._target, "_mini_mode", False))
-            self.mini_btn.setChecked(is_mini)
+            self.mini_btn.setChecked(is_mini and not self._floating)
             if hasattr(self._target, "idle"):
                 self.mini_btn.setEnabled(not bool(getattr(self._target, "idle", False)))
 
@@ -962,14 +965,20 @@ class TitleBarContent(QFrame):
         if pip:
             self._lay.setContentsMargins(9, 0, 4, 0)
         self._lay.setSpacing(2 if tight else (4 if compact else 6))
-        self.mini_btn.setVisible(not pip and self._on_mini is not None)
+        self.mini_btn.setVisible(self._on_mini is not None)
+        self.mini_btn.setText(theme.icon("back" if pip else "mini"))
+        self.mini_btn.setCheckable(not pip)
+        label = "Return to player" if pip else "Mini player"
+        self.mini_btn.setAccessibleName(label)
+        if self._tooltips:
+            self.mini_btn.setToolTip(label)
         self.min_btn.setVisible(not pip)
         self.queue_btn.setVisible(self._on_queue is not None and show_extra)
         self.settings_btn.setVisible(self._on_settings is not None and show_extra)
         for b in (self.queue_btn, self.settings_btn, self.mini_btn, self.pin_btn,
                   self.min_btn, self.max_btn, self.close_btn):
             side = TITLEBAR_HEIGHT - (6 if pip else 1)
-            b.setFixedSize(side if pip and b is self.close_btn else btn_w, side)
+            b.setFixedSize(side if pip else btn_w, side)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -1070,6 +1079,7 @@ class WindowTitleController(QObject):
         on_settings: Callable[[], None] | None = None,
         is_busy: Callable[[], bool] | None = None,
         native_frame: bool = False,
+        system_frame: bool = False,
         glass_frame: bool = False,
         highlight_active: bool = False,
     ):
@@ -1084,7 +1094,9 @@ class WindowTitleController(QObject):
         self._on_settings = on_settings
         self._is_busy = is_busy or (lambda: False)
         self._highlight_active = highlight_active
-        self._native_frame = native_frame
+        self._system_frame = system_frame
+        window._system_frame = system_frame
+        self._native_frame = native_frame or system_frame
         self._glass_frame = bool(glass_frame)
         self._live_resize = False
         self._native_left_drag = False
@@ -1102,6 +1114,12 @@ class WindowTitleController(QObject):
             on_settings=on_settings,
             parent=window,
         )
+        self._has_actions = any((on_pin, on_queue, on_mini, on_settings))
+        if system_frame:
+            bar = self.compact_bar
+            for widget in (bar.icon_lbl, bar.title_lbl, bar.min_btn, bar.max_btn, bar.close_btn):
+                widget.hide()
+            bar._lay.insertStretch(0, 1)
         self.compact_bar.hide()
 
         self._overlay: TitleOverlay | None = None
@@ -1128,6 +1146,8 @@ class WindowTitleController(QObject):
             self._resize_frame_pending = False
 
     def compact_height(self) -> int:
+        if self._system_frame and not self._has_actions:
+            return 0
         if not self._suppressed and self.mode == MODE_COMPACT and not self.win.isFullScreen():
             return TITLEBAR_HEIGHT
         return 0
@@ -1152,7 +1172,7 @@ class WindowTitleController(QObject):
         changed = mode != self.mode
         self.mode = mode
         self.sync_layout()
-        if changed:
+        if changed and not self._system_frame:
             refresh_window_frame(self.win, self.frameless_active)
 
     def restyle(self) -> None:
@@ -1169,7 +1189,7 @@ class WindowTitleController(QObject):
         """Обновить видимость постоянной шапки или всплывающей шапки PiP."""
         in_fs = self.win.isFullScreen()
         want_compact = (self.mode == MODE_COMPACT) and not in_fs and not self._suppressed
-        self.compact_bar.setVisible(want_compact)
+        self.compact_bar.setVisible(want_compact and (not self._system_frame or self._has_actions))
         self.sync_title()
 
         if (
@@ -1199,7 +1219,7 @@ class WindowTitleController(QObject):
             if t == QEvent.WindowStateChange:
                 sync_maximized_margins(self.win)
                 self.sync_layout()
-                if not self._suppressed:
+                if not self._suppressed and not self._system_frame:
                     if self.frameless_active and self._glass_frame:
                         clear_native_caption_style(self.win, thickframe=True)
                     refresh_window_frame(self.win, self.frameless_active)
@@ -1225,7 +1245,7 @@ class WindowTitleController(QObject):
 
     def handle_native_event(self, event_type, message, *, restoring_maximized=False) -> tuple[bool, int]:
         """Обработка WM_NCCALCSIZE, WM_NCACTIVATE, WM_NCPAINT и WM_NCHITTEST на Windows."""
-        if (sys.platform != "win32"
+        if (getattr(self, "_system_frame", False) or sys.platform != "win32"
                 or QApplication.platformName() != "windows"
                 or bytes(event_type) != b"windows_generic_MSG"):
             return False, 0

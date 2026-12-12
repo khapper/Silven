@@ -15,6 +15,7 @@ from .common import (
     SIDE_COLUMN,
     SIDE_MARGIN,
     ClickLabel,
+    PlaybackButton,
     RoundMenu,
     fmt_time,
     set_prop,
@@ -129,9 +130,7 @@ class ControlBar(QWidget):
         self.shot = self._icon_btn("camera", "Screenshot (S)", self.screenshot_clicked)
         self.fullscreen = self._icon_btn("fullscreen", "Full screen (F)", self.fullscreen_clicked)
 
-        # Сетка 3×2: боковые колонки одной ширины, поэтому
-        #   ✕ стоит ровно над текущим временем, ⛶ — над оставшимся,
-        #   а громкость и инструменты начинаются/заканчиваются вместе с полосой.
+        # The right-hand actions span the timeline and end-time columns.
         center = self._center = QHBoxLayout()
         center.setSpacing(6)
         center.addWidget(self.prev_file)
@@ -150,8 +149,11 @@ class ControlBar(QWidget):
         top.addStretch(1)
         top.addLayout(center)
         top.addStretch(1)
-        for w in (self.audio, self.subs, self.ab, self.speed, self.edit, self.shot):
-            top.addWidget(w)
+        self._actions = QHBoxLayout()
+        self._actions.setSpacing(2)
+        top.addLayout(self._actions)
+        for button in (self.audio, self.subs, self.ab, self.speed, self.edit, self.shot, self.fullscreen):
+            self._actions.addWidget(button)
         self._mini_row = QGridLayout()
         self._mini_row.setColumnStretch(0, 1)
         self._mini_row.setColumnStretch(2, 1)
@@ -193,15 +195,13 @@ class ControlBar(QWidget):
         grid.setColumnMinimumWidth(2, SIDE_COLUMN)
         grid.setColumnStretch(1, 1)
         grid.addWidget(self.close_btn, 0, 0, Qt.AlignLeft | Qt.AlignVCenter)
-        grid.addLayout(top, 0, 1)
-        grid.addWidget(self.fullscreen, 0, 2, Qt.AlignRight | Qt.AlignVCenter)
+        grid.addLayout(top, 0, 1, 1, 2)
         grid.addWidget(self.time, 1, 0, Qt.AlignLeft | Qt.AlignVCenter)
         grid.addWidget(self.seek, 1, 1)
         grid.addWidget(self.time_right, 1, 2, Qt.AlignRight | Qt.AlignVCenter)
 
         grid.addWidget(self._track_row, 2, 0, 1, 3)
 
-        self.edit.toggled.connect(lambda: self._update_responsive())
         self.set_speed(1.0)
         self._update_responsive()
         self._update_time()
@@ -268,7 +268,7 @@ class ControlBar(QWidget):
                 if separate_tracks:
                     self._track_layout.addWidget(button)
                 else:
-                    self._top.insertWidget(5 + index, button)
+                    self._actions.insertWidget(index, button)
         self._track_row.setVisible(separate_tracks)
         self.audio.setVisible(self._audio_available and not self._mini)
         self.subs.setVisible(self._subs_available and not self._mini)
@@ -278,11 +278,10 @@ class ControlBar(QWidget):
             button.setVisible(not self._mini)
         self.fullscreen.setVisible(True)
         self.volume.setVisible(not self._inline_seek and w >= (360 if self._mini else 700))
-        editing = self.edit.isChecked() and not self._mini
         for button in (self.frame_back, self.frame_fwd):
-            button.setVisible(editing and w >= 620)
+            button.setVisible(not self._mini and w >= 560)
         for button in (self.skip_back, self.skip_fwd):
-            button.setVisible(not self._inline_seek and not editing and w >= (300 if self._mini else 560))
+            button.setVisible(self._mini and not self._inline_seek and w >= 300)
         for label in (self.time, self.time_right):
             label.setVisible(not self._mini or (not self._inline_seek and w >= 290))
         if separate_tracks:
@@ -293,6 +292,7 @@ class ControlBar(QWidget):
             self.volume.setFixedWidth(min(86, max(44, (w - 290) // 2)))
             col_w = 36 if not self._inline_seek and w >= 290 else 0
             h_sp, mx, my = 4, 8, 4
+            self._align_mini_volume()
             self.grid.setColumnMinimumWidth(0, col_w)
             self.grid.setColumnMinimumWidth(2, col_w)
             self.grid.setHorizontalSpacing(h_sp)
@@ -305,6 +305,13 @@ class ControlBar(QWidget):
         self.grid.setVerticalSpacing(2)
         compact = w < (740 + extra * 36)
         very_compact = w < (610 + extra * 36)
+
+        # Hidden actions take no slot. Keep the centres on the same pitch
+        # when tracks move to a separate row or A-B disappears.
+        slot = 36 if compact else 42
+        for button in (self.audio, self.subs, self.ab, self.speed, self.edit, self.shot, self.fullscreen):
+            if button.minimumWidth() != slot or button.maximumWidth() != slot:
+                button.setFixedWidth(slot)
 
         if compact:
             if self.frame_back.text() != "‹":
@@ -345,9 +352,18 @@ class ControlBar(QWidget):
             self._aligned = True
             self.align_to_glyphs()
 
+    def _align_mini_volume(self):
+        if self._mini and not self.volume.isHidden():
+            start = max(36, self.time.sizeHint().width()) + 4
+            gap = max(0, start - self.mute.width() - self.volume.pad)
+            if self._mini_sound.spacing() != gap:
+                self._mini_sound.setSpacing(gap)
+
     def align_to_glyphs(self):
         """Значок внутри кнопки отстоит от её края на inset пикселей. Тот же отступ
         даём тексту времени и дорожке перемотки — всё встаёт на одни вертикали."""
+        if self._mini:
+            return
         self.close_btn.ensurePolished()
         inset = self._glyph_inset(self.close_btn)
         self.time.setContentsMargins(inset, 0, 0, 0)
@@ -365,7 +381,7 @@ class ControlBar(QWidget):
         return max(4, round(left_edge + ink.left()))
 
     def _icon_btn(self, name: str, tip: str, signal, size: float = 12.5) -> QToolButton:
-        b = QToolButton()
+        b = PlaybackButton() if name == "play" else QToolButton()
         font = theme.icon_font(size)
         if font is not None:
             b.setFont(font)
@@ -460,6 +476,12 @@ class ControlBar(QWidget):
         self.mute.setText(theme.icon("mute" if muted else "volume"))
 
     def set_seek_step(self, seconds: float):
+        # A tap always advances one frame. A hold repeats at 2 fps per
+        # configured second, bounded to keep reverse decoding responsive.
+        fps = min(20.0, max(2.0, seconds * 2))
+        for button, label in ((self.frame_back, "Previous frame (,)"), (self.frame_fwd, "Next frame (.)")):
+            button.setAutoRepeatInterval(round(1000 / fps))
+            button.setToolTip(f"{label} · Hold to repeat at up to {fps:g} fps")
         for button, direction in ((self.skip_back, "Back"), (self.skip_fwd, "Forward")):
             tip = f"{direction} {seconds:g} s"
             button.setToolTip(tip)
@@ -521,7 +543,7 @@ class ControlBar(QWidget):
         if on:
             self.seek.setFixedHeight(16)
             self.grid.removeWidget(self.close_btn)
-            self.grid.removeWidget(self.fullscreen)
+            self._actions.removeWidget(self.fullscreen)
             self.grid.removeItem(self._top)
             self._top.removeItem(self._center)
             for button in (self.mute, self.volume):
@@ -533,10 +555,10 @@ class ControlBar(QWidget):
             self._mini_row.addWidget(self.fullscreen, 0, 2, Qt.AlignRight)
             self.grid.addLayout(self._mini_row, 0, 0, 1, 3)
             for b, sz, bw, bh in (
-                (self.mute, 10.0, 24, 22),
+                (self.mute, 9.0, 24, 22),
                 (self.prev_file, 9.5, 24, 22),
                 (self.next_file, 9.5, 24, 22),
-                (self.fullscreen, 10.0, 24, 22),
+                (self.fullscreen, 9.0, 24, 22),
                 (self.play, 12.0, 32, 32),
             ):
                 f = theme.icon_font(sz)
@@ -561,8 +583,8 @@ class ControlBar(QWidget):
                 self._top.insertWidget(i, button)
             self._top.insertLayout(3, self._center)
             self.grid.addWidget(self.close_btn, 0, 0, Qt.AlignLeft | Qt.AlignVCenter)
-            self.grid.addLayout(self._top, 0, 1)
-            self.grid.addWidget(self.fullscreen, 0, 2, Qt.AlignRight | Qt.AlignVCenter)
+            self.grid.addLayout(self._top, 0, 1, 1, 2)
+            self._actions.addWidget(self.fullscreen)
             for b, sz in (
                 (self.mute, 12.5),
                 (self.prev_file, 10.0),
@@ -593,6 +615,7 @@ class ControlBar(QWidget):
     def _update_time(self):
         ms = self._paused and self._duration > 0 and not self._mini  # в обычном режиме на паузе — с миллисекундами
         self.time.setText(fmt_time(self._position, ms))
+        self._align_mini_volume()
         end = self._view[1] if getattr(self, "_view", None) else self._duration
         if self._show_remaining:
             self.time_right.setText("−" + fmt_time(max(end - self._position, 0)))

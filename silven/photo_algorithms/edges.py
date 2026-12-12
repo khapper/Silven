@@ -18,69 +18,138 @@ def _pixels(image, np):
     return np.frombuffer(image.bits(), np.uint8).reshape(image.height(), image.width(), 4)
 
 
-def erase_background(image, seed, tolerance, *, cancel=None, contiguous=True):
-    np, cv2 = _libraries()
+# Adapted from PhotoCraft 0.24.6, crates/algo/src/{selection,erase,magnetic}.rs.
+# Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+# MIT license: silven/assets/PhotoCraft-LICENSE.txt.
+def _distance(pixels, key, np):
+    r, g, b = (np.subtract(pixels[..., c], key[c], dtype=np.int16) for c in range(3))
+    hi = np.maximum(np.maximum(r, g), np.maximum(b, 0))
+    lo = np.minimum(np.minimum(r, g), np.minimum(b, 0))
+    opaque = (pixels[..., 3] == 255) & (key[3] == 255)
+    return np.where(opaque, hi - lo, np.maximum(hi, -lo))
 
-    if not image.rect().contains(seed) or (cancel and cancel.is_set()):
-        return QImage()
-    out = image.convertToFormat(QImage.Format_RGBA8888)
-    rgba = _pixels(out, np)
+
+def _color_mask(rgba, seed, tolerance, contiguous, cancel, np, cv2, *, smooth):
     key = rgba[seed.y(), seed.x()].copy()
     if not key[3]:
+        return None
+    limit = round(255 * (max(0, min(100, tolerance)) / 100) ** 2)
+    height, width = rgba.shape[:2]
+    marks = np.empty((height, width), np.uint8)
+    for y in range(0, height, 128):
+        if cancel and cancel.is_set():
+            return None
+        pixels = rgba[y:y + 128]
+        alpha = pixels[..., 3]
+        distance = _distance(pixels, key, np)
+        if limit == 255:
+            marks[y:y + 128] = alpha > 0
+        else:
+            marks[y:y + 128] = ((distance <= limit) & (alpha > 0)
+                                & (np.abs(alpha.astype(np.int16) - int(key[3])) <= limit))
+    if cancel and cancel.is_set():
+        return None
+    if contiguous:
+        cv2.floodFill(marks, None, (seed.x(), seed.y()), 2, flags=4)
+        marks = (marks == 2).astype(np.uint8) * 255
+    else:
+        marks *= 255
+    if cancel and cancel.is_set():
+        return None
+    if not smooth or not limit or limit == 255:
+        return marks
+
+    # Only the outer ring gets partial coverage. Never propagate the fringe.
+    ring = cv2.subtract(cv2.dilate(marks, np.ones((3, 3), np.uint8)), marks)
+    for y in range(0, height, 128):
+        if cancel and cancel.is_set():
+            return None
+        yy, xx = np.nonzero(ring[y:y + 128])
+        if not len(xx):
+            continue
+        yy += y
+        edge = rgba[yy, xx]
+        over = np.maximum(_distance(edge, key, np) - limit, 0)
+        alpha = np.minimum(edge[:, 3], key[3]).astype(np.int32)
+        coverage = ((np.maximum(216 - over, 0) * alpha + 108) // 216).astype(np.uint8)
+        # Preserve isolated one-pixel strokes between two background samples.
+        for dx, dy in ((1, 0), (0, 1)):
+            a = rgba[np.maximum(yy - dy, 0), np.maximum(xx - dx, 0)]
+            b = rgba[np.minimum(yy + dy, height - 1), np.minimum(xx + dx, width - 1)]
+            thin = ((_distance(a, key, np) <= limit) & (_distance(b, key, np) <= limit)
+                    & (a[:, 3] == key[3]) & (b[:, 3] == key[3]) & (over > 32))
+            coverage[thin] = 0
+        marks[yy, xx] = coverage
+    return marks
+
+
+def erase_background(image, seed, tolerance, *, cancel=None, contiguous=True):
+    if not image.rect().contains(seed) or (cancel and cancel.is_set()):
         return QImage()
-    # Считаем расстояние полосами, чтобы не держать несколько float-копий всего фото.
-    # Ограничиваем отклонение каждого канала. Мелкий шаг у начала шкалы
-    # позволяет убрать шум JPEG, сохранив светлые детали рядом с фоном.
-    t = max(0, min(100, tolerance)) / 100
-    limit = round(255 * t * t)
-    feather = min(12, limit // 3)
-    alpha = rgba[:, :, 3]
-    mask = np.empty(alpha.shape, np.uint8)
-    for y in range(0, out.height(), 256):
+    np, cv2 = _libraries()
+    out = image.convertToFormat(QImage.Format_RGBA8888)
+    rgba = _pixels(out, np)
+    mask = _color_mask(rgba, seed, tolerance, contiguous, cancel, np, cv2, smooth=True)
+    if mask is None:
+        return QImage()
+    for y in range(0, out.height(), 128):
         if cancel and cancel.is_set():
             return QImage()
-        pixels = rgba[y:y + 256]
-        diff = pixels[:, :, :3].astype(np.float32) - key[:3]
-        distance = np.max(np.abs(diff), axis=2)
-        mask[y:y + 256] = (distance <= limit) & (pixels[:, :, 3] > 0)
-    if contiguous:
-        cv2.floodFill(mask, None, (seed.x(), seed.y()), 2, flags=4)
-        mask = (mask == 2).astype(np.uint8)
-    if cancel and cancel.is_set():
-        return QImage()
-    # На внешнем крае снимаем примесь цвета фона. Нулевой допуск остаётся точным.
-    if feather and limit < 255:
-        border = cv2.dilate(mask, np.ones((3, 3), np.uint8)) - mask
-        for y in range(0, out.height(), 256):
-            if cancel and cancel.is_set():
-                return QImage()
-            pixels = rgba[y:y + 256]
-            edge = border[y:y + 256].astype(bool)
-            if not edge.any():
-                continue
-            colors = pixels[edge].astype(np.float32)
-            delta = colors[:, :3] - key[:3]
-            span = np.maximum(1, np.where(delta > 0, 255 - key[:3], key[:3]))
-            keep = np.max(np.abs(delta) / span, axis=1)
-            distance = np.max(np.abs(delta), axis=1)
-            keep = np.maximum(keep, np.clip((distance - limit) / feather, 0, 1))
-            keep = np.maximum(.5, keep)
-            colors[:, :3] = key[:3] + delta / keep[:, None]
-            colors[:, 3] *= keep
-            pixels[edge] = np.clip(colors, 0, 255).astype(np.uint8)
-    rgba[mask != 0] = 0
+        pixels = rgba[y:y + 128]
+        alpha = pixels[:, :, 3]
+        keep = 255 - mask[y:y + 128]
+        alpha[:] = (alpha.astype(np.uint16) * keep + 127) // 255
+        # Conversion to premultiplied ARGB clears RGB where alpha is zero.
     return out.convertToFormat(QImage.Format_ARGB32_Premultiplied)
 
 
-def trace_edges(image, points, radius, *, cancel):
+def wand_selection(image, seed, tolerance, *, cancel, contiguous=True):
+    from PySide6.QtCore import QRect
+    from PySide6.QtGui import QRegion
+
+    path = QPainterPath()
+    if not image.rect().contains(seed) or cancel.is_set():
+        return path
+    np, cv2 = _libraries()
+    src = image.convertToFormat(QImage.Format_RGBA8888)
+    mask = _color_mask(_pixels(src, np), seed, tolerance, contiguous, cancel, np, cv2, smooth=False)
+    if mask is None:
+        return path
+    # Merge identical scan lines; preserve holes and disconnected islands.
+    rects = []
+    top = 0
+    for y in range(1, len(mask) + 1):
+        if cancel.is_set():
+            return path
+        if y < len(mask) and np.array_equal(mask[top], mask[y]):
+            continue
+        ends = np.flatnonzero(np.diff(mask[top], prepend=np.uint8(0), append=np.uint8(0)))
+        if len(rects) + len(ends) // 2 > 50000:
+            return "Too many color regions. Try Local or reduce the tolerance."
+        rects.extend(QRect(int(x), top, int(end - x), y - top) for x, end in ends.reshape(-1, 2))
+        top = y
+    if rects:
+        # Balanced unions avoid copying every prior scan line for each run.
+        regions = [QRegion(r) for r in rects]
+        while len(regions) > 1:
+            if cancel.is_set():
+                return path
+            regions = [a.united(b) for a, b in zip(regions[::2], regions[1::2])] + (
+                regions[-1:] if len(regions) % 2 else [])
+        path.addRegion(regions[0])
+    return path
+
+
+def trace_edges(image, points, radius, *, cancel, closed=True):
     """Ищем плавный контур в узкой полосе вдоль нарисованной линии."""
     np, cv2 = _libraries()
 
     path = QPainterPath()
-    if cancel.is_set() or len(points) < 3:
+    if cancel.is_set() or len(points) < (3 if closed else 2):
         return path
-    rgba = image.convertToFormat(QImage.Format_RGBA8888)
-    pixels = _pixels(rgba, np)
+    radius = max(1, min(32, int(radius)))
+    rgba = image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+    pixels = np.frombuffer(rgba.constBits(), np.uint8).reshape(image.height(), -1, 4)
     xy = np.array([(p.x(), p.y()) for p in points], np.float32)
     lengths = np.r_[0., np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))]
     if lengths[-1] < 2:
@@ -95,11 +164,45 @@ def trace_edges(image, points, radius, *, cancel):
     # Выборка полосы вместо градиентов по всему изображению.
     grid[:, :, 0] = grid[:, :, 0].clip(0, image.width() - 1)
     grid[:, :, 1] = grid[:, :, 1].clip(0, image.height() - 1)
-    samples = pixels[grid[:, :, 1].astype(int), grid[:, :, 0].astype(int)]
-    gradient = cv2.Sobel(samples, cv2.CV_32F, 1, 0, ksize=3)
-    score = np.max(np.abs(gradient), axis=2).clip(0, 600) / 8 - np.abs(offsets) * 12 / radius
-    # Штраф за скачок на соседнюю границу, в том числе на текстуру внутри объекта.
-    penalty = abs(offsets[:, None] - offsets) * 5
+    # Sample the original Sobel field in small tiles along the guide. Computing
+    # gradients after straightening the strip would distort diagonal edges.
+    score = np.empty(grid.shape[:2], np.float32)
+    batch = max(8, int(192 / max(1, steps[1])))
+    for start in range(0, len(grid), batch):
+        if cancel.is_set():
+            return path
+        band = grid[start:start + batch]
+        x, y = band.astype(np.int32).transpose(2, 0, 1)
+        x0, y0 = max(0, int(x.min()) - 3), max(0, int(y.min()) - 3)
+        tile = pixels[y0:int(y.max()) + 4, x0:int(x.max()) + 4]
+        x -= x0
+        y -= y0
+        gx = cv2.Sobel(tile, cv2.CV_32F, 1, 0, scale=1 / 1020)
+        gy = cv2.Sobel(tile, cv2.CV_32F, 0, 1, scale=1 / 1020)
+        strength = np.minimum(np.sqrt(gx * gx + gy * gy), 1)
+        field = strength.max(axis=2)
+        channel = strength[y, x].argmax(axis=2)
+        sx, sy = gx[y, x, channel], gy[y, x, channel]
+        dx = (np.sign(sx) * (abs(sx) >= .4142 * abs(sy))).astype(np.int32)
+        dy = (np.sign(sy) * (abs(sy) >= .4142 * abs(sx))).astype(np.int32)
+        mag = field[y, x]
+        before = field[(y - dy).clip(0, len(tile) - 1), (x - dx).clip(0, tile.shape[1] - 1)]
+        after = field[(y + dy).clip(0, len(tile) - 1), (x + dx).clip(0, tile.shape[1] - 1)]
+        ridge = (mag >= .1) & (mag >= before) & (mag >= after)
+        denom = before - 2 * mag + after
+        shift = np.divide(.5 * (before - after), denom, out=np.zeros_like(mag),
+                          where=ridge & (denom < -1e-6)).clip(-.5, .5)
+        nx, ny = normal[start:start + batch].T
+        align = abs(sx * nx[:, None] + sy * ny[:, None]) / np.maximum(np.hypot(sx, sy), 1e-6)
+        direction = np.where(mag >= .05, np.arccos(align.clip(0, 1)) * (4 / (3 * np.pi)), 2 / 3)
+        good = ((mag - .1) / .1).clip(0, 1) * (.6 + .4 * mag)
+        score[start:start + batch] = (.43 * ridge + .43 * good - .14 * direction
+                                      - .4 * abs(offsets) / (radius + 1.5))
+        band[:, :, 0] = np.where(ridge, x + x0 + .5 + shift * dx, band[:, :, 0])
+        band[:, :, 1] = np.where(ridge, y + y0 + .5 + shift * dy, band[:, :, 1])
+    # Dynamic programming along the stroke keeps the route in pointer order.
+    jump = abs(offsets[:, None] - offsets)
+    penalty = np.where(jump <= max(2, np.ceil(steps[1])), jump * .16, np.inf)
     parent = np.empty(score.shape, np.int16)
     for i in range(1, len(line)):
         if cancel.is_set():
@@ -112,7 +215,10 @@ def trace_edges(image, points, radius, *, cancel):
         line[i] = grid[i, j]
         if i:
             j = parent[i, j]
+    if not closed:
+        line[0], line[-1] = xy[0], xy[-1]
     for i, point in enumerate(line):
         (path.lineTo if i else path.moveTo)(QPointF(*point))
-    path.closeSubpath()
+    if closed:
+        path.closeSubpath()
     return path

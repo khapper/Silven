@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import (
     QBoxLayout,
@@ -16,7 +16,6 @@ from PySide6.QtWidgets import (
     QSlider,
     QToolButton,
     QVBoxLayout,
-    QWidget,
 )
 
 from . import theme
@@ -1016,102 +1015,6 @@ class PhotoEditor:
         return out
 
 
-class AngleDial(QWidget):
-    """Плавный круговой регулятор угла (-180°..+180°): 0.35°/px (Shift: 0.1°/px), колесо ±1°."""
-
-    rotation_started = Signal()
-    angle_changed = Signal(float)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._angle: float = 0.0
-        self._drag_start_x: float | None = None
-        self._drag_start_angle: float = 0.0
-        self._drag_started: bool = False
-        self._wheel_timer = QTimer(self, singleShot=True, interval=400)
-        self.setFixedSize(26, 26)
-        self.setCursor(Qt.SizeHorCursor)
-        self.setToolTip("Free rotation (drag left/right · Shift — fine · wheel ±1° · double-click resets)")
-
-    def angle(self) -> float:
-        return self._angle
-
-    def set_angle(self, angle: float) -> None:
-        norm = ((float(angle) + 180.0) % 360.0) - 180.0
-        if abs(norm - self._angle) > 1e-4:
-            self._angle = norm
-            self.update()
-
-    def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton:
-            self._drag_start_x = e.position().x()
-            self._drag_start_angle = self._angle
-            self._drag_started = False
-            e.accept()
-
-    def mouseMoveEvent(self, e):
-        if self._drag_start_x is not None and (e.buttons() & Qt.LeftButton):
-            dx = e.position().x() - self._drag_start_x
-            sens = 0.12 if (e.modifiers() & Qt.ShiftModifier) else 0.35
-            raw = self._drag_start_angle + dx * sens
-            snapped = float(round(raw))
-            ang = ((snapped + 180.0) % 360.0) - 180.0
-            if abs(ang - self._angle) >= 0.5:
-                if not self._drag_started:
-                    self._drag_started = True
-                    self.rotation_started.emit()
-                self._angle = 0.0 if abs(ang) < 1e-4 else ang
-                self.update()
-                self.angle_changed.emit(self._angle)
-            e.accept()
-
-    def mouseReleaseEvent(self, e):
-        if self._drag_start_x is not None:
-            self._drag_start_x = None
-            self._drag_started = False
-            e.accept()
-
-    def mouseDoubleClickEvent(self, e):
-        if e.button() == Qt.LeftButton:
-            self._drag_start_x = None
-            self._drag_started = False
-            if abs(self._angle) >= 1e-4:
-                self.rotation_started.emit()
-                self._angle = 0.0
-                self.update()
-                self.angle_changed.emit(0.0)
-            e.accept()
-
-    def wheelEvent(self, e):
-        dy = e.angleDelta().y()
-        if not dy:
-            return
-        step = 5.0 if (e.modifiers() & Qt.ShiftModifier) else 1.0
-        if not self._wheel_timer.isActive():
-            self.rotation_started.emit()
-        self._wheel_timer.start()
-        self.set_angle(self._angle + (step if dy > 0 else -step))
-        self.angle_changed.emit(self._angle)
-        e.accept()
-
-    def paintEvent(self, e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        cx, cy = self.width() * 0.5, self.height() * 0.5
-        r = min(cx, cy) - 2.5
-        p.setPen(QPen(QColor(255, 255, 255, 110), 1.4))
-        p.setBrush(QColor(255, 255, 255, 18))
-        p.drawEllipse(QPointF(cx, cy), r, r)
-        rad = math.radians(self._angle - 90.0)
-        tip = QPointF(cx + math.cos(rad) * (r - 1.5), cy + math.sin(rad) * (r - 1.5))
-        p.setPen(QPen(QColor(theme.ACCENT), 2.0, Qt.SolidLine, Qt.RoundCap))
-        p.drawLine(QPointF(cx, cy), tip)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#ffffff"))
-        p.drawEllipse(QPointF(cx, cy), 2.0, 2.0)
-        p.end()
-
-
 class _ColorSwatchButton(QToolButton):
     """Круглая кнопка-индикатор цвета кисти с учётом прозрачности."""
 
@@ -1239,7 +1142,7 @@ class BrushPalettePopup(QFrame):
 
 
 class PhotoEditBar(QFrame):
-    """Компактная иконочная панель инструментов редактора фото (слои + кисть + ластик + компас + обрезка)."""
+    """Компактная иконочная панель инструментов редактора фото (слои + кисть + ластик + обрезка)."""
 
     tool_selected = Signal(str)
     layer_selected = Signal(str)
@@ -1251,8 +1154,6 @@ class PhotoEditBar(QFrame):
     deselect_clicked = Signal()
     brush_color_changed = Signal(QColor)
     brush_opacity_changed = Signal(float)
-    angle_started = Signal()
-    angle_changed = Signal(float)
     add_layer_clicked = Signal()
     remove_layer_clicked = Signal()
     undo_clicked = Signal()
@@ -1340,7 +1241,7 @@ class PhotoEditBar(QFrame):
         self._details.setAlignment(self._actions, Qt.AlignHCenter)
 
         lay = self._tools
-        self.pan_btn = icon_btn("pan", "Pan / view mode (Esc)", checkable=True, vector=True)
+        self.pan_btn = icon_btn("pan", "Pan (Esc) / drag a corner to rotate (Shift: 15 degrees)", checkable=True, vector=True)
         self.move_btn = icon_btn("move", "Move object • Drag a corner to resize • Drag just outside to rotate", checkable=True, vector=True)
         sep()
         self.brush_btn = icon_btn("brush", "Brush tool (D)", checkable=True, vector=True)
@@ -1370,13 +1271,13 @@ class PhotoEditBar(QFrame):
         self.select_btn.setIconSize(QSize(14, 14))
         self.selection_names = {
             "rectangle": "Rectangle", "ellipse": "Ellipse", "lasso": "Lasso",
-            "polygon": "Polygon", "magnetic_lasso": "Magnetic",
+            "polygon": "Polygon", "magnetic_lasso": "Magnetic", "magic_wand": "Magic Wand",
         }
         self.select_btn.clicked.connect(self._selection_menu)
         # Сохраняем действия для вызова с клавиатуры и из меню.
         from PySide6.QtGui import QAction
         for key, title in self.selection_names.items():
-            action = QAction(title, self)
+            action = QAction("Magnetic Lasso (anchors)" if key == "magnetic_lasso" else title, self)
             action.setCheckable(True)
             action.triggered.connect(lambda checked=False, name=key: self.tool_selected.emit(name))
             self.region_buttons[key] = action
@@ -1404,22 +1305,13 @@ class PhotoEditBar(QFrame):
         self.restore_btn.clicked.connect(lambda: self.tool_selected.emit("restore"))
         region_btn("magic_erase", "Magic eraser — click a color, then apply (Enter)")
         region_btn("heal", "Healing brush — paint over a blemish to fill it")
-        self.connected_btn = label_btn("Local", "Erase matching pixels touching the clicked area")
+        self.connected_btn = label_btn("Local", "Match pixels connected to the clicked area")
         self.connected_btn.setChecked(True)
         self.connected_btn.setFixedWidth(max(self.connected_btn.sizeHint().width(), 64))
         self.connected_btn.toggled.connect(self._change_scope)
         self._change_scope(True)
         self._options_divider = divider()
         lay.addWidget(self._options_divider)
-        self.dial = AngleDial(self)
-        self.dial.rotation_started.connect(self.angle_started)
-        self.dial.angle_changed.connect(self._on_angle)
-        self.angle_lbl = QLabel("0°", objectName="PhotoCounter")
-        self.angle_lbl.setFixedWidth(34)
-        self.angle_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        lay.addWidget(self.dial)
-        lay.addWidget(self.angle_lbl)
-
         self.size_slider = QSlider(Qt.Horizontal)
         self.size_slider.setRange(1, 180)
         self.size_slider.setValue(24)
@@ -1465,7 +1357,10 @@ class PhotoEditBar(QFrame):
         self.close_btn.clicked.connect(self.close_clicked)
 
     def measure_for_width(self, available_width: int) -> QSize:
-        compact = available_width < 450 and not self.swatch_btn.isHidden()
+        compact = available_width < 490
+        spacing = 1 if compact else 3
+        if self._tools.spacing() != spacing:
+            self._tools.setSpacing(spacing)
         style = Qt.ToolButtonIconOnly if compact else Qt.ToolButtonTextBesideIcon
         if self.select_btn.toolButtonStyle() != style:
             self.select_btn.setToolButtonStyle(style)
@@ -1518,8 +1413,8 @@ class PhotoEditBar(QFrame):
 
     def _change_scope(self, local: bool):
         self.connected_btn.setText("Local" if local else "All")
-        tip = ("Erase only the connected area. Click to match the entire layer."
-               if local else "Erase matching colors across the layer. Click to limit to one area.")
+        tip = ("Match only the connected area. Click to match the entire layer."
+               if local else "Match colors across the layer. Click to limit to one area.")
         self.connected_btn.setToolTip(tip)
         self.connected_btn.setAccessibleName(tip)
         self.contiguous_changed.emit(local)
@@ -1532,11 +1427,7 @@ class PhotoEditBar(QFrame):
         self.size_lbl.setText(f"{val} px")
         self.brush_changed.emit(val)
 
-    def _on_angle(self, deg: float) -> None:
-        self.angle_lbl.setText(f"{round(deg)}°")
-        self.angle_changed.emit(deg)
-
-    def sync(self, editor: PhotoEditor, *, has_image: bool, tolerance: int = 28,
+    def sync(self, editor: PhotoEditor, *, has_image: bool, tolerance: int = 35,
              has_preview: bool = False, has_selection: bool = False) -> None:
         has_overlay = editor.overlay is not None
         for tool_name, button in (
@@ -1559,7 +1450,11 @@ class PhotoEditBar(QFrame):
             button.setChecked(editor.tool == name)
             button.setEnabled(has_image)
         self.select_btn.setText(self.selection_names.get(editor.tool, "Select"))
-        self.select_btn.setToolTip("Choose rectangle, ellipse, free, polygonal or magnetic lasso")
+        icon = {"magic_wand": "magic_erase", "magnetic_lasso": "magnetic_lasso"}.get(editor.tool, "lasso")
+        if self.select_btn.property("selectionIcon") != icon:
+            self.select_btn.setIcon(_make_tool_icon(icon))
+            self.select_btn.setProperty("selectionIcon", icon)
+        self.select_btn.setToolTip("Select by shape, lasso or color (Magic Wand)")
         self.swatch_btn.setVisible(editor.tool in ("brush", "eyedropper"))
         self.eyedropper_btn.setVisible(editor.tool in ("brush", "eyedropper"))
         self.add_btn.setVisible(not has_selection)
@@ -1570,12 +1465,12 @@ class PhotoEditBar(QFrame):
         self.top_layer_btn.setVisible(has_overlay)
         self.move_btn.setVisible(has_overlay)
         self.del_layer_btn.setVisible(has_overlay and not has_selection)
-        self.connected_btn.setVisible(editor.tool == "magic_erase")
+        self.connected_btn.setVisible(editor.tool in ("magic_erase", "magic_wand"))
         # Резервируем место, чтобы ползунок не смещался при пересчёте превью.
         for button in (self._apply_preview, self._deselect):
             policy = button.sizePolicy()
-            if policy.retainSizeWhenHidden() != (editor.tool == "magic_erase"):
-                policy.setRetainSizeWhenHidden(editor.tool == "magic_erase")
+            if policy.retainSizeWhenHidden() != (editor.tool in ("magic_erase", "magic_wand")):
+                policy.setRetainSizeWhenHidden(editor.tool in ("magic_erase", "magic_wand"))
                 button.setSizePolicy(policy)
         self._apply_preview.setVisible(has_preview)
         self._delete_selection.setVisible(has_selection)
@@ -1590,17 +1485,9 @@ class PhotoEditBar(QFrame):
         self.base_layer_btn.setChecked(editor.active_layer == "base" or not has_overlay)
         self.top_layer_btn.setChecked(has_overlay and editor.active_layer == "overlay")
 
-        ang = editor.active_angle()
-        self.dial.set_angle(ang)
-        self.dial.setEnabled(has_image)
-        self.angle_lbl.setText(f"{round(ang)}°")
-
-        self._color_mode = editor.tool == "magic_erase"
-        rotating = editor.tool in ("view", "move")
-        self.dial.setVisible(rotating)
-        self.angle_lbl.setVisible(rotating)
+        self._color_mode = editor.tool in ("magic_erase", "magic_wand")
         sizing = self._color_mode or editor.tool in ("brush", "eraser", "restore", "heal")
-        self._options_divider.setVisible(rotating or sizing)
+        self._options_divider.setVisible(sizing)
         self.size_slider.setVisible(sizing)
         self.size_lbl.setVisible(sizing)
         if self._color_mode:

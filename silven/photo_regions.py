@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import math
 import weakref
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import lru_cache
 from threading import Event
 from typing import Protocol
 
@@ -14,12 +14,11 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QTransfo
 
 from . import theme
 from .photo_algorithms import LASSOS
-from .photo_algorithms.edges import erase_background, trace_edges
+from .photo_algorithms.edges import erase_background, trace_edges, wand_selection
 from .photo_editor import OverlayLayer
 from .photo_transform import TransformDrag, hit_test, hover_cursor
 
 _WORKERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="photo-region")
-_MASK_THRESHOLD = bytes([0] * 128 + [1] * 128)
 
 
 class ColorEraseOperation(Protocol):
@@ -33,6 +32,7 @@ class _RegionRequest:
     image_key: int
     tool: str
     layer: str
+    segment: tuple[QPointF, QPointF] | None = None
 
 
 def _mask(path: QPainterPath, bounds) -> QImage:
@@ -48,72 +48,64 @@ def _mask(path: QPainterPath, bounds) -> QImage:
     return mask
 
 
+@lru_cache(maxsize=1)
+def _heal_engine():
+    import ctypes as ct
+    import sys
+
+    from .paths import ASSETS_DIR
+
+    if sys.platform != "win32":
+        return None
+    try:
+        fn = ct.CDLL(str(ASSETS_DIR / "silven_heal.dll")).silven_heal
+    except (OSError, AttributeError):
+        import logging
+        logging.getLogger(__name__).warning("Native Heal unavailable, using OpenCV", exc_info=True)
+        return None
+    fn.argtypes = [ct.c_size_t, ct.c_size_t, ct.c_void_p, ct.c_void_p, ct.CFUNCTYPE(ct.c_int)]
+    fn.restype = ct.c_int
+    return fn
+
+
 def heal_region(image: QImage, path: QPainterPath, *, cancel: Event | None = None) -> QImage:
-    """Fill a brush mask from the nearest known pixels, working inward."""
-    bounds = path.boundingRect().toAlignedRect().adjusted(-2, -2, 2, 2).intersected(image.rect())
-    if bounds.isEmpty():
+    """PhotoCraft Remove, restricted to a sampling window around the stroke."""
+    import ctypes as ct
+
+    stop = cancel or Event()
+    area = path.boundingRect().toAlignedRect().intersected(image.rect())
+    if stop.is_set() or area.isEmpty():
         return QImage()
+    margin = max(32, min(512, max(area.width(), area.height()) * 3 // 4))
+    bounds = area.adjusted(-margin, -margin, margin, margin).intersected(image.rect())
     mask = _mask(path, bounds).convertToFormat(QImage.Format_Alpha8)
-    if mask.isNull():
-        return QImage()
     patch = image.copy(bounds).convertToFormat(QImage.Format_RGBA8888)
-    if patch.isNull():
+    if mask.isNull() or patch.isNull() or stop.is_set():
         return QImage()
-    pixels = patch.bits()
-    weights = mask.constBits()
-    width, height = patch.width(), patch.height()
-    stride = patch.bytesPerLine()
-    mask_stride = mask.bytesPerLine()
-    missing = bytearray(width * height)
-    for y in range(height):
-        if cancel is not None and cancel.is_set():
+    w, h = patch.width(), patch.height()
+    engine = _heal_engine()
+    if engine is not None and w * h <= 4194304:
+        # Alpha8 scanlines can contain padding. Rust expects tightly packed rows.
+        rows = mask.bits()
+        stride = mask.bytesPerLine()
+        packed = rows if stride == w else bytearray().join(rows[y*stride:y*stride+w] for y in range(h))
+        pixels = (ct.c_ubyte * (w*h*4)).from_buffer(patch.bits())
+        weights = (ct.c_ubyte * (w*h)).from_buffer(packed)
+        if not engine(w, h, pixels, weights, ct.CFUNCTYPE(ct.c_int)(stop.is_set)):
             return QImage()
-        start = y * mask_stride
-        missing[y * width:(y + 1) * width] = bytes(weights[start:start + width]).translate(_MASK_THRESHOLD)
-
-    def neighbors(x, y):
-        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            nx, ny = x + dx, y + dy
-            if 0 <= nx < width and 0 <= ny < height:
-                yield nx, ny
-
-    front = deque()
-    index = missing.find(b"\x01")
-    while index != -1:
-        if cancel is not None and cancel.is_set():
+    else:
+        # Bound peak memory for oversized strokes or platforms without the DLL.
+        from .photo_algorithms.edges import _libraries, _pixels
+        np, cv2 = _libraries()
+        rgba = _pixels(patch, np)
+        hole = np.frombuffer(mask.constBits(), np.uint8).reshape(h, -1)[:, :w] >= 128
+        if not np.any((~hole) & (rgba[:, :, 3] != 0)):
             return QImage()
-        x, y = index % width, index // width
-        if any(not missing[ny * width + nx] and pixels[ny * stride + nx * 4 + 3]
-               for nx, ny in neighbors(x, y)):
-            front.append((x, y))
-            missing[index] = 2
-        index = missing.find(b"\x01", index + 1)
-    if not front:
+        missing = hole.astype(np.uint8)
+        rgba[:, :, :3] = cv2.inpaint(rgba[:, :, :3], missing, 3, cv2.INPAINT_NS)
+        rgba[:, :, 3] = cv2.inpaint(rgba[:, :, 3], missing, 3, cv2.INPAINT_NS)
+    if stop.is_set():
         return QImage()
-    while front:
-        if cancel is not None and cancel.is_set():
-            return QImage()
-        updates = []
-        for _ in range(len(front)):
-            x, y = front.popleft()
-            samples = [
-                pixels[ny * stride + nx * 4:ny * stride + nx * 4 + 4]
-                for ny in range(max(0, y - 2), min(height, y + 3))
-                for nx in range(max(0, x - 2), min(width, x + 3))
-                if not missing[ny * width + nx] and pixels[ny * stride + nx * 4 + 3]
-            ]
-            updates.append((x, y, bytes(sum(sample[c] for sample in samples) // len(samples)
-                                        for c in range(4))))
-        for x, y, color in updates:
-            offset = y * stride + x * 4
-            pixels[offset:offset + 4] = color
-            missing[y * width + x] = 0
-            for nx, ny in neighbors(x, y):
-                index = ny * width + nx
-                if missing[index] == 1:
-                    missing[index] = 2
-                    front.append((nx, ny))
-    del pixels
     result = image.convertToFormat(QImage.Format_ARGB32_Premultiplied).copy()
     painter = QPainter(result)
     painter.setCompositionMode(QPainter.CompositionMode_Source)
@@ -183,7 +175,7 @@ class RegionTools(QObject):
         super().__init__(view)
         self.view = view
         self._erase_color = color_eraser
-        self.tolerance = 28
+        self.tolerance = 35
         self.contiguous = True
         self._job = None
         self._cancel = None
@@ -203,8 +195,13 @@ class RegionTools(QObject):
         self.frame = None
         self.drag = None
         self.background = None
+        self._selection_committed = False
         self.original_path = None
         self.polygon_tip = None
+        self.magnetic_points = False
+        self._segments: list[QPainterPath] = []
+        self._tip_path = QPainterPath()
+        self._closing_path = False
         self.previous_selection = QPainterPath()
         self.combine = Qt.NoModifier
 
@@ -247,10 +244,59 @@ class RegionTools(QObject):
             return None
         return hit
 
+    def _next_segment(self):
+        # Only one worker at a time. Pinned edges take priority over pointer
+        # updates, which coalesce to the latest position while a job runs.
+        if self._request or not self.magnetic_points or not self.stroke:
+            return
+        i = len(self._segments)
+        if i < len(self.stroke) - 1:
+            end = self.stroke[i + 1]
+        elif self._closing_path:
+            end = self.stroke[0]
+        elif self.polygon_tip is not None and self.polygon_tip != self.stroke[i]:
+            end = self.polygon_tip
+        else:
+            return
+        from functools import partial
+        pair = (self.stroke[i], end)
+        radius = min(32, max(3, round(10 / self._scale())))
+        self._submit(partial(trace_edges, closed=False), pair, radius, segment=pair)
+
+    def _segment_ready(self, pair, path):
+        if not self.magnetic_points or not self.stroke:
+            return
+        start, end = pair
+        if not isinstance(path, QPainterPath) or path.isEmpty():
+            path = QPainterPath(start)
+            path.lineTo(end)
+        i = len(self._segments)
+        if i + 1 < len(self.stroke) and end == self.stroke[i + 1]:
+            self._segments.append(path)
+        elif i + 1 == len(self.stroke) and self._closing_path and end == self.stroke[0]:
+            outline = self._outline()
+            outline.connectPath(path)
+            outline.closeSubpath()
+            self.stroke = None
+            self.magnetic_points = self._closing_path = False
+            self._segments.clear()
+            self._select(outline)
+            return
+        elif i + 1 == len(self.stroke) and not self._closing_path:
+            self._tip_path = path
+            if end == self.polygon_tip:
+                self.view.update()
+                return
+        self._next_segment()
+        self.view.update()
+
     def hover(self, base_point):
         point = self._point(base_point)
-        if self.stroke and self.view.editor.tool == "polygon":
+        if self.stroke and (self.view.editor.tool == "polygon" or self.magnetic_points):
+            if self._closing_path:
+                return
             self.polygon_tip = point
+            self._next_segment()
             self.view.update()
         hover_cursor(self.view, self._hit(point))
 
@@ -258,18 +304,27 @@ class RegionTools(QObject):
         point = self._point(base_point)
         source = self.source()
         tool = self.view.editor.tool
-        if tool == "polygon" and self.stroke:
+        if (tool == "polygon" or self.magnetic_points) and self.stroke:
+            if self._closing_path:
+                return
             d = point - self.stroke[0]
             if len(self.stroke) >= 3 and math.hypot(d.x(), d.y()) * self._scale() < 7:
                 self.finish_polygon()
-            elif point != self.stroke[-1]:
+            elif point != self.stroke[-1] and source.rect().contains(point.toPoint()):
+                if (self.magnetic_points and self._request is None and not self._tip_path.isEmpty()
+                        and self._tip_path.currentPosition() == point):
+                    self._segments.append(self._tip_path)
+                self._tip_path = QPainterPath()
                 self.stroke.append(point)
                 self.polygon_tip = None
+                self._next_segment()
             self.view.update()
             return
         combine = modifiers & (Qt.ShiftModifier | Qt.AltModifier)
         hit = self._hit(point)
         if hit and not combine:
+            self.seed = None
+            self._cancel_job()
             if self.background is None:
                 background, pixels, origin = cut_selection(source, self.selection)
                 if pixels.isNull():
@@ -282,14 +337,14 @@ class RegionTools(QObject):
             return
         old = self.selection
         self.clear()
-        if combine and tool in LASSOS:
+        if combine and (tool in LASSOS or tool == "magic_wand"):
             self.previous_selection = old
             self.combine = combine
         seed = QPoint(math.floor(point.x()), math.floor(point.y()))
         if not source.rect().contains(seed):
             self.view.changed.emit()
             return
-        if tool == "magic_erase":
+        if tool in ("magic_erase", "magic_wand"):
             self.seed = seed
             self._preview_color()
         else:
@@ -300,6 +355,9 @@ class RegionTools(QObject):
 
     def _preview_color(self):
         from functools import partial
+        if self.view.editor.tool == "magic_wand":
+            self._submit(partial(wand_selection, contiguous=self.contiguous), self.seed, self.tolerance)
+            return
         operation = self._erase_color if self.contiguous else partial(erase_background, contiguous=False)
         self._submit(operation, self.seed, self.tolerance)
 
@@ -310,6 +368,12 @@ class RegionTools(QObject):
     def finish_polygon(self):
         if self.stroke and len(self.stroke) >= 3:
             self.polygon_tip = None
+            if self.magnetic_points:
+                self._closing_path = True
+                self._tip_path = QPainterPath()
+                self._next_segment()
+                self.view.update()
+                return
             path = self._outline()
             path.closeSubpath()
             self.stroke = None
@@ -363,14 +427,16 @@ class RegionTools(QObject):
             source = self.source()
             point = QPointF(min(source.width(), max(0.0, point.x())),
                             min(source.height(), max(0.0, point.y())))
-            if self.view.editor.tool == "polygon":
-                self.polygon_tip = point
+            if self.view.editor.tool == "polygon" or self.magnetic_points:
+                if not self._closing_path:
+                    self.polygon_tip = point
+                    self._next_segment()
             elif self.view.editor.tool in ("rectangle", "ellipse"):
                 self.stroke[1:] = [point]
             elif point != self.stroke[-1]:
                 if self.live_outline is not None:
                     d = point - self.stroke[-1]
-                    if math.hypot(d.x(), d.y()) * self._scale() < 2:
+                    if math.hypot(d.x(), d.y()) * self._scale() < (6 if len(self.stroke) == 1 else 2):
                         return
                     radius = min(32, max(3, round(7 / self._scale())))
                     self.live_outline.lineTo(snap_to_edge(source, point, radius))
@@ -382,10 +448,34 @@ class RegionTools(QObject):
         if self.seed is not None:
             self._cancel_job()
             self._color_timer.start()
+            if self.view.editor.tool == "magic_wand":
+                self.selection = QPainterPath()
+                self.frame = None
+                self.view.changed.emit()
             if not self.preview.isNull():
                 self.preview = QImage()
                 self.view.changed.emit()
             self.view.update()
+
+    def has_pending_edit(self):
+        return (self.drag is not None or self.stroke is not None or self.seed is not None
+                or self._request is not None or not self.preview.isNull()
+                or (not self._selection_committed and not self.selection.isEmpty()))
+
+    def undo_pending(self):
+        if self.drag:
+            return self.handle_key("ESC")
+        if self.stroke and (self.view.editor.tool == "polygon" or self.magnetic_points):
+            return self.handle_key("BS")
+        previous = self.previous_selection
+        self.clear()
+        if not previous.isEmpty():
+            self._select(previous)
+        else:
+            self.view._show_hint("Cancelled")
+            self.view.changed.emit()
+            self.view.update()
+        return True
 
     def handle_key(self, name):
         if self.drag and name in ("ESC", "ENTER"):
@@ -394,13 +484,20 @@ class RegionTools(QObject):
                 self.drag = None
             else:
                 self._finish_drag()
+            self.view.changed.emit()
             self.view.update()
             return True
-        if self.view.editor.tool == "polygon" and self.stroke:
+        if (self.view.editor.tool == "polygon" or self.magnetic_points) and self.stroke:
             if name == "BS":
+                self._cancel_job()
+                self._closing_path = False
+                self._tip_path = QPainterPath()
+                self.polygon_tip = None
                 self.stroke.pop()
+                del self._segments[max(0, len(self.stroke) - 1):]
                 if not self.stroke:
-                    self.clear()
+                    return self.undo_pending()
+                self.view.changed.emit()
                 self.view.update()
                 return True
             if name == "ENTER":
@@ -434,6 +531,17 @@ class RegionTools(QObject):
             if self.view.editor.tool in ("rectangle", "ellipse"):
                 bounds = QRectF(self.stroke[0], self.stroke[-1]).normalized()
                 (path.addRect if self.view.editor.tool == "rectangle" else path.addEllipse)(bounds)
+                return path
+            if self.magnetic_points:
+                path.moveTo(self.stroke[0])
+                for edge in self._segments:
+                    path.connectPath(edge)
+                for anchor in self.stroke[len(self._segments) + 1:]:
+                    path.lineTo(anchor)
+                if not self._tip_path.isEmpty():
+                    path.connectPath(self._tip_path)
+                elif self.polygon_tip is not None:
+                    path.lineTo(self.polygon_tip)
                 return path
             path.moveTo(self.stroke[0])
             for point in self.stroke[1:]:
@@ -479,6 +587,7 @@ class RegionTools(QObject):
             self._paint_fragment(painter)
             painter.end()
             self.selection = self._transform().map(self.original_path)
+            self._selection_committed = True
             self.view.apply_region_result(result)
 
     def release(self, base_point, modifiers=Qt.NoModifier):
@@ -486,8 +595,15 @@ class RegionTools(QObject):
         if self.drag:
             self.move(base_point, modifiers)
             self._finish_drag()
-        elif self.stroke and tool != "polygon":
+        elif self.stroke and tool != "polygon" and not self.magnetic_points:
             self.move(base_point, modifiers)
+            if tool == "magnetic_lasso" and len(self.stroke) == 1:
+                self.magnetic_points = True
+                self.live_outline = None
+                self.view.changed.emit()
+                self.view._show_hint("Click anchors · Backspace to undo · Enter to close")
+                self.view.update()
+                return
             if tool == "heal":
                 self._submit(heal_region, self._heal_path())
             elif tool == "magnetic_lasso" and len(self.stroke) >= 3:
@@ -520,13 +636,14 @@ class RegionTools(QObject):
         self.view.apply_region_result(result)
         return True
 
-    def _submit(self, operation, *args):
+    def _submit(self, operation, *args, segment=None):
         self._cancel_job()
         source = self.source()
         editor = self.view.editor
-        request = _RegionRequest(source.cacheKey(), editor.tool, editor.active_layer)
+        request = _RegionRequest(source.cacheKey(), editor.tool, editor.active_layer, segment)
         self._request = request
-        self.view._show_hint("Processing region…")
+        if segment is None:
+            self.view._show_hint("Processing region…")
         self._cancel = Event()
         self._job = _WORKERS.submit(operation, QImage(source), *args, cancel=self._cancel)
         target = weakref.ref(self)
@@ -548,6 +665,8 @@ class RegionTools(QObject):
                     pass
 
         self._job.add_done_callback(finish)
+        if segment is None:
+            self.view.changed.emit()
 
     def _receive(self, request: _RegionRequest, result: object) -> None:
         if request is not self._request:
@@ -560,14 +679,25 @@ class RegionTools(QObject):
         if (request.image_key != source.cacheKey() or request.tool != editor.tool
                 or request.layer != editor.active_layer):
             return
-        if isinstance(result, QPainterPath) and editor.tool == "magnetic_lasso":
+        if request.segment is not None:
+            self._segment_ready(request.segment, result)
+            return
+        if isinstance(result, str) and editor.tool == "magic_wand":
+            self.view._show_hint(result)
+            self.view.changed.emit()
+            return
+        if isinstance(result, QPainterPath) and editor.tool in ("magnetic_lasso", "magic_wand"):
+            if result.isEmpty():
+                self.view._show_hint("No matching region")
+                self.view.changed.emit()
+                return
             self._select(result)
             return
         if not isinstance(result, QImage) or result.isNull() or result.size() != source.size():
             self.view._show_hint("No matching region or usable surrounding pixels")
         elif editor.tool == "magic_erase":
             self.preview = result
-            self.view._show_hint("Enter to erase · Esc to cancel")
+            self.view._show_hint("Enter to erase · Undo or Esc to cancel")
         else:
             self.view.apply_region_result(result)
         self.view.changed.emit()
@@ -607,6 +737,13 @@ class RegionTools(QObject):
                 pen.setCosmetic(True)
                 painter.setPen(pen)
                 painter.drawPath(path)
+            if self.magnetic_points and self.stroke:
+                painter.setBrush(QColor(theme.ACCENT))
+                painter.setPen(QPen(Qt.white, 0))
+                size = 3.5 / self._scale()
+                for i, point in enumerate(self.stroke):
+                    radius = size if i else size * 1.5
+                    painter.drawEllipse(point, radius, radius)
             if self.frame:
                 rect = self.frame.rect
                 painter.translate(rect.center())

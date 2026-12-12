@@ -78,7 +78,8 @@ class MainWindow(QMainWindow):
         self.cfg = Settings()
         # «Стекло»: как в просмотре фото — размытый рабочий стол за панелями.
         # Прозрачность окна задаётся до его создания (поэтому — после перезапуска).
-        self.glass = sys.platform == "win32" and self.cfg.glass
+        self._system_frame = self.cfg.window_frame_mode == "system"
+        self.glass = sys.platform == "win32" and self.cfg.glass and not self._system_frame
         self._glass_frame, self._highlight_caption = window_frame_options(self.glass, self.cfg.window_frame_mode)
         from ..widgets.common import apply_tooltip_policy
         apply_tooltip_policy(self.cfg.show_tooltips)
@@ -179,7 +180,7 @@ class MainWindow(QMainWindow):
         bl.setContentsMargins(0, 0, 0, 0)
         bl.setSpacing(0)
         self._bottom_layout = bl
-        bl.addWidget(self.bar)
+        bl.addWidget(self.bar, 0, Qt.AlignBottom)
 
         self.central = QWidget(objectName="Central")
         self.central.setAttribute(Qt.WA_StyledBackground)
@@ -193,6 +194,7 @@ class MainWindow(QMainWindow):
             self,
             mode="compact",
             glass_frame=self._glass_frame,
+            system_frame=self._system_frame,
             highlight_active=self._highlight_caption,
             animations=lambda: self.cfg.animations,
             on_pin=self.toggle_on_top,
@@ -333,6 +335,10 @@ class MainWindow(QMainWindow):
             from ctypes import wintypes
 
             msg = wintypes.MSG.from_address(int(message))
+            # Qt paints the client area. Avoid a Windows background fill
+            # while the native video child and the backing store resize.
+            if msg.message == 0x0014 and not getattr(self, "_system_frame", False):  # WM_ERASEBKGND
+                return True, 1
             if msg.message == 0x0112:  # WM_SYSCOMMAND
                 command = int(msg.wParam) & 0xFFF0
                 if command == 0xF030 and mini:
@@ -348,8 +354,10 @@ class MainWindow(QMainWindow):
                 win_dpi = int(get_dpi(wintypes.HWND(msg.hWnd))) if get_dpi is not None else 0
                 dpr = (win_dpi / 96.0) if win_dpi > 0 else max(float(self.devicePixelRatioF()), 1.0)
                 pad = round(RESIZE_BORDER * 2 * dpr) if self._titlebar.frameless_active else 0
+                frame_w = round((self.frameGeometry().width() - self.width()) * dpr) if self._system_frame else 0
+                frame_h = round((self.frameGeometry().height() - self.height()) * dpr) if self._system_frame else 0
                 nl, nt, nr, nb = snap_pip_sizing_rect(
-                    (rect.left, rect.top, rect.right, rect.bottom),
+                    (rect.left, rect.top, rect.right - frame_w, rect.bottom - frame_h),
                     int(msg.wParam),
                     self.video_frame.aspect or 16 / 9,
                     min_w=round(self.minimumWidth() * dpr),
@@ -358,7 +366,7 @@ class MainWindow(QMainWindow):
                     max_h=round(self.maximumHeight() * dpr),
                     pad=pad,
                 )
-                rect.left, rect.top, rect.right, rect.bottom = nl, nt, nr, nb
+                rect.left, rect.top, rect.right, rect.bottom = nl, nt, nr + frame_w, nb + frame_h
                 return True, 1
             if mini and msg.message == 0x02E0:  # WM_DPICHANGED — пересчёт лимитов экрана и оверлеев
                 self._mini_screen_change()
@@ -662,7 +670,7 @@ class MainWindow(QMainWindow):
             self.exit_fullscreen()
         if self.crop_ctrl.cropping:
             self.cancel_crop()
-        self.editing._stop_edit_anim()
+        self.editing.finish_panel_transition()
         edit = self.editing.existing_panel
         edit_visible = edit is not None and not edit.isHidden()
         rect = self.normalGeometry() if was_maximized or self.isMinimized() else self.geometry()
@@ -1365,7 +1373,7 @@ class MainWindow(QMainWindow):
     def edit(self): return self.editing.edit
     def _edit_visible(self) -> bool: return self.editing._edit_visible()
     def _edit_wanted(self) -> bool: return self.editing._edit_wanted()
-    def _stop_edit_anim(self) -> None: self.editing._stop_edit_anim()
+    def _stop_edit_anim(self) -> None: self.editing.finish_panel_transition()
     def toggle_edit(self) -> None:
         if not self.video_mini_active:
             if not self._edit_wanted() and self.fullscreen._window_hud:

@@ -48,6 +48,8 @@ class FullscreenController:
         self._was_maximized: bool = False
         self._restoring_maximized = False
         ctx = host if isinstance(host, QObject) else None
+        self._restore_glass = QTimer(ctx, singleShot=True)
+        self._restore_glass.timeout.connect(self._finish_restore)
         self.hide_timer = QTimer(ctx, singleShot=True, interval=1200)
         self.hide_timer.timeout.connect(self._autohide_bar)
         # В полном экране следим за курсором сами: события мыши от окна mpv
@@ -131,6 +133,12 @@ class FullscreenController:
         # поля вокруг кадра: в «стекле» — прозрачные, в полном экране — чёрные
         h.video_frame.set_solid(not (h.backdrop and not h.isFullScreen()))
 
+    def _finish_restore(self) -> None:
+        h = self.host
+        set_prop(h.central, "restoring", "false")
+        self._update_frame_fill()
+        h.central.update()
+
     def _bottom_margins(self) -> None:
         h = self.host
         # в «стекле» нижние панели — отдельные скруглённые плашки с отступами;
@@ -152,11 +160,10 @@ class FullscreenController:
         h = self.host
         if h.isFullScreen() or h.video_mini_active:
             return
-        if h.editing.panel_animating:
-            return  # панель ещё выезжает — пересчитаем по окончании
         need = 340
         if h._edit_visible() and not self._window_hud:
-            self._fit_edit_to(h.central.width())
+            margins = h._bottom_layout.contentsMargins()
+            self._fit_edit_to(h.central.width() - margins.left() - margins.right())
             chrome = h.height() - h.central.height()  # заголовок и рамка не входят
             extra = h._titlebar.compact_height() if getattr(h, "_titlebar", None) is not None else 0
             need = max(need, 120 + extra + h.bottom.heightForWidth(h.central.width()) + max(chrome, 0))
@@ -215,8 +222,14 @@ class FullscreenController:
         h = self.host
         if h.isFullScreen():
             return
+        if self._restore_glass.isActive():
+            self._restore_glass.stop()
+            set_prop(h.central, "restoring", "false")
         if h.video_mini_active:
             h.exit_video_mini()
+        h.editing.finish_panel_transition()
+        self.freeze_mini_motion()
+        self.hide_timer.stop()
         self._was_maximized = h.isMaximized()
         self._win_poll.stop()
         self._window_hud = False
@@ -226,6 +239,7 @@ class FullscreenController:
             self.hud_win = HudWindow(h)
         h.setUpdatesEnabled(False)
         try:
+            self.hud_win.hide()
             self.hud_win.setMinimumSize(0, 0)
             self.hud_win.setMaximumSize(16777215, 16777215)
             if h.bottom.parentWidget() is not self.hud_win:
@@ -237,7 +251,7 @@ class FullscreenController:
             h.bar.set_fullscreen(True)
             h.video_frame.set_solid(True)
             h.showFullScreen()
-            self.hud_win.hide()
+            h.layout_.activate()
             self._fs_poll.start()
         finally:
             h.setUpdatesEnabled(True)
@@ -249,12 +263,19 @@ class FullscreenController:
         h = self.host
         if not h.isFullScreen():
             return
+        h.editing.finish_panel_transition()
         self.hide_timer.stop()
         self._fs_poll.stop()
         if self._hud_anim is not None:
             self._hud_anim.stop()
         self._hud_offset = 0
-        h.setUpdatesEnabled(False)
+        # Keep a solid backing during the native resize and the first paint.
+        # Disabling the whole window also freezes the native mpv child.
+        if h.glass:
+            self._restore_glass.stop()
+            set_prop(h.central, "restoring", "true")
+            h.central.repaint()
+        h.bottom.setUpdatesEnabled(False)
         try:
             self.hud_win.hide()
             self.hud_win.setWindowOpacity(1.0)
@@ -278,10 +299,21 @@ class FullscreenController:
             h.layout_.addWidget(h.bottom)
             h.bar.set_fullscreen(False)
             h.bottom.show()
-            self._update_frame_fill()
+            if not h.glass:
+                self._update_frame_fill()
             self.sync_autohide_mode()
+            self._fit_min_height()
+            h.layout_.activate()
+            h._bottom_layout.activate()
         finally:
-            h.setUpdatesEnabled(True)
+            h.bottom.setUpdatesEnabled(True)
+            if h.glass:
+                # Commit the opaque backing before allowing transparent margins again.
+                h.repaint()
+                if sys.platform == "win32" and QApplication.platformName() == "windows":
+                    import ctypes
+                    ctypes.windll.dwmapi.DwmFlush()
+                self._restore_glass.start(80)
         self._sync_click_overlay()
         # Пересчитать высоту панели монтажа под ширину обычного окна, даже если Resize не пришёл.
         QTimer.singleShot(0, h._fit_min_height)
@@ -294,7 +326,7 @@ class FullscreenController:
         geo = h.screen().geometry()
         # С панелью монтажа нужно больше места: при ~1440 px карточки встают в один ряд.
         wide = h._edit_visible()
-        w = min(max(1040, h.bottom.sizeHint().width() + 16) if wide else 1040, geo.width() - 80)
+        w = geo.width() - 80
         if wide:
             m = h._bottom_layout.contentsMargins()
             self._fit_edit_to(w - m.left() - m.right())  # ряды карточек — по ширине полосы
@@ -322,12 +354,12 @@ class FullscreenController:
             self._sync_mini_hud_box()
         elif self.hud_win.geometry() != rect:
             self.hud_win.setGeometry(rect)
+            self.hud_win.lay.activate()
+            h._bottom_layout.activate()
         if not self._hud_shown():
             if h.cfg.animations:
-                self._hud_offset = 0 if mini else 16
+                self._hud_offset = 0
                 self.hud_win.setWindowOpacity(0.0)
-                if not mini:
-                    self.hud_win.setGeometry(rect.translated(0, 16))
                 self._animate_hud(True)
             else:
                 self.hud_win.setWindowOpacity(1.0)
@@ -336,7 +368,7 @@ class FullscreenController:
         self.hide_timer.start()
 
     def _animate_hud(self, show: bool) -> None:
-        """Панель в полном экране всплывает снизу и проявляется; гаснет при скрытии."""
+        """Fade at the final position, including when reversing a hide."""
         if self._hud_anim is None:
             self._hud_anim = QVariantAnimation(timer_ctx_of(self.host))
             self._hud_anim.valueChanged.connect(self._hud_step)
@@ -352,17 +384,6 @@ class FullscreenController:
     def _hud_step(self, v) -> None:
         v = float(v)
         self.hud_win.setWindowOpacity(v)
-        if self._hud_anim.endValue() == 1.0:  # всплытие: съезжаем на место
-            off = 0 if self.host.video_mini_active else round(16 * (1.0 - v))
-            if off != self._hud_offset:
-                delta = self._hud_offset - off
-                self._hud_offset = off
-                if self.host.video_mini_active and not self.host.isFullScreen():
-                    self._sync_mini_hud_box()
-                elif self._window_hud and not self.host.isFullScreen():
-                    self.sync_window_hud_geometry()
-                else:
-                    self.hud_win.move(self.hud_win.x(), self.hud_win.y() - delta)
 
     def _hud_done(self) -> None:
         if self._hud_anim.endValue() == 0.0:
@@ -509,7 +530,7 @@ class FullscreenController:
         if wide:
             m = h._bottom_layout.contentsMargins()
             self._fit_edit_to(avail_w - m.left() - m.right())
-        w = min(max(min(avail_w, 960), h.bottom.sizeHint().width() + 16) if wide else min(avail_w, 1040), avail_w)
+        w = avail_w
         h.bar._update_responsive(w)
         h._bottom_layout.invalidate()
         h_px = h.bottom.heightForWidth(w)
@@ -767,6 +788,7 @@ class FullscreenController:
     def shutdown(self) -> None:
         """Остановить таймеры/анимации и закрыть вспомогательные окна HUD и клик-оверлея."""
         h = self.host
+        self._restore_glass.stop()
         self.hide_timer.stop()
         self._fs_poll.stop()
         self._mini_poll.stop()

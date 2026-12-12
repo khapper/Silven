@@ -64,7 +64,7 @@ from ..titlebar import (
     start_system_drag,
     sync_titlebar_on_show,
 )
-from ..widgets.common import RoundMenu, fmt_time
+from ..widgets.common import PlaybackButton, RoundMenu, fmt_time
 from ..widgets.sliders import SeekSlider
 from ..winintegration import reveal_in_explorer
 from .common import (
@@ -191,6 +191,7 @@ class AudioWindow(QWidget):
         self._playlists_pane = None
         self._active_saved_playlist = None
         self.cfg = Settings()
+        self._system_frame = self.cfg.window_frame_mode == "system"
         self._glass_frame_mode, self._classic_caption = window_frame_options(True, self.cfg.window_frame_mode)
         if "--audio-native-frame" in sys.argv:
             self._glass_frame_mode = self._classic_caption = False
@@ -208,7 +209,7 @@ class AudioWindow(QWidget):
             title=APP_NAME,
             # Альфа-канал нужен до создания HWND, в том числе если стекло
             # впервые включат из настроек уже открытого плеера.
-            translucent=TRANSLUCENT,
+            translucent=TRANSLUCENT and not self._system_frame,
             accept_drops=True,
             min_size=self._min_window_size(),
             init_attrs=True,
@@ -248,6 +249,7 @@ class AudioWindow(QWidget):
         self._titlebar = WindowTitleController(
             self,
             mode="compact",
+            system_frame=self._system_frame,
             native_frame=(
                 sys.platform == "win32"
                 and QApplication.platformName() == "windows"
@@ -718,7 +720,7 @@ class AudioWindow(QWidget):
         self.prev_btn = self._tool_btn("prev_file", 14, 38)
         self.prev_btn.clicked.connect(lambda: self.step(-1))
 
-        self.play_btn = QToolButton()
+        self.play_btn = PlaybackButton()
         f = theme.icon_font(15)
         if f is not None:
             self.play_btn.setFont(f)
@@ -1379,7 +1381,7 @@ class AudioWindow(QWidget):
 
     def _set_mini_caption(self, enabled: bool):
         """Переключить системную рамку на Windows без пересоздания HWND."""
-        if sys.platform != "win32" or QApplication.platformName() != "windows":
+        if self._system_frame or sys.platform != "win32" or QApplication.platformName() != "windows":
             return
         try:
             hwnd = int(self.winId())
@@ -1468,7 +1470,7 @@ class AudioWindow(QWidget):
                 frame_event = _audio_frame_event(msg, self.devicePixelRatioF())
                 if frame_event is not None:
                     return frame_event
-            if mini and msg.message == _WM_STYLECHANGING and msg.lParam:
+            if mini and not self._system_frame and msg.message == _WM_STYLECHANGING and msg.lParam:
                 import ctypes
 
                 if ctypes.c_int32(int(msg.wParam)).value == -16:  # GWL_STYLE
@@ -1478,7 +1480,7 @@ class AudioWindow(QWidget):
                     st = _STYLESTRUCT.from_address(msg.lParam)
                     st.styleNew &= ~0x00C40000
                 return False, 0
-            if mini:
+            if mini and not self._system_frame:
                 if msg.message == 0x0112 and (int(msg.wParam) & 0xFFF0) == 0xF030:
                     QTimer.singleShot(0, self._maximize_from_mini)
                     return True, 0

@@ -83,10 +83,11 @@ PHOTO_KEYS = [
     ("D / B / U / I", "Brush / Eraser / Restore erased / Eyedropper"),
     ("Magic eraser", "Click a color, adjust tolerance, then click the checkmark or press Enter"),
     ("Healing brush", "Paint over the area to remove and release to fill"),
+    ("Magnetic Lasso", "Click anchors. Backspace removes the last one. Enter closes the outline."),
     ("Lasso / Magnetic lasso", "Drag inside to move. Delete erases inside; Shift+Delete erases outside."),
     ("[ / ]", "Decrease / increase brush or eraser width (px)"),
     ("Ctrl+V", "Paste image from clipboard as Layer 2"),
-    ("Ctrl+Z", "Undo last layer edit or eraser stroke"),
+    ("Ctrl+Z", "Cancel preview, remove last anchor or undo last edit"),
     ("Shift+Drop", "Overlay dropped image as Layer 2"),
     ("Ctrl+S", "Save a copy (PNG when transparent / edited)"),
     ("Enter", "While viewing: toggle picture-only mode. While editing: apply a crop or magic erase preview."),
@@ -280,6 +281,7 @@ class PhotoView(QWidget):
         self._checker_has_alpha = False
         self._erase_last: QPointF | None = None
         self._layer_drag = None
+        self._base_turn = None
         self._hover_pos: QPointF | None = None
         self._space_pan = False
 
@@ -656,6 +658,8 @@ class PhotoView(QWidget):
         self.update()
 
     def set_tool(self, tool: str):
+        if self._layer_drag:
+            self._finish_transform(cancel=True)
         if self.image.isNull():
             return
         self._finish_stroke()
@@ -684,13 +688,14 @@ class PhotoView(QWidget):
         elif tool in REGION_TOOLS:
             self.setCursor(Qt.CrossCursor)
             self._show_hint({
+                "magic_wand": "Click a color to select · Shift adds · Alt subtracts",
                 "magic_erase": "Click a color · adjust tolerance · Enter to apply",
                 "heal": "Paint over the area to remove · release to fill",
                 "rectangle": "Drag a rectangle • Shift to add • Alt to subtract",
                 "ellipse": "Drag an ellipse • Shift to add • Alt to subtract",
                 "polygon": "Click corners • Backspace to undo • Enter or double-click to close",
                 "lasso": "Draw a loop · drag inside to move · Delete to erase",
-                "magnetic_lasso": "Trace along a contrast edge · release to close",
+                "magnetic_lasso": "Click anchors | Backspace to undo | Enter to close",
             }[tool])
         else:
             self.unsetCursor()
@@ -716,21 +721,33 @@ class PhotoView(QWidget):
         if self.image.isNull():
             return
         self._clear_regions()
+        old_center = QRectF(self.image.rect()).center()
         self.editor.set_active_angle(angle, self.image)
         self.image = self.editor.current_base(self.image)
         self._content_rect = _content_bounds(self.image)
         self._mip_key = None
-        if self.fit and self.editor.active_layer == "base":
-            self._fit()
+        if self.editor.active_layer == "base":
+            offset = QRectF(self.image.rect()).center() - old_center
+            if self.editor.overlay is not None:
+                self.editor.overlay.rect.translate(offset)
+            if self.fit:
+                self._fit()
+            else:
+                self.center += offset
+                self._clamp()
         self.changed.emit()
         self.update()
 
     def set_active_layer(self, layer: str):
+        if self._layer_drag:
+            self._finish_transform(cancel=True)
         self._finish_stroke()
         if layer == "overlay" and self.editor.overlay is None:
             layer = "base"
         self._clear_regions()
         self.editor.active_layer = layer
+        if layer == "overlay" and self.active_tool == "view":
+            self.editor.tool = "move"
         if layer == "base" and self.active_tool == "move":
             self.editor.tool = "view"
         self.changed.emit()
@@ -786,13 +803,36 @@ class PhotoView(QWidget):
     def redo_edit(self):
         return self.undo_edit(redo=True)
 
+    def _pending_edit(self) -> bool:
+        return (self._layer_drag is not None or self.crop_rect is not None
+                or (self._regions is not None and self._regions.has_pending_edit()))
+
+    def can_undo_edit(self) -> bool:
+        return self._pending_edit() or (self._editor is not None and self._editor.can_undo())
+
+    def can_redo_edit(self) -> bool:
+        return self._editor is not None and not self._pending_edit() and self._editor.can_redo()
+
     def undo_edit(self, *, redo=False) -> bool:
-        if self._layer_drag:
-            self._finish_transform(cancel=True)
+        # Cancel the visible gesture before touching either pixel history stack.
+        if self._pending_edit():
+            if redo:
+                return False
+            if self._layer_drag is not None:
+                self._finish_transform(cancel=True)
+            elif self.crop_rect is not None:
+                self.cancel_crop()
+            else:
+                return self.regions.undo_pending()
             return True
         if self._editor is None:
             return False
+        if self._erase_last is not None:
+            if redo:
+                return False
+            self._finish_stroke()
         old_size = self.image.size()
+        old_angle = self.editor.base_angle
         if not (self.editor.redo() if redo else self.editor.undo()):
             return False
         self._erase_last = None
@@ -804,6 +844,9 @@ class PhotoView(QWidget):
                 if self.fit:
                     self._fit()
                 else:
+                    if self.editor.base_angle != old_angle:
+                        self.center += QPointF(self.image.width() - old_size.width(),
+                                               self.image.height() - old_size.height()) / 2
                     self._clamp()
         self._mip_key = None
         self._show_hint("Redone" if redo else "Undone")
@@ -896,13 +939,46 @@ class PhotoView(QWidget):
         self._crop_start = None
         self._erase_last = None
         self._layer_drag = None
+        self._base_turn = None
         self._space_pan = False
         self._clear_regions()
         if not self.cropping and self.active_tool not in ("eraser", "brush", "restore"):
             self.unsetCursor()
 
     # --- мышь ----------------------------------------------------------------------
+    def _base_frame(self):
+        from .photo_editor import OverlayLayer
+
+        original = self.editor._base_unrotated
+        size = (original if original is not None else self.image).size()
+        rect = QRectF(QPointF(), size.toSizeF())
+        rect.moveCenter(QRectF(self.image.rect()).center())
+        return OverlayLayer(QImage(), rect, self.editor.base_angle)
+
+    def _corner_target(self, pos):
+        if (not self.editing or self.active_tool not in ("view", "move") or self._space_pan
+                or self.image.isNull() or getattr(self.window(), "pure_mode", False)):
+            return None, None
+        from .photo_transform import hit_test
+
+        point = self._to_image(pos)
+        if self.editor.active_layer == "overlay" and self.editor.overlay is not None:
+            layer = self.editor.overlay
+            hit = hit_test(layer, point, self._scale())
+            return layer, hit if self.active_tool == "move" or hit == "rotate" else None
+        frame = self._base_frame()
+        local = frame._to_local(point)
+        rect = frame.rect
+        radius = min(22 / self._scale(), min(rect.width(), rect.height()) * .35)
+        for corner in (rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight()):
+            if (local - corner).manhattanLength() <= radius * 1.25:
+                return frame, "rotate"
+        return None, None
+
     def wheelEvent(self, e):
+        if self._layer_drag:
+            e.accept()
+            return
         dy = e.angleDelta().y()
         if not dy:
             return
@@ -931,8 +1007,10 @@ class PhotoView(QWidget):
                 pt = self._to_image(e.position())
                 self._crop_start = pt
                 self.crop_rect = QRectF(pt, pt)
+                self.changed.emit()
             elif self.active_tool in REGION_TOOLS and not self._space_pan:
                 self.regions.press(self._to_image(e.position()), e.modifiers())
+                self.changed.emit()
                 self.update()
             elif self.active_tool == "eyedropper" and not self.image.isNull():
                 pt = self._to_image(e.position())
@@ -959,13 +1037,15 @@ class PhotoView(QWidget):
                     self.editor.erase_segment(pt, pt, self.image)
                 self.image = self.editor.current_base(self.image)
                 self.update()
-            elif self.active_tool == "move" and not self._space_pan and self.editor.overlay is not None:
-                pt = self._to_image(e.position())
-                from .photo_transform import TransformDrag, hit_test, hover_cursor
-                hit = hit_test(self.editor.overlay, pt, self._scale())
+            elif self.editing and self.active_tool in ("move", "view") and not self._space_pan:
+                from .photo_transform import TransformDrag, hover_cursor
+                layer, hit = self._corner_target(e.position())
                 if hit:
-                    self._layer_drag = TransformDrag.begin(self.editor.overlay, pt, hit)
+                    if layer is not self.editor.overlay:
+                        self._base_turn = layer
+                    self._layer_drag = TransformDrag.begin(layer, self._to_image(e.position()), hit)
                     hover_cursor(self, hit)
+                    self.changed.emit()
                 else:
                     self._drag = (e.position(), QPointF(self.center))
                     self.setCursor(Qt.ClosedHandCursor)
@@ -990,9 +1070,13 @@ class PhotoView(QWidget):
                 self.regions.hover(pt)
             e.accept()
             return
-        if self.active_tool == "move" and self.editor.overlay and not e.buttons():
-            from .photo_transform import hit_test, hover_cursor
-            hover_cursor(self, hit_test(self.editor.overlay, self._to_image(e.position()), self._scale()))
+        if self.editing and self.active_tool in ("move", "view") and not e.buttons():
+            from .photo_transform import hover_cursor
+            _, hit = self._corner_target(e.position())
+            if hit:
+                hover_cursor(self, hit)
+            else:
+                self.unsetCursor()
         if self._crop_start is not None:
             pt = self._to_image(e.position())
             r = QRectF(self._crop_start, pt).normalized()
@@ -1023,12 +1107,13 @@ class PhotoView(QWidget):
                 self._erase_last = pt
                 self.image = self.editor.current_base(self.image)
                 self.update()
-        elif self._layer_drag is not None and self.editor.overlay is not None:
+        elif self._layer_drag is not None:
+            layer = self._base_turn or self.editor.overlay
             if e.buttons() & Qt.LeftButton:
-                self._layer_drag.apply(self.editor.overlay, self._to_image(e.position()),
+                self._layer_drag.apply(layer, self._to_image(e.position()),
                                        bool(e.modifiers() & Qt.ShiftModifier))
                 if self._layer_drag.handle == "rotate":
-                    self._show_hint(f"{self.editor.overlay.angle:.1f}°")
+                    self._show_hint(f"{layer.angle:.1f}°")
                 self.update()
             else:
                 self._finish_transform()
@@ -1066,8 +1151,9 @@ class PhotoView(QWidget):
             self.changed.emit()
             self.update()
         if self._layer_drag is not None and e.button() == Qt.LeftButton:
-            if self.editor.overlay:
-                self._layer_drag.apply(self.editor.overlay, self._to_image(e.position()),
+            layer = self._base_turn or self.editor.overlay
+            if layer:
+                self._layer_drag.apply(layer, self._to_image(e.position()),
                                        bool(e.modifiers() & Qt.ShiftModifier))
             self._finish_transform()
         if self._drag is not None:
@@ -1082,8 +1168,14 @@ class PhotoView(QWidget):
 
     def _finish_transform(self, *, cancel=False):
         drag, self._layer_drag = self._layer_drag, None
+        if self._base_turn is not None:
+            frame, self._base_turn = self._base_turn, None
+            if not cancel and abs(frame.angle - drag.angle) > 1e-4:
+                self.begin_angle_edit()
+                self.set_active_angle(frame.angle)
+            self._show_hint()
         layer = self.editor.overlay
-        if drag and layer:
+        if drag and layer and self.editor.active_layer == "overlay":
             rect, angle = layer.rect, layer.angle
             drag.restore(layer)
             if not cancel and (rect != layer.rect or angle != layer.angle):
@@ -1101,7 +1193,8 @@ class PhotoView(QWidget):
         super().leaveEvent(e)
 
     def mouseDoubleClickEvent(self, e):
-        if e.button() == Qt.LeftButton and self.active_tool == "polygon":
+        if e.button() == Qt.LeftButton and (self.active_tool == "polygon" or (
+                self.active_tool == "magnetic_lasso" and self.regions.magnetic_points)):
             self.regions.finish_polygon()
             e.accept()
             return
@@ -1192,6 +1285,8 @@ class PhotoView(QWidget):
         super().keyReleaseEvent(e)
 
     def focusOutEvent(self, e):
+        if self._layer_drag:
+            self._finish_transform(cancel=True)
         self._end_space_pan()
         super().focusOutEvent(e)
 
@@ -1226,7 +1321,7 @@ class PhotoView(QWidget):
         win = self.window()
         pure = bool(getattr(win, "pure_mode", False))
         win_cfg = getattr(win, "cfg", None)
-        win_glass = bool(getattr(win_cfg, "photo_glass", True))
+        win_glass = bool(getattr(win_cfg, "photo_glass", True)) and not getattr(win, "_system_frame", False)
         win_tint_alpha = getattr(win_cfg, "photo_tint_alpha", None)
         if pure:
             # Неподвижный прозрачный холст экрана: вокруг картинки alpha=0 (клики уходят на рабочий стол),
@@ -1263,7 +1358,14 @@ class PhotoView(QWidget):
                 from .photo_editor import checkerboard_brush
                 self._checker_brush = checkerboard_brush()
             p.fillRect(img_rect, self._checker_brush)
+        # Transform only the display during a drag. Resample the original once on release.
+        p.save()
+        if self._base_turn is not None:
+            p.translate(img_rect.center())
+            p.rotate(self._base_turn.angle - self.editor.base_angle)
+            p.translate(-img_rect.center())
         p.drawImage(img_rect, base_img)
+        p.restore()
         if self._editor is not None and self.editor._stroke_buf is not None and self.editor._stroke_target == "base":
             p.save()
             p.setOpacity(self.editor.brush_opacity)
@@ -1315,6 +1417,19 @@ class PhotoView(QWidget):
                 if self.editor.active_layer == "overlay":
                     self.regions.paint(p, local_rect)
                 p.restore()
+
+        if not pure and self.editing and self.active_tool == "view" and self.editor.active_layer == "base":
+            frame = self._base_turn or self._base_frame()
+            p.save()
+            p.translate(img_rect.center())
+            p.rotate(frame.angle)
+            p.setPen(QPen(Qt.white, 1))
+            p.setBrush(QColor(theme.ACCENT))
+            for x in (-1, 1):
+                for y in (-1, 1):
+                    p.drawEllipse(QPointF(x * frame.rect.width() * s / 2,
+                                          y * frame.rect.height() * s / 2), 4, 4)
+            p.restore()
 
         if pure:
             self._last_drawn_rect = img_rect.toAlignedRect().adjusted(-2, -2, 2, 2)
@@ -1665,7 +1780,7 @@ class PhotoWindow(QWidget):
         setup_window_chrome(
             self,
             title=APP_NAME,
-            translucent=TRANSLUCENT,
+            translucent=TRANSLUCENT and self.cfg.window_frame_mode != "system",
             accept_drops=True,
             min_size=(420, 300),
             init_attrs=True,
@@ -1694,6 +1809,7 @@ class PhotoWindow(QWidget):
             self,
             mode="compact",
             glass_frame=glass_frame,
+            system_frame=self.cfg.window_frame_mode == "system",
             highlight_active=highlight,
             animations=lambda: self.cfg.animations,
             on_pin=self.toggle_on_top,
@@ -1732,8 +1848,6 @@ class PhotoWindow(QWidget):
         eb.deselect_clicked.connect(lambda: self.view.regions.handle_key("ESC"))
         eb.brush_color_changed.connect(self.view.set_brush_color)
         eb.brush_opacity_changed.connect(self.view.set_brush_opacity)
-        eb.angle_started.connect(self.view.begin_angle_edit)
-        eb.angle_changed.connect(self.view.set_active_angle)
         eb.add_layer_clicked.connect(self.choose_overlay_file)
         eb.remove_layer_clicked.connect(self.view.remove_overlay)
         eb.undo_clicked.connect(self.view.undo_edit)
@@ -1919,6 +2033,8 @@ class PhotoWindow(QWidget):
                 v.editor, has_image=not v.image.isNull(), tolerance=v.regions.tolerance,
                 has_preview=not v.regions.preview.isNull(), has_selection=not v.regions.selection.isEmpty(),
             )
+            self.edit_bar.undo_btn.setEnabled(v.can_undo_edit())
+            self.edit_bar.redo_btn.setEnabled(v.can_redo_edit())
         fit_key = (v.path, v.image.width(), v.image.height())
         if (
             self.cfg.photo_fit_window
@@ -2481,8 +2597,8 @@ class PhotoWindow(QWidget):
         rem_layer.setEnabled(v._editor is not None and v.editor.overlay is not None)
         sub.addSeparator()
         undo_act = sub.addAction(self._action_label("Undo", "undo"), v.undo_edit)
-        undo_act.setEnabled(v._editor is not None and v.editor.can_undo())
-        sub.addAction(self._action_label("Redo", "redo"), v.redo_edit).setEnabled(v._editor is not None and v.editor.can_redo())
+        undo_act.setEnabled(v.can_undo_edit())
+        sub.addAction(self._action_label("Redo", "redo"), v.redo_edit).setEnabled(v.can_redo_edit())
         m.addMenu(sub)
 
         m.addAction(self._action_label("Copy Image or Selection", "copy_image"), v.copy_image)

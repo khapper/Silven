@@ -3,16 +3,18 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QPainter,
+    QPainterPath,
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
     QLabel,
     QMenu,
+    QToolButton,
     QToolTip,
     QWidget,
 )
@@ -46,6 +48,37 @@ def fmt_time(seconds: float | None, ms: bool = False) -> str:
 def fmt_percent(speed: float) -> str:
     """Скорость воспроизведения в процентах: 0.35 → «35%»."""
     return f"{round(speed * 100)}%"
+
+
+class PlaybackButton(QToolButton):
+    """Vector artwork in logical pixels, independent of the Windows icon font."""
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        d = min(self.width(), self.height())
+        p.translate(self.width() / 2, self.height() / 2)
+        scale = d / 40 * (0.94 if self.isDown() else 1)
+        p.scale(scale, scale)
+        p.setPen(Qt.NoPen)
+        if self.isDown() or self.underMouse():
+            p.setBrush(QColor(255, 255, 255, 36 if self.isDown() else 20))
+            p.drawEllipse(QPointF(), 19, 19)
+        p.setBrush(QColor(theme.TEXT if self.isEnabled() else "#74747a"))
+        if self.text() == theme.icon("play"):
+            glyph = QPainterPath()
+            glyph.moveTo(-5.5, -8)
+            glyph.quadTo(-5.5, -10, -3.7, -9)
+            glyph.lineTo(9, -1.3)
+            glyph.quadTo(11, 0, 9, 1.3)
+            glyph.lineTo(-3.7, 9)
+            glyph.quadTo(-5.5, 10, -5.5, 8)
+            glyph.closeSubpath()
+            p.drawPath(glyph)
+        else:
+            for x in (-6, 2):
+                p.drawRoundedRect(QRectF(x, -8, 4, 16), 1.5, 1.5)
+        p.end()
 
 
 def set_prop(w: QWidget, name: str, value) -> None:

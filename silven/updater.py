@@ -1,11 +1,11 @@
 """Лёгкая проверка обновлений Silven через GitHub Releases (без автоскачивания)."""
 from __future__ import annotations
 
-import json
 import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from dataclasses import dataclass
@@ -14,7 +14,6 @@ from threading import Thread
 from . import APP_NAME, __version__
 
 GITHUB_REPO = "khapper/Silven"
-LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
 CHECK_INTERVAL_S = 24 * 60 * 60  # не чаще раза в сутки
 
@@ -25,7 +24,6 @@ _CHECK_SCHEDULED = False
 class ReleaseInfo:
     version: str
     tag: str
-    notes: str
     html_url: str
 
 
@@ -59,35 +57,35 @@ def open_releases_page(info: ReleaseInfo | None = None) -> None:
 
 def check_latest_release(repo: str = GITHUB_REPO, *, timeout: float = 8.0) -> ReleaseInfo | None:
     """Запросить последний стабильный релиз на GitHub. Возвращает None, если релизов нет."""
-    url = f"https://api.github.com/repos/{repo}/releases/latest"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": f"{APP_NAME}/{__version__}",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
+    # GitHub redirects /latest to the stable tag. Stop before loading the release page.
+    class _ReleaseRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
             return None
-        raise
-    if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
-        return None
-    tag = str(data.get("tag_name", "")).strip()
-    version = tag.lstrip("vV")
-    if not version:
-        return None
-    notes = str(data.get("body") or "").strip()
-    html_url = _safe_release_url(str(data.get("html_url") or ""))
-    return ReleaseInfo(
-        version=version,
-        tag=tag or f"v{version}",
-        notes=notes,
-        html_url=html_url,
+
+    base = f"https://github.com/{repo}/releases/"
+    req = urllib.request.Request(
+        base + "latest", method="HEAD", headers={"User-Agent": f"{APP_NAME}/{__version__}"},
     )
+    opener = urllib.request.build_opener(_ReleaseRedirect)
+    try:
+        with opener.open(req, timeout=timeout):
+            raise ValueError("Missing GitHub release redirect")
+    except urllib.error.HTTPError as exc:
+        with exc:
+            if exc.code == 404:
+                return None
+            if exc.code not in (301, 302, 303, 307, 308):
+                raise
+            url = urllib.parse.urljoin(req.full_url, exc.headers.get("Location", ""))
+    if url.rstrip("/") == base.rstrip("/"):
+        return None
+    prefix = base + "tag/"
+    if not url.startswith(prefix):
+        raise ValueError("Unexpected GitHub release redirect")
+    tag = urllib.parse.unquote(urllib.parse.urlsplit(url).path.split("/releases/tag/", 1)[1])
+    if not re.fullmatch(r"[vV]?\d+(?:\.\d+)*(?:[-+][A-Za-z0-9._+-]+)?", tag):
+        raise ValueError("Invalid GitHub release version")
+    return ReleaseInfo(version=tag.lstrip("vV"), tag=tag, html_url=_safe_release_url(url))
 
 
 def should_check_now(cfg, *, now: float | None = None) -> bool:
@@ -174,15 +172,7 @@ def show_update_toast(parent, info: ReleaseInfo):
             hdr.addWidget(close_btn, 0, Qt.AlignVCenter)
             lay.addLayout(hdr)
 
-            summary = ""
-            if rel.notes:
-                lines = [ln.strip(" -*#\t") for ln in rel.notes.splitlines() if ln.strip()]
-                summary = " · ".join(lines[:2])
-                if len(summary) > 120:
-                    summary = summary[:119] + "…"
-            sub_text = summary or f"Current version: v{__version__}"
-            sub = QLabel(sub_text, card)
-            sub.setWordWrap(True)
+            sub = QLabel(f"Current version: v{__version__}", card)
             sub.setStyleSheet(f"color: {theme.SECONDARY}; font-size: 11.5px; background: transparent;")
             lay.addWidget(sub)
 
