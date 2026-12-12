@@ -77,6 +77,71 @@ def pick_open_files(
     return list(_run_open_dialog(win, QFileDialog.getOpenFileNames, caption, start_dir, file_filter, []))
 
 
+def calc_pip_size(
+    width: int,
+    height: int,
+    aspect: float,
+    *,
+    min_w: int,
+    min_h: int,
+    max_w: int,
+    max_h: int,
+    pad: int = 0,
+    by_height: bool = False,
+) -> tuple[int, int]:
+    """Подогнать размер PiP-окна под aspect видео в пределах [min, max]."""
+    asp = aspect if aspect and aspect > 0.05 else 16.0 / 9.0
+    if by_height:
+        h = max(min_h, min(max_h, round(height)))
+        w_raw = round(max(h - pad, 1) * asp) + pad
+        w = max(min_w, min(max_w, w_raw))
+        if w != w_raw:
+            h = max(min_h, min(max_h, round(max(w - pad, 1) / asp) + pad))
+    else:
+        w = max(min_w, min(max_w, round(width)))
+        h_raw = round(max(w - pad, 1) / asp) + pad
+        h = max(min_h, min(max_h, h_raw))
+        if h != h_raw:
+            w = max(min_w, min(max_w, round(max(h - pad, 1) * asp) + pad))
+    return w, h
+
+
+def snap_pip_sizing_rect(
+    rect: tuple[int, int, int, int],
+    edge: int,
+    aspect: float,
+    *,
+    min_w: int,
+    min_h: int,
+    max_w: int,
+    max_h: int,
+    pad: int = 0,
+) -> tuple[int, int, int, int]:
+    """Сохранить пропорции видео при перетаскивании края/угла PiP-окна (WM_SIZING)."""
+    left, top, right, bottom = rect
+    by_height = edge in (3, 6)  # WMSZ_TOP / WMSZ_BOTTOM
+    w, h = calc_pip_size(
+        right - left,
+        bottom - top,
+        aspect,
+        min_w=min_w,
+        min_h=min_h,
+        max_w=max_w,
+        max_h=max_h,
+        pad=pad,
+        by_height=by_height,
+    )
+    if edge in (1, 4, 7):  # тянут левый край — правый остаётся на месте
+        left = right - w
+    else:
+        right = left + w
+    if edge in (3, 4, 5):  # тянут верхний край — нижний остаётся на месте
+        top = bottom - h
+    else:
+        bottom = top + h
+    return left, top, right, bottom
+
+
 def folder_media(path: Path) -> list[Path]:
     """Файлы того же рода (видео или звук) в папке файла, в естественном порядке."""
     audio = path.suffix.lower().lstrip(".") in AUDIO_EXTS

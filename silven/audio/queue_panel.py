@@ -40,6 +40,7 @@ from PySide6.QtGui import (
     QPixmap,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QAbstractItemView,
     QButtonGroup,
     QFrame,
@@ -205,7 +206,7 @@ class MarqueeItemDelegate(QStyledItemDelegate):
         )
 
     def _needs_animation(self) -> bool:
-        if not self._view.isVisible():
+        if not self._view.isVisible() or self._view.window().isMinimized():
             return False
         if self._row_has_overflow(self._current_row):
             return True
@@ -221,15 +222,22 @@ class MarqueeItemDelegate(QStyledItemDelegate):
             self._timer.stop()
 
     def _on_tick(self):
-        if not self._needs_animation():
+        if not self._view.isVisible() or self._view.window().isMinimized():
             self._timer.stop()
             return
         vp = self._view.viewport()
+        now = time.monotonic()
+        active = False
         for row in {self._current_row, self._hovered_row}:
-            if 0 <= row < self._view.count():
-                vr = self._view.visualRect(self._view.model().index(row, 0))
-                if vr.isValid() and vr.bottom() >= 0 and vr.top() <= vp.height():
-                    vp.update(vr)
+            if not self._row_has_overflow(row):
+                continue
+            active = True
+            start, pause = ((self._cur_t0, self.CUR_PAUSE_S) if row == self._current_row
+                            else (self._hover_t0, self.HOVER_PAUSE_S))
+            if now - start >= pause:
+                vp.update(self._view.visualRect(self._view.model().index(row, 0)))
+        if not active:
+            self._timer.stop()
 
     def _draw_thumb(
         self,
@@ -362,7 +370,7 @@ class QueueListWidget(QListWidget):
         self.setAcceptDrops(True)
         self.setDragDropMode(QAbstractItemView.InternalMove)
         self.setDefaultDropAction(Qt.MoveAction)
-        self.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.setDropIndicatorShown(True)
 
     def dragEnterEvent(self, e):
@@ -393,6 +401,13 @@ class QueueListWidget(QListWidget):
         sb.setValue(old_scroll)
         if order:
             self.reordered.emit(order)
+
+    def mousePressEvent(self, e):
+        # ПКМ открывает меню строки, не меняя выделение для групповых действий.
+        if e.button() == Qt.RightButton:
+            e.accept()
+            return
+        super().mousePressEvent(e)
 
     def contextMenuEvent(self, e):
         it = self.itemAt(e.pos())
@@ -918,6 +933,7 @@ class QueueSidebar(QFrame):
         search_row.addWidget(self.search)
         lay.addLayout(search_row)
 
+        self.missing_paths = set()
         self.list = QueueListWidget()
         self.list.setFont(QFont(theme.UI_FAMILY))
         self.list.setFrameShape(QFrame.NoFrame)
@@ -1256,6 +1272,9 @@ class QueueSidebar(QFrame):
         p.end()
 
     def _on_click(self, item: QListWidgetItem):
+        if QApplication.keyboardModifiers() & (Qt.ControlModifier | Qt.ShiftModifier):
+            self.search.clearFocus()
+            return
         idx = item.data(ROLE_INDEX)
         if isinstance(idx, int):
             self.search.clearFocus()
@@ -1281,7 +1300,8 @@ class QueueSidebar(QFrame):
             sm.clearCurrentIndex()
         else:
             midx = self.list.indexFromItem(item)
-            sm.setCurrentIndex(midx, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Current)
+            # Воспроизводимая строка уже подсвечена делегатом. Выделение принадлежит пользователю.
+            sm.setCurrentIndex(midx, QItemSelectionModel.NoUpdate)
         sb.setValue(old_val)
 
     def scroll_to_current(self) -> bool:
@@ -1308,13 +1328,14 @@ class QueueSidebar(QFrame):
         self._on_scroll()
         return True
 
-    @staticmethod
-    def _apply_item_roles(it: QListWidgetItem, q_idx: int, path: Path, title: str, artist: str, display: str, is_cur: bool):
+    def _apply_item_roles(self, it: QListWidgetItem, q_idx: int, path: Path, title: str, artist: str, display: str, is_cur: bool):
         it.setData(Qt.DisplayRole, display)
         it.setData(ROLE_NUM, str(q_idx + 1))
         it.setData(ROLE_PATH, path)
         it.setData(ROLE_TITLE, title)
-        it.setData(ROLE_ARTIST, artist)
+        missing = path in self.missing_paths
+        it.setData(ROLE_MISSING, missing)
+        it.setData(ROLE_ARTIST, "File unavailable" if missing else artist)
         it.setData(ROLE_CURRENT, is_cur)
 
     def set_data(
@@ -1348,7 +1369,8 @@ class QueueSidebar(QFrame):
                 if is_cur:
                     cur_visual_row = row
                     target_it = it
-            self._select_without_scroll(target_it)
+            if len(self.list.selectedItems()) < 2:
+                self._select_without_scroll(target_it)
             if ensure_visible and target_it is not None and not self._row_fully_visible(cur_visual_row):
                 self.list.scrollToItem(target_it, QAbstractItemView.PositionAtCenter)
             self._delegate.set_context(total_count=len(items), current_row=cur_visual_row)
@@ -1362,6 +1384,7 @@ class QueueSidebar(QFrame):
         old_val = sb.value()
         query = self.search.text().strip().casefold()
         with self._overlay_scroll.silent():
+            selected = {it.data(ROLE_PATH) for it in self.list.selectedItems()}
             self.list.clear()
             shown = 0
             cur_visual_row = -1
@@ -1376,13 +1399,16 @@ class QueueSidebar(QFrame):
                 it.setData(ROLE_INDEX, i)
                 self._apply_item_roles(it, i, p, title, artist, display, is_cur)
                 self.list.addItem(it)
+                if len(selected) > 1 and p in selected:
+                    it.setSelected(True)
                 if is_cur:
                     cur_visual_row = shown
                     target_it = it
                 shown += 1
             total = len(self._items)
             self._update_header_text(shown, total, bool(query))
-            self._select_without_scroll(target_it)
+            if not self.list.selectedItems():
+                self._select_without_scroll(target_it)
             if preserve_scroll and not query:
                 sb.setValue(old_val)
             if ensure_visible and target_it is not None and not self._row_fully_visible(cur_visual_row):

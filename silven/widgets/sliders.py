@@ -141,8 +141,12 @@ class AppleSlider(QSlider):
 class SeekSlider(AppleSlider):
     """Полоса перемотки: метки обрезки (жёлтая рамка), замедления и A–B."""
 
-    def __init__(self, parent=None):
-        super().__init__(track=4, fill="#ffffff", parent=parent)
+    def __init__(self, parent=None, *, precise=False):
+        super().__init__(track=4, fill=theme.ACCENT if precise else "#ffffff", parent=parent)
+        self.precise = precise
+        self.factor = 1.0
+        if precise:
+            self.setFixedHeight(26)
         self.setObjectName("SeekSlider")
         self._units_per_second = 1000.0
         self.setRange(0, 0)
@@ -172,7 +176,35 @@ class SeekSlider(AppleSlider):
         """Пересекается ли отрезок (в секундах) с видимой частью полосы."""
         return b * self._units_per_second >= self.minimum() and a * self._units_per_second <= self.maximum()
 
+    def mousePressEvent(self, e):
+        self._origin_y = e.position().y()
+        self._last_x = e.position().x()
+        super().mousePressEvent(e)
+        self._cursor_x = self._x_of(self.value())
+
+    def _fine_drag(self, pos):
+        dy = self._origin_y - pos.y()
+        self.factor = 0.05 if dy >= 150 else 0.2 if dy >= 100 else 0.5 if dy >= 50 else 1.0
+        rail = self._rail()
+        x = self._cursor_x + (pos.x() - self._last_x) * self.factor
+        self._cursor_x = min(rail.right(), max(rail.left(), x))
+        self._last_x = pos.x()
+        self.setValue(self._value_at(self._cursor_x))
+        self.hovered.emit(self._cursor_x, self.seconds_at(self.value()))
+
+    def mouseReleaseEvent(self, e):
+        if self.precise and self.isSliderDown():
+            self._fine_drag(e.position())
+            self.setSliderDown(False)
+            self.factor = 1.0
+            self.hovered.emit(-1, 0)
+            return
+        super().mouseReleaseEvent(e)
+
     def mouseMoveEvent(self, e: QMouseEvent):
+        if self.precise and self.isSliderDown():
+            self._fine_drag(e.position())
+            return
         if self.maximum() > 0:
             x = min(max(e.position().x(), self._rail().left()), self._rail().right())
             self.hovered.emit(x, self.seconds_at(self._value_at(x)))

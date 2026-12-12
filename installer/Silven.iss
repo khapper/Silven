@@ -3,7 +3,7 @@
 
 #define MyAppName "Silven"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.3"
+  #define MyAppVersion "1.2.4"
 #endif
 #define MyAppPublisher "khapper"
 #define MyAppURL "https://github.com/khapper/Silven"
@@ -17,7 +17,7 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
-DefaultDirName={localappdata}\Programs\{#MyAppName}
+DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -38,9 +38,19 @@ ArchitecturesInstallIn64BitMode=x64compatible
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
+[CustomMessages]
+english.WinIntegration=Windows integration:
+russian.WinIntegration=Интеграция с Windows:
+english.RegisterAppsTask=Register Silven in Windows Default Apps (lets you assign MP4, MKV, MP3, JPG… to Silven)
+russian.RegisterAppsTask=Добавить Silven в «Приложения по умолчанию» (чтобы назначить на MP4, MKV, MP3, JPG…)
+english.RegisteringAppsMsg=Registering Silven file associations in Windows…
+russian.RegisteringAppsMsg=Регистрация форматов Silven в Windows…
+english.OpenDefaultApps=Open Windows Default Apps to assign file types (MP4, MKV, …)
+russian.OpenDefaultApps=Открыть «Приложения по умолчанию» для выбора форматов (MP4, MKV, …)
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "registerapps"; Description: "Register Silven in Windows Default Apps (enables distinct Video / Audio / Photo icons)"; GroupDescription: "Windows integration:"
+Name: "registerapps"; Description: "{cm:RegisterAppsTask}"; GroupDescription: "{cm:WinIntegration}"
 
 [Files]
 Source: "..\dist\Silven\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -50,8 +60,19 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--register"; Flags: runhidden waituntilterminated; Tasks: registerapps
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--register"; StatusMsg: "{cm:RegisteringAppsMsg}"; Flags: runhidden waituntilterminated runasoriginaluser; Tasks: registerapps
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "ms-settings:defaultapps?registeredAppUser={#MyAppName}"; Description: "{cm:OpenDefaultApps}"; Flags: shellexec nowait postinstall skipifsilent runasoriginaluser; Tasks: registerapps
 
 [UninstallRun]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--unregister"; RunOnceId: "SilvenUnregister"; Flags: runhidden waituntilterminated
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName} /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(250);
+  Result := '';
+end;

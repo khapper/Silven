@@ -537,7 +537,7 @@ class SettingsDialog(QDialog):
         col.setSpacing(6)
 
         if self.mode == "video":
-            self._build_controls_section(self._add_section(col, "Controls"), settings)
+            self._build_controls_section(self._add_section(col, "Playback & Controls"), settings)
             self._build_clips_section(self._add_section(col, "Saving clips"), settings)
             self._build_compress_section(self._add_section(col, "Compressing to a size limit"), settings)
             self._build_slow_section(self._add_section(col, "Speed segments"), settings)
@@ -646,6 +646,7 @@ class SettingsDialog(QDialog):
     def _build_controls_section(self, card: Card, settings: Settings):
         from .sound import VIDEO_SOUND
 
+        self.video_sound = _combo(VIDEO_SOUND, settings.video_sound)
         self.wheel = _spin(1, 25, settings.wheel_volume_step, " %")
         self.keys = _spin(1, 25, settings.key_volume_step, " %")
         self.seek = _NoWheelDoubleSpin(
@@ -658,28 +659,34 @@ class SettingsDialog(QDialog):
         )
         self.seek.setAlignment(Qt.AlignRight)
         self.seek.setFixedWidth(CONTROL_WIDTH)
+        self.video_resume_playback = Switch(settings.video_resume_playback)
+        self.video_fit_window = Switch(settings.video_fit_window)
+        self.video_autohide_bar = Switch(settings.video_autohide_bar)
         self.show_osd = Switch(settings.show_osd)
+
+        card.add_row("Playback sound", self.video_sound)
         card.add_row("Volume with mouse wheel", self.wheel, "Step per wheel notch")
         card.add_row("Volume with ↑ ↓ keys", self.keys)
-        self.video_sound = _combo(VIDEO_SOUND, settings.video_sound)
-        card.add_row("Playback sound", self.video_sound)
         card.add_row("Seek with ← → keys", self.seek, "Shift — 1 s, Ctrl — 60 s")
         card.add_row(
-            "Show on-screen notifications (OSD)",
-            self.show_osd,
-            "Brief status messages over the video (volume, seek, speed, edits)",
+            "Resume playback position",
+            self.video_resume_playback,
+            "Continue the last video and Video Queue branches where you left off",
         )
-        self.video_fit_window = Switch(settings.video_fit_window)
         card.add_row(
             "Resize window to video",
             self.video_fit_window,
             "Scale the window to fit each opened video (up to screen size)",
         )
-        self.video_autohide_bar = Switch(settings.video_autohide_bar)
         card.add_row(
             "Auto-hide bottom bar",
             self.video_autohide_bar,
             "Show controls over the video when hovering near the bottom",
+        )
+        card.add_row(
+            "Show on-screen notifications (OSD)",
+            self.show_osd,
+            "Brief status messages over the video (volume, seek, speed, edits)",
         )
 
     def _build_clips_section(self, card: Card, settings: Settings):
@@ -820,23 +827,28 @@ class SettingsDialog(QDialog):
         from .sound import REPLAY_GAIN
 
         self.replaygain = _combo(REPLAY_GAIN, settings.audio_replaygain)
-        card.add_row("Normalize volume", self.replaygain, "Analyzes untagged tracks individually in the background")
         self.wheel = _spin(1, 25, settings.wheel_volume_step, " %")
-        self.audio_folder_cover = Switch(settings.audio_folder_cover)
-        self.audio_large_cover = Switch(settings.audio_large_cover)
-        self.audio_marquee = Switch(settings.audio_marquee)
         self.audio_start_paused = Switch(settings.audio_start_paused)
-        card.add_row("Wheel volume step", self.wheel, "Per mouse wheel notch")
-        card.add_row("Show large cover", self.audio_large_cover, "Hide the cover to reduce the window height")
+        self.audio_resume_playback = Switch(settings.audio_resume_playback)
+        self.audio_large_cover = Switch(settings.audio_large_cover)
+        self.audio_folder_cover = Switch(settings.audio_folder_cover)
+        self.audio_marquee = Switch(settings.audio_marquee)
         self.audio_saved_playlists = Switch(settings.audio_saved_playlists)
-        card.add_row("Saved playlists", self.audio_saved_playlists,
-                     "Create named playlists from tracks in different folders")
         self.audio_autohide_scrollbar = Switch(settings.audio_autohide_scrollbar)
+
+        card.add_row("Normalize volume", self.replaygain, "Analyzes untagged tracks individually in the background")
+        card.add_row("Wheel volume step", self.wheel, "Per mouse wheel notch")
         card.add_row(
-            "Auto-hide scrollbar",
-            self.audio_autohide_scrollbar,
-            "Align track cards with the search bar and fade scrollbar in when scrolling",
+            "Start paused on player launch",
+            self.audio_start_paused,
+            "Pause the restored track when opening the audio player directly",
         )
+        card.add_row(
+            "Resume last track position",
+            self.audio_resume_playback,
+            "Continue the last audio track from where you closed the player",
+        )
+        card.add_row("Show large cover", self.audio_large_cover, "Hide the cover to reduce the window height")
         card.add_row(
             "Folder cover fallback",
             self.audio_folder_cover,
@@ -847,10 +859,12 @@ class SettingsDialog(QDialog):
             self.audio_marquee,
             "Animate long track names in the main and mini audio player",
         )
+        card.add_row("Saved playlists", self.audio_saved_playlists,
+                     "Create named playlists from tracks in different folders")
         card.add_row(
-            "Start paused on player launch",
-            self.audio_start_paused,
-            "Pause the restored track when opening the audio player directly",
+            "Auto-hide scrollbar",
+            self.audio_autohide_scrollbar,
+            "Align track cards with the search bar and fade scrollbar in when scrolling",
         )
         if wi.IS_WIN:
             self.audio_windows_media_controls = Switch(settings.audio_windows_media_controls)
@@ -1002,7 +1016,7 @@ class SettingsDialog(QDialog):
         bh.addWidget(self.default_btn, 1)
         hint = "Windows asks you to confirm in Settings — that’s how it protects default apps."
         if not getattr(sys, "frozen", False):
-            hint += f" Best done from the installed {APP_NAME}.exe (install.bat), so the path won’t change."
+            hint += f" Best done from the installed {APP_NAME}.exe, so the path won’t change."
         card.add_row("Default media player", box, hint)
         card.add_row("Status", self.default_status)
         if wi.IS_WIN:
@@ -1203,6 +1217,7 @@ class SettingsDialog(QDialog):
             s.set("key_volume_step", self.keys.value())
             s.set("seek_step", self.seek.value())
             s.set("show_osd", self.show_osd.isChecked())
+            s.set("video_resume_playback", self.video_resume_playback.isChecked())
             s.set("video_fit_window", self.video_fit_window.isChecked())
             s.set("video_autohide_bar", self.video_autohide_bar.isChecked())
             s.set("clips_dir", self.clips.path)
@@ -1236,6 +1251,7 @@ class SettingsDialog(QDialog):
             s.set("audio_replaygain", self.replaygain.currentData())
             s.set("audio_marquee", self.audio_marquee.isChecked())
             s.set("audio_start_paused", self.audio_start_paused.isChecked())
+            s.set("audio_resume_playback", self.audio_resume_playback.isChecked())
         elif self.mode == "photo":
             s.set("photo_loop", self.photo_loop.isChecked())
             s.set("photo_fit_window", self.photo_fit_window.isChecked())

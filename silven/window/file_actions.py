@@ -103,6 +103,8 @@ class QtFileHost:
         window = self._window
         if window.isFullScreen():
             window.exit_fullscreen()
+        window.persist_playback_position()
+        window.clear_pending_resume()
         window.player.cmd("stop")
         window.player.cmd("playlist-clear")
         window.current_path = None
@@ -117,12 +119,20 @@ class QtFileHost:
         self._window.open_files(paths)
 
     def load_videos(self, paths: list[str], *, from_queue: bool) -> None:
+        from .queue_store import load_last_position
+
         window = self._window
+        window.persist_playback_position()
         if not from_queue:
             window.queue_store.leave_active()
         first = Path(paths[0])
         if first.exists():
             window.settings.setValue("last_dir", str(first.parent))
+        if not from_queue and not window._has_unsaved() and getattr(window.cfg, "video_resume_playback", True):
+            resume_pos = load_last_position(window.settings, "video", str(first))
+            window.set_pending_resume(str(first), resume_pos)
+        else:
+            window.clear_pending_resume()
         window.current_path = None  # даже тот же файл — новое состояние монтажа
         window.reset_edit()
         window.player.load(paths)

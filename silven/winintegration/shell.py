@@ -73,10 +73,61 @@ def create_audio_desktop_shortcut(desktop: Path) -> Path:
     return create_desktop_shortcut(desktop, "audio")
 
 
+def _select_shell_file(path: Path) -> bool:
+    """Передаём оболочке полный PIDL, чтобы она могла использовать открытое окно."""
+    import ctypes
+
+    shell = ctypes.windll.shell32
+    pidl = ctypes.c_void_p()
+    if shell.SHParseDisplayName(ctypes.c_wchar_p(str(path)), None, ctypes.byref(pidl), 0, None) != 0:
+        return False
+    try:
+        return shell.SHOpenFolderAndSelectItems(pidl, 0, None, 0) == 0
+    finally:
+        ctypes.windll.ole32.CoTaskMemFree(pidl)
+
+
+def _ensure_explorer_selection_visible(path: Path):
+    # После загрузки большой папки Проводник иногда восстанавливает старую прокрутку.
+    # Не меняем выбор пользователя, если он уже перешёл к другому файлу.
+    script = r"""
+$target = $env:SILVEN_REVEAL_FILE
+$folder = [IO.Path]::GetDirectoryName($target)
+$shell = New-Object -ComObject Shell.Application
+for ($i = 0; $i -lt 12; $i++) {
+    Start-Sleep -Milliseconds 150
+    foreach ($window in $shell.Windows()) {
+        try {
+            $view = $window.Document
+            if ($view.Folder.Self.Path -ne $folder) { continue }
+            $items = $view.SelectedItems()
+            if ($items.Count -eq 1 -and $items.Item(0).Path -eq $target) {
+                $view.SelectItem($items.Item(0), 0x19)
+                exit
+            }
+        } catch { continue }
+    }
+}
+"""
+    exe = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    try:
+        subprocess.Popen(
+            [str(exe), "-NoProfile", "-NonInteractive", "-Command", script],
+            env=dict(os.environ, SILVEN_REVEAL_FILE=str(path)),
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
+
+
 def reveal_in_explorer(path: Path):
     if sys.platform == "win32":
         if path.is_file():
-            subprocess.Popen(["explorer", "/select,", str(path)])
+            path = path.absolute()
+            if not _select_shell_file(path):
+                subprocess.Popen(["explorer", "/select,", str(path)])
+            _ensure_explorer_selection_visible(path)
         else:
             os.startfile(str(path))
     else:

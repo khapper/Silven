@@ -17,7 +17,9 @@ from PySide6.QtCore import (
     QMargins,
     QObject,
     QPoint,
+    QPointF,
     QRect,
+    QRectF,
     Qt,
     QTimer,
     QVariantAnimation,
@@ -28,6 +30,7 @@ from PySide6.QtGui import (
     QFont,
     QIcon,
     QPainter,
+    QPen,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -167,8 +170,9 @@ def refresh_window_frame(window: QWidget, frameless: bool) -> None:
 
     try:
         dwm = ctypes.windll.dwmapi
-        # На Windows 11 сохраняем скругление углов и в компактном, и в скрытом режимах.
-        pref = ctypes.c_int(2 if frameless else 0)  # DWMWCP_ROUND / DWMWCP_DEFAULT
+        # DWMWCP_DONOTROUND for PiP, otherwise restore ROUND / DEFAULT.
+        pip = getattr(window, "video_mini_active", False)
+        pref = ctypes.c_int(1 if pip else (2 if frameless else 0))
         dwm.DwmSetWindowAttribute(wintypes.HWND(hwnd), 33, ctypes.byref(pref), ctypes.sizeof(pref))
     except Exception:
         pass
@@ -190,9 +194,9 @@ def handle_frameless_nc_message(msg, *, allow_maximized_adjust: bool = True) -> 
         import ctypes
         from ctypes import wintypes
 
-        # При переключении окон DefWindowProc рисует системный заголовок поверх клиентской области;
-        # возврат TRUE (1) разрешает смену активности без перерисовки неклиентской рамки.
-        if not ctypes.windll.user32.IsIconic(wintypes.HWND(msg.hWnd)):
+        # При переключении окон и разворачивании DefWindowProc рисует системный заголовок
+        # поверх клиентской области; возврат TRUE (1) разрешает смену активности без перерисовки рамки.
+        if msg.wParam or not ctypes.windll.user32.IsIconic(wintypes.HWND(msg.hWnd)):
             return True, 1
         return False, 0
     if m == _WM_NCCALCSIZE:
@@ -294,7 +298,7 @@ def handle_glass_nc_activate(msg) -> tuple[bool, int]:
 
     user32 = ctypes.windll.user32
     hwnd = wintypes.HWND(msg.hWnd)
-    if user32.IsIconic(hwnd):
+    if not msg.wParam and user32.IsIconic(hwnd):
         return False, 0
     return True, user32.DefWindowProcW(
         hwnd, msg.message, wintypes.WPARAM(msg.wParam), wintypes.LPARAM(-1),
@@ -455,6 +459,82 @@ def snap_compact_window(window: QWidget) -> None:
         window.move(window.pos() + delta)
 
 
+def place_tool_overlay(
+    host: QWidget,
+    overlay: QWidget,
+    rel_x: int,
+    rel_y: int,
+    width: int,
+    height: int,
+) -> tuple[bool, bool]:
+    """Позиционировать дочернее Qt.Tool-окно ровно по координатам host без сбоев DPI между мониторами.
+
+    На Windows между экранами с разным масштабированием Qt-шные mapToGlobal/setGeometry берут
+    DPR того экрана, где оказался левый верхний угол, и раздувают/сжимают оверлей (напр. 1.25x).
+    Через ClientToScreen + GetDpiForWindow + SetWindowPos оверлей всегда совпадает с host
+    пиксель-в-пиксель. Возвращает (moved, resized)."""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    if (
+        sys.platform == "win32"
+        and QApplication.platformName() == "windows"
+        and host.testAttribute(Qt.WA_WState_Created)
+        and overlay.testAttribute(Qt.WA_WState_Created)
+    ):
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        host_hwnd = wintypes.HWND(int(host.winId()))
+        ov_hwnd = wintypes.HWND(int(overlay.winId()))
+        pt = wintypes.POINT(0, 0)
+        cr = wintypes.RECT()
+        if user32.ClientToScreen(host_hwnd, ctypes.byref(pt)) and user32.GetClientRect(host_hwnd, ctypes.byref(cr)):
+            get_dpi = getattr(user32, "GetDpiForWindow", None)
+            host_dpi = int(get_dpi(host_hwnd)) if get_dpi is not None else 0
+            dpr = (host_dpi / 96.0) if host_dpi > 0 else max(float(host.devicePixelRatioF()), 1.0)
+            host_cw = max(1, cr.right - cr.left)
+            host_ch = max(1, cr.bottom - cr.top)
+            px = pt.x + round(rel_x * dpr)
+            py = pt.y + round(rel_y * dpr)
+            pw = host_cw if (rel_x == 0 and w == host.width()) else max(1, round(w * dpr))
+            ph = host_ch if (rel_y == 0 and h == host.height()) else max(1, round(h * dpr))
+            cur = wintypes.RECT()
+            have_cur = bool(user32.GetWindowRect(ov_hwnd, ctypes.byref(cur)))
+            moved = (not have_cur) or (cur.left, cur.top) != (px, py)
+            resized = (not have_cur) or (cur.right - cur.left, cur.bottom - cur.top) != (pw, ph)
+            if moved or resized:
+                flags = 0x0004 | 0x0010 | 0x0200  # SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+                if not moved:
+                    flags |= 0x0002  # SWP_NOMOVE
+                if not resized:
+                    flags |= 0x0001  # SWP_NOSIZE
+                user32.SetWindowPos(ov_hwnd, 0, px, py, pw, ph, flags)
+                # Если оверлей пересёк границу мониторов с разным DPI, Qt мог поменять размер
+                # на WM_DPICHANGED — фиксируем его повторно уже на новом DPI без цикла.
+                after = wintypes.RECT()
+                if user32.GetWindowRect(ov_hwnd, ctypes.byref(after)):
+                    if (after.left, after.top, after.right - after.left, after.bottom - after.top) != (px, py, pw, ph):
+                        user32.SetWindowPos(ov_hwnd, 0, px, py, pw, ph, 0x0004 | 0x0010 | 0x0200)
+            return moved, resized
+    tl = host.mapToGlobal(QPoint(0, 0))
+    rect = QRect(tl.x() + int(rel_x), tl.y() + int(rel_y), w, h)
+    moved = overlay.pos() != rect.topLeft()
+    resized = overlay.size() != rect.size()
+    if overlay.geometry() != rect:
+        overlay.setGeometry(rect)
+    return moved, resized
+
+
+def flush_overlay_resize(overlay: QWidget) -> None:
+    """Синхронно переложить и перерисовать плавающее окно, чтобы HUD не отставал при ресайзе."""
+    lay = overlay.layout()
+    if lay is not None:
+        lay.activate()
+    QApplication.sendPostedEvents(overlay, QEvent.LayoutRequest)
+    overlay.repaint()
+
+
 def clamp_window_to_screen(window: QWidget, area: QRect | None = None) -> None:
     """Удержать окно целиком внутри рабочей области экрана с минимальным сдвигом."""
     if area is None:
@@ -561,9 +641,14 @@ def setup_window_chrome(
             window.on_top = False
 
 
+def window_frame_options(translucent: bool, frame_mode: str) -> tuple[bool, bool]:
+    """Единый выбор рамки 1 px и подсветки шапки 0 px до создания HWND."""
+    native = frame_mode == "native_1px"
+    return bool(translucent and native), not native
+
+
 def resolve_glass_frame(translucent: bool, frame_mode: str) -> bool:
-    """True, если окно должно использовать кастомную 1px-рамку (native_1px + translucent)."""
-    return bool(translucent) and frame_mode == "native_1px"
+    return window_frame_options(translucent, frame_mode)[0]
 
 
 def attach_window_chrome(
@@ -582,7 +667,7 @@ def attach_window_chrome(
 ) -> "WindowTitleController":
     """Единая точка настройки безрамочного окна Silven:
     базовый chrome + согласованный режим 0px/1px + _q_windowsCustomMargins + WindowTitleController."""
-    glass_frame = resolve_glass_frame(translucent, frame_mode)
+    glass_frame, highlight = window_frame_options(translucent, frame_mode)
     setup_window_chrome(
         window,
         title=title,
@@ -597,7 +682,7 @@ def attach_window_chrome(
         window,
         mode=mode,
         glass_frame=glass_frame,
-        highlight_active=(frame_mode == "legacy"),
+        highlight_active=highlight,
         **titlebar_kwargs,
     )
 
@@ -653,6 +738,22 @@ def sync_titlebar_on_show(window: QWidget, *, mini_mode: bool = False) -> None:
 # ==========================================================================
 # Виджет содержимого шапки (используется и в compact, и внутри TitleOverlay)
 # ==========================================================================
+class _PipCloseButton(QToolButton):
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        if self.isDown() or self.underMouse():
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#a3241d" if self.isDown() else "#c42b1c"))
+            painter.drawRoundedRect(QRectF(self.rect()), 7, 7)
+        painter.setPen(QPen(QColor("#ffffff" if self.underMouse() else theme.TEXT),
+                            1.4, Qt.SolidLine, Qt.RoundCap))
+        painter.translate(self.width() / 2, self.height() / 2)
+        painter.drawLine(QPointF(-5, -5), QPointF(5, 5))
+        painter.drawLine(QPointF(-5, 5), QPointF(5, -5))
+        painter.end()
+
+
 class TitleBarContent(QFrame):
     """Компактная строка заголовка: иконка, название, кнопка Pin и системные ─ □ ✕."""
 
@@ -683,6 +784,8 @@ class TitleBarContent(QFrame):
         self._on_queue = on_queue
         self._on_mini = on_mini
         self._on_settings = on_settings
+        self._icon_key: int | None = None
+        self._floating_tier: tuple[bool, bool, bool, bool] | None = None
         self.setObjectName("TitleBarContent")
         self.setFixedHeight(TITLEBAR_HEIGHT)
         self.setMouseTracking(True)
@@ -690,6 +793,7 @@ class TitleBarContent(QFrame):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 0, 0, 1)
         lay.setSpacing(6)
+        self._lay = lay
 
         self.icon_lbl = QLabel()
         self.icon_lbl.setFixedSize(16, 16)
@@ -706,8 +810,10 @@ class TitleBarContent(QFrame):
             parent=self,
         )
         self.title_lbl.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.title_lbl.setMinimumWidth(40)
+        self.title_lbl.setMinimumWidth(0 if floating else 40)
         lay.addWidget(self.title_lbl, 1)
+        if floating:
+            self.setMinimumWidth(1)
 
         self.pin_btn = self._make_btn("pin", "Always on top (T)", 9.5, checkable=True)
         self.pin_btn.setVisible(on_pin is not None)
@@ -748,7 +854,7 @@ class TitleBarContent(QFrame):
         self.restyle()
 
     def _make_btn(self, icon_name: str, tip: str, size: float, *, checkable: bool = False, danger: bool = False) -> QToolButton:
-        b = QToolButton()
+        b = _PipCloseButton() if danger and self._floating else QToolButton()
         b.setProperty("tbDanger", danger)
         f = theme.icon_font(size)
         if f is not None:
@@ -773,6 +879,8 @@ class TitleBarContent(QFrame):
             "QToolButton:hover { background: %s; color: %s; }"
             "QToolButton:pressed { background: rgba(255, 255, 255, 42); }"
         )
+        if self._floating:
+            base_btn = base_btn.replace("border-radius: 0", "border-radius: 7px")
         normal = base_btn % (color, "rgba(255, 255, 255, 22)", color if self._highlighted else theme.TEXT)
         danger = base_btn % (color, "#c42b1c", "#ffffff")
         for b in (self.queue_btn, self.settings_btn, self.min_btn, self.max_btn):
@@ -802,7 +910,8 @@ class TitleBarContent(QFrame):
         ic = self._target.windowIcon()
         if ic.isNull():
             ic = load_app_icon()
-        if not ic.isNull():
+        if not ic.isNull() and ic.cacheKey() != self._icon_key:
+            self._icon_key = ic.cacheKey()
             self.icon_lbl.setPixmap(ic.pixmap(16, 16))
         from .settings import Settings
 
@@ -835,8 +944,36 @@ class TitleBarContent(QFrame):
             if b.isVisible()
         ]
 
+    def _adapt_floating_layout(self, width: int) -> None:
+        """Поджимает кнопки и отступы плавающей шапки под узкий мини-плеер."""
+        if not self._floating:
+            return
+        w = max(int(width), 1)
+        compact = w < 360
+        tight = w < 300
+        pip = bool(getattr(self._target, "video_mini_active", False))
+        show_extra = w >= 275 and not pip
+        tier = (compact, tight, show_extra, pip)
+        if tier == self._floating_tier:
+            return
+        self._floating_tier = tier
+        btn_w = 28 if tight else (32 if compact else 38)
+        self._lay.setContentsMargins(6 if tight else (8 if compact else 10), 0, 0, 1)
+        if pip:
+            self._lay.setContentsMargins(9, 0, 4, 0)
+        self._lay.setSpacing(2 if tight else (4 if compact else 6))
+        self.mini_btn.setVisible(not pip and self._on_mini is not None)
+        self.min_btn.setVisible(not pip)
+        self.queue_btn.setVisible(self._on_queue is not None and show_extra)
+        self.settings_btn.setVisible(self._on_settings is not None and show_extra)
+        for b in (self.queue_btn, self.settings_btn, self.mini_btn, self.pin_btn,
+                  self.min_btn, self.max_btn, self.close_btn):
+            side = TITLEBAR_HEIGHT - (6 if pip else 1)
+            b.setFixedSize(side if pip and b is self.close_btn else btn_w, side)
+
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        self._adapt_floating_layout(self.width())
         self.sync_from_target()
 
     def changeEvent(self, e):
@@ -849,6 +986,13 @@ class TitleBarContent(QFrame):
         bg = QColor(theme.PANEL)
         alpha = theme.PANEL_ALPHA if self._floating else (max(theme.PANEL_ALPHA, 0.92) if getattr(self._target, "backdrop", False) else 1.0)
         bg.setAlphaF(min(max(alpha, 0.72), 1.0))
+        if self._floating and getattr(self._target, "video_mini_active", False):
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setBrush(QColor(18, 19, 24, 219))
+            p.setPen(QColor(255, 255, 255, 41))
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 12, 12)
+            p.end()
+            return
         p.fillRect(self.rect(), bg)
         # Еле заметный нижний разделитель отделяет шапку от видео/интерфейса
         p.fillRect(0, self.height() - 1, self.width(), 1, QColor(255, 255, 255, 18))
@@ -874,7 +1018,7 @@ class TitleOverlay(QWidget):
 
     def __init__(self, target: QWidget, *, tooltips: bool = True, on_pin: Callable[[], None] | None = None,
                  on_queue: Callable[[], None] | None = None, on_mini: Callable[[], None] | None = None,
-                 on_settings: Callable[[], None] | None = None):
+                 on_settings: Callable[[], None] | None = None, highlight_active: bool = False):
         super().__init__(
             target,
             Qt.Tool | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus | Qt.NoDropShadowWindowHint,
@@ -885,6 +1029,7 @@ class TitleOverlay(QWidget):
         self.bar = TitleBarContent(
             target,
             floating=True,
+            highlight_active=highlight_active,
             tooltips=tooltips,
             on_drag=lambda: start_system_drag(target, source=self),
             on_pin=on_pin,
@@ -897,6 +1042,13 @@ class TitleOverlay(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addWidget(self.bar)
+
+    def wheelEvent(self, event):
+        owner = self.parentWidget()
+        if owner is not None and getattr(owner, "video_mini_active", False):
+            owner.wheelEvent(event)
+        else:
+            super().wheelEvent(event)
 
 
 # ==========================================================================
@@ -931,6 +1083,7 @@ class WindowTitleController(QObject):
         self._on_mini = on_mini
         self._on_settings = on_settings
         self._is_busy = is_busy or (lambda: False)
+        self._highlight_active = highlight_active
         self._native_frame = native_frame
         self._glass_frame = bool(glass_frame)
         self._live_resize = False
@@ -1047,6 +1200,8 @@ class WindowTitleController(QObject):
                 sync_maximized_margins(self.win)
                 self.sync_layout()
                 if not self._suppressed:
+                    if self.frameless_active and self._glass_frame:
+                        clear_native_caption_style(self.win, thickframe=True)
                     refresh_window_frame(self.win, self.frameless_active)
             elif t in (QEvent.Show, QEvent.WindowTitleChange, QEvent.WindowIconChange):
                 if t == QEvent.Show:
@@ -1054,6 +1209,8 @@ class WindowTitleController(QObject):
                 self.sync_layout()
             elif t == QEvent.ActivationChange:
                 self.compact_bar.sync_highlight()
+                if self._overlay is not None:
+                    self._overlay.bar.sync_highlight()
             elif t == QEvent.Resize:
                 sync_maximized_margins(self.win)
                 if self.overlay_shown():
@@ -1066,7 +1223,7 @@ class WindowTitleController(QObject):
                 self._hide_overlay_now()
         return False
 
-    def handle_native_event(self, event_type, message) -> tuple[bool, int]:
+    def handle_native_event(self, event_type, message, *, restoring_maximized=False) -> tuple[bool, int]:
         """Обработка WM_NCCALCSIZE, WM_NCACTIVATE, WM_NCPAINT и WM_NCHITTEST на Windows."""
         if (sys.platform != "win32"
                 or QApplication.platformName() != "windows"
@@ -1084,9 +1241,18 @@ class WindowTitleController(QObject):
             if self._native_left_drag:
                 _queue_system_mouse_release(self.win)
             self._native_left_drag = False
-        if not self.frameless_active:
+        # При выходе из FullScreen заранее обслуживаем только сообщения рамки.
+        restore_frame = restoring_maximized and not self._native_frame and msg.message in (
+            _WM_STYLECHANGING, _WM_NCCALCSIZE, _WM_NCACTIVATE, _WM_NCPAINT,
+            _WM_NCUAHDRAWCAPTION, _WM_NCUAHDRAWFRAME,
+        )
+        if not self.frameless_active and not restore_frame:
+            if (msg.message == _WM_STYLECHANGING
+                    and not getattr(self, "_native_frame", False)
+                    and getattr(self, "_glass_frame", False)):
+                _strip_caption_on_stylechanging(msg)
             return False, 0
-        if self._glass_frame and not self.win.isFullScreen():
+        if self._glass_frame:
             if msg.message == _WM_SIZING:
                 self._live_resize = True
                 if self._resize_frame_pending and int(msg.wParam) in (1, 3, 4, 5, 7):
@@ -1160,7 +1326,7 @@ class WindowTitleController(QObject):
         if self._overlay is None:
             self._overlay = TitleOverlay(self.win, tooltips=self._tooltips, on_pin=self._on_pin,
                                          on_queue=self._on_queue, on_mini=self._on_mini,
-                                         on_settings=self._on_settings)
+                                         on_settings=self._on_settings, highlight_active=self._highlight_active)
             self._overlay.bar.sync_from_target()
         return self._overlay
 
@@ -1169,11 +1335,21 @@ class WindowTitleController(QObject):
         return self.win.mapToGlobal(QPoint(0, 0)), max(self.win.width(), 120)
 
     def _position_overlay(self) -> None:
+        if self.mode != MODE_PIP or self._suppressed or self.win.isMinimized() or self.win.isFullScreen():
+            return
         ov = self._ensure_overlay()
-        tl, w = self._top_origin()
-        rect = QRect(tl.x(), tl.y() + self._overlay_offset, w, TITLEBAR_HEIGHT)
-        if ov.geometry() != rect:
-            ov.setGeometry(rect)
+        _, w = self._top_origin()
+        inset = 8 if getattr(self.win, "video_mini_active", False) else 0
+        ov.setMinimumSize(1, TITLEBAR_HEIGHT)
+        ov.setMaximumSize(16777215, TITLEBAR_HEIGHT)
+        ov.bar.setMinimumWidth(1)
+        ov.bar.setMaximumWidth(16777215)
+        _, resized = place_tool_overlay(
+            self.win, ov, inset, inset if inset else self._overlay_offset, w - 2 * inset, TITLEBAR_HEIGHT
+        )
+        ov.bar._adapt_floating_layout(ov.width())
+        if resized and ov.isVisible():
+            flush_overlay_resize(ov)
 
     def _trigger_wanted(self, pos: QPoint | None = None) -> bool:
         if (
@@ -1232,8 +1408,7 @@ class WindowTitleController(QObject):
             ov.show()
             ov.raise_()
             # После первого показа Tool-окна Qt на Windows может сдвинуть HWND — поправляем безусловно
-            tl, w = self._top_origin()
-            ov.setGeometry(QRect(tl.x(), tl.y() + self._overlay_offset, w, TITLEBAR_HEIGHT))
+            self._position_overlay()
             QTimer.singleShot(0, self._position_overlay)
         self._hide_timer.start()
 

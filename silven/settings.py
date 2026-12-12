@@ -9,7 +9,6 @@ from PySide6.QtCore import QSettings, QStandardPaths
 
 from . import APP_NAME
 from .media import is_photo
-from .paths import ASSETS_DIR
 from .theme import DEFAULT_LOOK
 
 SLOW_SPEEDS = [0.75, 0.5, 0.33, 0.25, 0.2, 0.1]
@@ -123,7 +122,9 @@ DEFAULTS = {
     "video_sound": "original",
     "video_fit_window": False,
     "video_autohide_bar": False,
+    "video_resume_playback": True,
     "audio_start_paused": False,
+    "audio_resume_playback": False,
     "audio_glass": True,
     "audio_tint_alpha": DEFAULT_LOOK["tint_alpha"],
     "audio_panel_alpha": DEFAULT_LOOK["panel_alpha"],
@@ -161,8 +162,8 @@ BACKGROUND_DEFAULT, BACKGROUND_NONE = "default", "none"
 BACKGROUND_FILTER = "Images (*.jpg *.jpeg *.png *.webp *.bmp)"
 
 
-def builtin_background() -> Path:
-    return ASSETS_DIR / "background.jpg"
+def builtin_background() -> Path | None:
+    return None
 
 
 def data_dir() -> Path:

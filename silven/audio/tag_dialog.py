@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
 
 from .. import theme
 from ..audiotags import AudioTags, supports_embedded_cover, supports_metadata_write
+from ..titlebar import attach_window_chrome
 from .common import IMAGE_OPEN_EXTS, dropped_image_path, image_to_jpeg_bytes
 
 
@@ -191,56 +193,113 @@ class AudioTagDialog(QDialog):
         self._initial_embedded = (tags.cover_bytes is not None) and not tags.cover_from_folder
         self._folder_cover = tags.cover_bytes if tags.cover_from_folder else None
 
-        self.setWindowTitle(f"Tags & Cover — {path.name}")
-        self.setMinimumWidth(520)
-        self.setAcceptDrops(True)
+        self.setMinimumWidth(580)
+        parent_cfg = getattr(parent, "cfg", None)
+        frame_mode = getattr(parent_cfg, "window_frame_mode", "legacy")
+        animations_fn = (lambda: parent_cfg.animations) if parent_cfg is not None else (lambda: True)
+        self._titlebar = attach_window_chrome(
+            self,
+            frame_mode=frame_mode,
+            title=f"Tags & Cover — {path.name}",
+            translucent=False,
+            accept_drops=True,
+            init_attrs=False,
+            mode="compact",
+            animations=animations_fn,
+        )
+        self._titlebar.compact_bar.min_btn.hide()
+        self._titlebar.compact_bar.max_btn.hide()
+        self._titlebar.compact_bar._on_toggle_max = lambda: None
 
         self.preview = QLabel()
-        self.preview.setFixedSize(164, 164)
+        self.preview.setFixedSize(176, 176)
         self.preview.setAlignment(Qt.AlignCenter)
         self.preview.setStyleSheet(
-            f"background: {theme.ELEVATED}; border: 1px solid {theme.SEPARATOR}; border-radius: 12px;"
+            f"background: {theme.ELEVATED}; border: 1px solid {theme.SEPARATOR};"
+            f" border-radius: 14px; color: {theme.SECONDARY};"
         )
 
         self.cover_hint = QLabel("")
+        self.cover_hint.setAlignment(Qt.AlignCenter)
         self.cover_hint.setWordWrap(True)
         self.cover_hint.setStyleSheet(f"color: {theme.SECONDARY}; font-size: 11px;")
 
-        btn_pick = QPushButton("Choose Image…")
+        btn_pick = QPushButton("Choose…")
+        btn_pick.setFixedHeight(30)
         btn_pick.clicked.connect(self._pick_image)
-        btn_paste = QPushButton("Paste (Ctrl+V)")
+        btn_paste = QPushButton("Paste")
+        btn_paste.setToolTip("Paste cover from clipboard (Ctrl+V)")
+        btn_paste.setFixedHeight(30)
         btn_paste.clicked.connect(self._paste_image)
         self.btn_remove = QPushButton("Remove Cover")
+        self.btn_remove.setFixedHeight(30)
         self.btn_remove.clicked.connect(self._remove_cover)
 
-        left = QVBoxLayout()
-        left.setSpacing(8)
-        left.addWidget(self.preview, alignment=Qt.AlignTop)
-        left.addWidget(self.cover_hint)
-        left.addWidget(btn_pick)
-        left.addWidget(btn_paste)
-        left.addWidget(self.btn_remove)
-        left.addStretch(1)
+        cover_btns = QHBoxLayout()
+        cover_btns.setSpacing(6)
+        cover_btns.addWidget(btn_pick, 1)
+        cover_btns.addWidget(btn_paste, 1)
 
-        form = QFormLayout()
-        form.setSpacing(8)
+        left_box = QWidget()
+        left_box.setFixedWidth(176)
+        left = QVBoxLayout(left_box)
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(8)
+        left.addWidget(self.preview, alignment=Qt.AlignHCenter)
+        left.addWidget(self.cover_hint)
+        left.addLayout(cover_btns)
+        left.addWidget(self.btn_remove)
+
+        form_card = QFrame()
+        form_card.setObjectName("TagFormCard")
+        form_card.setStyleSheet(
+            f"QFrame#TagFormCard {{"
+            f"  background: rgba(255, 255, 255, 0.03);"
+            f"  border: 1px solid {theme.SEPARATOR};"
+            f"  border-radius: 12px;"
+            f"}}"
+        )
+        form = QFormLayout(form_card)
+        form.setContentsMargins(16, 14, 16, 14)
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(12)
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
         self.f_title = QLineEdit(tags.title)
         self.f_artist = QLineEdit(tags.artist)
         self.f_album = QLineEdit(tags.album)
         self.f_album_artist = QLineEdit(tags.album_artist)
         self.f_date = QLineEdit(tags.date)
+        self.f_date.setPlaceholderText("YYYY")
         self.f_track = QLineEdit(tags.track)
+        self.f_track.setPlaceholderText("1/12")
+        self.f_track.setFixedWidth(84)
         self.f_genre = QLineEdit(tags.genre)
-        for label, w in (
-            ("Title", self.f_title),
-            ("Artist", self.f_artist),
-            ("Album", self.f_album),
-            ("Album Artist", self.f_album_artist),
-            ("Year / Date", self.f_date),
-            ("Track #", self.f_track),
-            ("Genre", self.f_genre),
+
+        for field in (
+            self.f_title, self.f_artist, self.f_album, self.f_album_artist,
+            self.f_date, self.f_track, self.f_genre,
         ):
-            form.addRow(label, w)
+            field.setFixedHeight(32)
+
+        def _row_label(text: str) -> QLabel:
+            lbl = QLabel(text)
+            lbl.setStyleSheet(f"color: {theme.SECONDARY}; font-size: 12px; background: transparent;")
+            return lbl
+
+        year_track = QHBoxLayout()
+        year_track.setContentsMargins(0, 0, 0, 0)
+        year_track.setSpacing(8)
+        year_track.addWidget(self.f_date, 1)
+        year_track.addWidget(_row_label("Track #"))
+        year_track.addWidget(self.f_track)
+
+        form.addRow(_row_label("Title"), self.f_title)
+        form.addRow(_row_label("Artist"), self.f_artist)
+        form.addRow(_row_label("Album"), self.f_album)
+        form.addRow(_row_label("Album Artist"), self.f_album_artist)
+        form.addRow(_row_label("Year / Date"), year_track)
+        form.addRow(_row_label("Genre"), self.f_genre)
 
         can_cover = supports_embedded_cover(path)
         for b in (btn_pick, btn_paste):
@@ -249,41 +308,64 @@ class AudioTagDialog(QDialog):
             self.btn_remove.setEnabled(False)
 
         note = QLabel(
-            "Audio stream stays untouched (-c:a copy) — no re-encoding."
+            "Lossless copy (-c:a copy) — no re-encoding."
             if can_cover else
-            f"Note: .{path.suffix.lstrip('.').upper()} supports text tags only (embedded cover not supported)."
+            f".{path.suffix.lstrip('.').upper()} supports text tags only (no embedded cover)."
         )
         note.setStyleSheet(f"color: {theme.SECONDARY}; font-size: 11px;")
-        note.setWordWrap(True)
 
         body = QHBoxLayout()
-        body.setSpacing(18)
-        body.addLayout(left)
-        body.addLayout(form, 1)
+        body.setSpacing(16)
+        body.addWidget(left_box, alignment=Qt.AlignTop)
+        body.addWidget(form_card, 1)
+
+        divider = QFrame()
+        divider.setFixedHeight(1)
+        divider.setStyleSheet(f"background: {theme.SEPARATOR}; border: none;")
 
         btn_cancel = QPushButton("Cancel")
+        btn_cancel.setFixedHeight(32)
+        btn_cancel.setMinimumWidth(84)
         btn_cancel.clicked.connect(self.reject)
         self.btn_save = QPushButton("Save to File")
         self.btn_save.setProperty("primary", True)
         self.btn_save.setDefault(True)
+        self.btn_save.setFixedHeight(32)
+        self.btn_save.setMinimumWidth(112)
         self.btn_save.setEnabled(supports_metadata_write(path))
         self.btn_save.clicked.connect(self.accept)
 
         footer = QHBoxLayout()
+        footer.setSpacing(8)
         footer.addWidget(note, 1)
         footer.addWidget(btn_cancel)
         footer.addWidget(self.btn_save)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 16)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(self._titlebar.compact_bar)
+
+        content = QWidget()
+        root = QVBoxLayout(content)
+        root.setContentsMargins(18, 12, 18, 16)
         root.setSpacing(14)
         root.addLayout(body)
+        root.addWidget(divider)
         root.addLayout(footer)
+        outer.addWidget(content, 1)
 
         self._paste_shortcut = QKeySequence.Paste
         self._refresh_preview()
         if staged_image is not None and can_cover:
             self._load_image_file(staged_image)
+
+    def nativeEvent(self, eventType, message):
+        if hasattr(self, "_titlebar"):
+            handled, res = self._titlebar.handle_native_event(eventType, message)
+            if handled:
+                return True, res
+        return super().nativeEvent(eventType, message)
 
     def keyPressEvent(self, e):
         if e.matches(QKeySequence.Paste) and supports_embedded_cover(self.path):
@@ -351,7 +433,7 @@ class AudioTagDialog(QDialog):
             pm = QPixmap()
             pm.loadFromData(raw)
             if not pm.isNull():
-                self.preview.setPixmap(pm.scaled(160, 160, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                self.preview.setPixmap(pm.scaled(172, 172, Qt.KeepAspectRatio, Qt.SmoothTransformation))
                 self.cover_hint.setText("New cover ready to embed" if self._cover_action == "set" else "Embedded cover")
                 return
         self.preview.setPixmap(QPixmap())

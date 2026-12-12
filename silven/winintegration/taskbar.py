@@ -224,7 +224,7 @@ class _ComTaskbarBackend:
         return hr >= 0
 
     def update_buttons(self, hwnd: int, specs: list[tuple[int, str, str, bool]]) -> bool:
-        if not hwnd or self._ptr is None or self._upd_fn is None:
+        if not hwnd or not self._ensure_com() or self._upd_fn is None:
             return False
         arr = self._build_array(specs)
         hr = self._upd_fn(self._ptr, wintypes.HWND(hwnd), len(specs), arr)
@@ -260,6 +260,7 @@ class TaskbarMediaControls(QObject):
         super().__init__(parent)
         self._backend = backend if backend is not None else _ComTaskbarBackend()
         self._skip_noun = skip_noun
+        self._faults = 0
         self._hwnd = 0
         self._added_hwnd = 0
         self._state: tuple[bool, bool, bool, bool, bool] = (True, False, False, False, False)
@@ -288,18 +289,38 @@ class TaskbarMediaControls(QObject):
         if not hwnd:
             return
         if self._hwnd != hwnd:
+            self._faults = 0
             self._hwnd = hwnd
             self._added_hwnd = 0
             self._last_pushed = None
             self._backend.allow_window_messages(hwnd)
 
+    def _push(self, *, add: bool, fallback_update: bool = False) -> None:
+        # A broken Shell interface must never interrupt playback commands.
+        # Allow one fresh COM instance, then wait for a new taskbar or HWND.
+        if self._faults >= 2:
+            return
+        hwnd, state = self._hwnd, self._state
+        specs = self.button_specs(state, skip_noun=self._skip_noun)
+        try:
+            ok = add and self._backend.add_buttons(hwnd, specs)
+            if not add or (not ok and fallback_update):
+                ok = self._backend.update_buttons(hwnd, specs)
+        except OSError:
+            self._faults += 1
+            self._last_pushed = None
+            log.warning("Windows taskbar controls unavailable", exc_info=True)
+            self._backend.close()
+            return
+        if ok and hwnd == self._hwnd:
+            self._faults = 0
+            self._added_hwnd = hwnd
+            self._last_pushed = (hwnd, state)
+
     def _try_attach(self) -> None:
         if not self._hwnd or self._added_hwnd == self._hwnd:
             return
-        specs = self.button_specs(self._state, skip_noun=self._skip_noun)
-        if self._backend.add_buttons(self._hwnd, specs):
-            self._added_hwnd = self._hwnd
-            self._last_pushed = (self._hwnd, self._state)
+        self._push(add=True)
 
     def ensure_attached(self) -> None:
         self._try_attach()
@@ -326,8 +347,7 @@ class TaskbarMediaControls(QObject):
         key = (self._hwnd, next_state)
         if self._last_pushed == key:
             return
-        if self._backend.update_buttons(self._hwnd, self.button_specs(next_state, skip_noun=self._skip_noun)):
-            self._last_pushed = key
+        self._push(add=False)
 
     def handle_native_event(self, event_type, message) -> tuple[bool, int]:
         if sys.platform != "win32" or QApplication.platformName() != "windows":
@@ -343,15 +363,9 @@ class TaskbarMediaControls(QObject):
             if hwnd:
                 already_added = (self._hwnd == hwnd and self._added_hwnd == hwnd)
                 self.set_hwnd(hwnd)
-                if already_added:
-                    specs = self.button_specs(self._state, skip_noun=self._skip_noun)
-                    if self._backend.add_buttons(hwnd, specs) or self._backend.update_buttons(hwnd, specs):
-                        self._added_hwnd = hwnd
-                        self._last_pushed = (hwnd, self._state)
-                else:
-                    self._added_hwnd = 0
-                    self._last_pushed = None
-                    self._try_attach()
+                self._faults = 0
+                self._last_pushed = None
+                self._push(add=True, fallback_update=already_added)
             return False, 0
         if msg_id == WM_COMMAND and ((wparam >> 16) & 0xFFFF) == THBN_CLICKED:
             cmd = _COMMAND_BY_ID.get(wparam & 0xFFFF)
@@ -361,6 +375,7 @@ class TaskbarMediaControls(QObject):
         return False, 0
 
     def close(self) -> None:
+        self._faults = 0
         self._hwnd = 0
         self._added_hwnd = 0
         self._last_pushed = None

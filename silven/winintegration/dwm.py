@@ -55,9 +55,10 @@ def enable_backdrop(widget) -> bool:
 
         # «Стекло» на всё окно: прозрачные пиксели клиентской области пропускают фон
         dwm.DwmExtendFrameIntoClientArea(wintypes.HWND(hwnd), ctypes.byref(MARGINS(-1, -1, -1, -1)))
-        # Заголовок делаем тёмным и непрозрачным, иначе на светлых обоях
-        # не видно кнопок «свернуть/закрыть»
-        for attr, value in ((20, 1), (35, 0x00201C1C), (36, 0x00F0F0F0)):
+        # Тёмная тема DWM (20), но без заливки области системного заголовка (35 = DWMWA_COLOR_NONE),
+        # иначе на Windows 11 верхние ~32 px безрамочных окон (особенно мини-аудиоплеера)
+        # заливаются отдельной тёмной полосой поверх акрила.
+        for attr, value in ((20, 1), (35, 0xFFFFFFFE), (36, 0x00F0F0F0)):
             v = ctypes.c_uint(value)
             dwm.DwmSetWindowAttribute(wintypes.HWND(hwnd), attr, ctypes.byref(v), ctypes.sizeof(v))
         build = sys.getwindowsversion().build

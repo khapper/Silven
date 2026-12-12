@@ -376,7 +376,9 @@ class HubWindow(QWidget):
         from .settings_ui import SettingsDialog
 
         dlg = SettingsDialog(self.cfg, self, mode="video")
-        if dlg.exec():
+        accepted = dlg.exec()
+        dlg.deleteLater()
+        if accepted:
             self._titlebar.restyle()
             self.update()
 

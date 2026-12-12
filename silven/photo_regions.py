@@ -9,14 +9,15 @@ from dataclasses import dataclass
 from threading import Event
 from typing import Protocol
 
-from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QTransform
 
 from . import theme
-from .photo_algorithms.magic_erase import erase_color
+from .photo_algorithms import LASSOS
+from .photo_algorithms.edges import erase_background, trace_edges
+from .photo_editor import OverlayLayer
+from .photo_transform import TransformDrag, hit_test, hover_cursor
 
-REGION_TOOLS = ("magic_erase", "heal", "lasso", "magnetic_lasso")
-LASSOS = ("lasso", "magnetic_lasso")
 _WORKERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="photo-region")
 _MASK_THRESHOLD = bytes([0] * 128 + [1] * 128)
 
@@ -178,13 +179,16 @@ def snap_to_edge(image: QImage, point: QPointF, radius: int) -> QPointF:
 class RegionTools(QObject):
     _finished = Signal(object, object)
 
-    def __init__(self, view, *, color_eraser: ColorEraseOperation = erase_color):
+    def __init__(self, view, *, color_eraser: ColorEraseOperation = erase_background):
         super().__init__(view)
         self.view = view
         self._erase_color = color_eraser
         self.tolerance = 28
+        self.contiguous = True
         self._job = None
         self._cancel = None
+        self._color_timer = QTimer(self, singleShot=True, interval=65)
+        self._color_timer.timeout.connect(self._preview_color)
         self._finished.connect(self._receive, Qt.QueuedConnection)
         self.clear()
 
@@ -195,12 +199,18 @@ class RegionTools(QObject):
         self.seed = None
         self.selection = QPainterPath()
         self.stroke = None
-        self._last_stroke_point = None
-        self.drag_origin = None
-        self.drag_offset = QPoint()
-        self._drag_pixels = None
+        self.live_outline = None
+        self.frame = None
+        self.drag = None
+        self.background = None
+        self.original_path = None
+        self.polygon_tip = None
+        self.previous_selection = QPainterPath()
+        self.combine = Qt.NoModifier
 
     def _cancel_job(self):
+        self._color_timer.stop()
+        self._request = None
         if self._cancel is not None:
             self._cancel.set()
             self._cancel = None
@@ -210,8 +220,8 @@ class RegionTools(QObject):
 
     @property
     def display_image(self) -> QImage:
-        if self._drag_pixels is not None and not self.drag_offset.isNull():
-            return self._drag_pixels[0]
+        if self.drag and self.background is not None:
+            return self.background
         return self.preview
 
     def source(self):
@@ -226,33 +236,115 @@ class RegionTools(QObject):
             return point
         return base_point
 
-    def press(self, base_point):
+    def _scale(self):
+        return max(.001, self.view._scale() / self._layer_scale())
+
+    def _hit(self, point):
+        if not self.frame:
+            return None
+        hit = hit_test(self.frame, point, self._scale())
+        if hit == "body" and not self.selection.contains(point):
+            return None
+        return hit
+
+    def hover(self, base_point):
+        point = self._point(base_point)
+        if self.stroke and self.view.editor.tool == "polygon":
+            self.polygon_tip = point
+            self.view.update()
+        hover_cursor(self.view, self._hit(point))
+
+    def press(self, base_point, modifiers=Qt.NoModifier):
         point = self._point(base_point)
         source = self.source()
         tool = self.view.editor.tool
-        if tool in LASSOS and self.selection.contains(point):
-            pixels = cut_selection(source, self.selection)
-            if not pixels[0].isNull():
-                self._drag_pixels = pixels
-                self.drag_origin = point
+        if tool == "polygon" and self.stroke:
+            d = point - self.stroke[0]
+            if len(self.stroke) >= 3 and math.hypot(d.x(), d.y()) * self._scale() < 7:
+                self.finish_polygon()
+            elif point != self.stroke[-1]:
+                self.stroke.append(point)
+                self.polygon_tip = None
+            self.view.update()
             return
+        combine = modifiers & (Qt.ShiftModifier | Qt.AltModifier)
+        hit = self._hit(point)
+        if hit and not combine:
+            if self.background is None:
+                background, pixels, origin = cut_selection(source, self.selection)
+                if pixels.isNull():
+                    return
+                self.background = background
+                self.frame.image = pixels
+                self.frame.rect = QRectF(QPointF(origin), pixels.size().toSizeF())
+                self.original_path = self.selection.translated(-origin.x(), -origin.y())
+            self.drag = TransformDrag.begin(self.frame, point, hit)
+            return
+        old = self.selection
         self.clear()
+        if combine and tool in LASSOS:
+            self.previous_selection = old
+            self.combine = combine
         seed = QPoint(math.floor(point.x()), math.floor(point.y()))
         if not source.rect().contains(seed):
+            self.view.changed.emit()
             return
         if tool == "magic_erase":
             self.seed = seed
-            self._submit(self._erase_color, self.seed, self.tolerance)
+            self._preview_color()
         else:
-            self.stroke = [self._sample(point)]
-            self._last_stroke_point = point
+            self.stroke = [point]
+            if tool == "magnetic_lasso":
+                self.live_outline = QPainterPath(point)
             self.view.update()
 
-    def _sample(self, point):
-        if self.view.editor.tool == "magnetic_lasso":
-            radius = min(48, max(2, round(7 * self._layer_scale() / max(self.view._scale(), 0.01))))
-            return snap_to_edge(self.source(), point, radius)
-        return point
+    def _preview_color(self):
+        from functools import partial
+        operation = self._erase_color if self.contiguous else partial(erase_background, contiguous=False)
+        self._submit(operation, self.seed, self.tolerance)
+
+    def set_contiguous(self, value):
+        self.contiguous = value
+        self.set_tolerance(self.tolerance)
+
+    def finish_polygon(self):
+        if self.stroke and len(self.stroke) >= 3:
+            self.polygon_tip = None
+            path = self._outline()
+            path.closeSubpath()
+            self.stroke = None
+            self._select(path)
+
+    def select_all(self):
+        self.clear()
+        path = QPainterPath()
+        path.addRect(QRectF(self.source().rect()))
+        self._select(path)
+
+    def copy_selection(self):
+        # Копируем только фрагмент, без пикселей под полупрозрачными краями.
+        if self.background is not None:
+            bounds = self.selection.boundingRect().toAlignedRect().intersected(self.source().rect())
+            image = QImage(bounds.size(), QImage.Format_ARGB32_Premultiplied)
+            if not image.isNull():
+                image.fill(Qt.transparent)
+                painter = QPainter(image)
+                painter.translate(-bounds.topLeft())
+                self._paint_fragment(painter)
+                painter.end()
+            return image
+        return cut_selection(self.source(), self.selection)[1]
+
+    def _select(self, path):
+        if self.combine & Qt.AltModifier:
+            path = self.previous_selection.subtracted(path)
+        elif self.combine & Qt.ShiftModifier:
+            path = self.previous_selection.united(path)
+        self.selection = path
+        self.frame = None if path.isEmpty() else OverlayLayer(QImage(), path.boundingRect())
+        self.view._show_hint("Drag inside to move • Corners resize • Outside corners rotate")
+        self.view.changed.emit()
+        self.view.update()
 
     def _layer_scale(self):
         editor = self.view.editor
@@ -261,45 +353,64 @@ class RegionTools(QObject):
             return scale
         return 1.0
 
-    def move(self, base_point):
+    def move(self, base_point, modifiers=Qt.NoModifier):
         point = self._point(base_point)
-        if self.drag_origin is not None:
-            delta = (point - self.drag_origin).toPoint()
-            bounds = self.selection.boundingRect().toAlignedRect()
-            source = self.source()
-            self.drag_offset = QPoint(
-                min(source.width() - 1 - bounds.right(), max(-bounds.left(), delta.x())),
-                min(source.height() - 1 - bounds.bottom(), max(-bounds.top(), delta.y())),
-            )
-        elif self.stroke is not None:
+        if self.drag:
+            self.drag.apply(self.frame, point, bool(modifiers & Qt.ShiftModifier))
+            if self.drag.handle == "rotate":
+                self.view._show_hint(f"{self.frame.angle:.1f}°")
+        elif self.stroke:
             source = self.source()
             point = QPointF(min(source.width(), max(0.0, point.x())),
                             min(source.height(), max(0.0, point.y())))
-            if self.view.editor.tool == "magnetic_lasso":
-                previous = self._last_stroke_point
-                delta = point - previous
-                distance = math.hypot(delta.x(), delta.y())
-                steps = max(1, min(12, math.ceil(distance * self.view._scale() / 4)))
-                for step in range(1, steps + 1):
-                    sample = self._sample(previous + delta * (step / steps))
-                    if sample != self.stroke[-1]:
-                        self.stroke.append(sample)
+            if self.view.editor.tool == "polygon":
+                self.polygon_tip = point
+            elif self.view.editor.tool in ("rectangle", "ellipse"):
+                self.stroke[1:] = [point]
             elif point != self.stroke[-1]:
+                if self.live_outline is not None:
+                    d = point - self.stroke[-1]
+                    if math.hypot(d.x(), d.y()) * self._scale() < 2:
+                        return
+                    radius = min(32, max(3, round(7 / self._scale())))
+                    self.live_outline.lineTo(snap_to_edge(source, point, radius))
                 self.stroke.append(point)
-            self._last_stroke_point = point
-        else:
-            return
         self.view.update()
 
     def set_tolerance(self, value: int):
         self.tolerance = value
         if self.seed is not None:
-            self.preview = QImage()
-            self._submit(self._erase_color, self.seed, self.tolerance)
-            self.view.changed.emit()
+            self._cancel_job()
+            self._color_timer.start()
+            if not self.preview.isNull():
+                self.preview = QImage()
+                self.view.changed.emit()
             self.view.update()
 
     def handle_key(self, name):
+        if self.drag and name in ("ESC", "ENTER"):
+            if name == "ESC":
+                self.drag.restore(self.frame)
+                self.drag = None
+            else:
+                self._finish_drag()
+            self.view.update()
+            return True
+        if self.view.editor.tool == "polygon" and self.stroke:
+            if name == "BS":
+                self.stroke.pop()
+                if not self.stroke:
+                    self.clear()
+                self.view.update()
+                return True
+            if name == "ENTER":
+                self.finish_polygon()
+                return True
+        if name in ("ENTER", "Ctrl+d") and not self.selection.isEmpty():
+            self.clear()
+            self.view.changed.emit()
+            self.view.update()
+            return True
         if name == "ENTER" and self.view.editor.tool == "magic_erase":
             self.accept_preview()
             return True
@@ -316,11 +427,19 @@ class RegionTools(QObject):
         return False
 
     def _outline(self):
+        if self.live_outline is not None:
+            return self.live_outline
         path = QPainterPath()
         if self.stroke:
+            if self.view.editor.tool in ("rectangle", "ellipse"):
+                bounds = QRectF(self.stroke[0], self.stroke[-1]).normalized()
+                (path.addRect if self.view.editor.tool == "rectangle" else path.addEllipse)(bounds)
+                return path
             path.moveTo(self.stroke[0])
             for point in self.stroke[1:]:
                 path.lineTo(point)
+            if self.polygon_tip is not None:
+                path.lineTo(self.polygon_tip)
         return path
 
     def _heal_path(self):
@@ -337,27 +456,48 @@ class RegionTools(QObject):
             return path
         return pen.createStroke(self._outline())
 
-    def release(self, base_point):
-        self.move(base_point)
-        if self.drag_origin is not None:
-            offset = self.drag_offset
-            result, fragment, origin = self._drag_pixels
-            self._drag_pixels = None
-            self.drag_origin = None
-            self.drag_offset = QPoint()
-            if not offset.isNull():
-                painter = QPainter(result)
-                painter.drawImage(origin + offset, fragment)
-                painter.end()
-                self.selection = self.selection.translated(offset.x(), offset.y())
-                self.view.apply_region_result(result)
-        elif self.stroke is not None:
-            if self.view.editor.tool == "heal":
+    def _transform(self):
+        rect = self.frame.rect
+        xf = QTransform().translate(rect.center().x(), rect.center().y()).rotate(self.frame.angle)
+        xf.translate(-rect.width() / 2, -rect.height() / 2)
+        return xf.scale(rect.width() / self.frame.image.width(), rect.height() / self.frame.image.height())
+
+    def _paint_fragment(self, painter):
+        painter.save()
+        painter.setClipRect(self.background.rect())
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.setTransform(self._transform(), True)
+        painter.drawImage(0, 0, self.frame.image)
+        painter.restore()
+
+    def _finish_drag(self):
+        drag, self.drag = self.drag, None
+        if drag.rect != self.frame.rect or drag.angle != self.frame.angle:
+            # На каждом шаге берём исходный фрагмент, без повторного ресемплинга.
+            result = QImage(self.background)
+            painter = QPainter(result)
+            self._paint_fragment(painter)
+            painter.end()
+            self.selection = self._transform().map(self.original_path)
+            self.view.apply_region_result(result)
+
+    def release(self, base_point, modifiers=Qt.NoModifier):
+        tool = self.view.editor.tool
+        if self.drag:
+            self.move(base_point, modifiers)
+            self._finish_drag()
+        elif self.stroke and tool != "polygon":
+            self.move(base_point, modifiers)
+            if tool == "heal":
                 self._submit(heal_region, self._heal_path())
-            elif len(self.stroke) >= 3:
-                self.selection = self._outline()
-                self.selection.closeSubpath()
-                self.view._show_hint("Drag to move · Delete: erase inside · Shift+Delete: erase outside")
+            elif tool == "magnetic_lasso" and len(self.stroke) >= 3:
+                radius = min(32, max(3, round(7 / self._scale())))
+                self._submit(trace_edges, self.stroke, radius)
+            else:
+                path = self._outline()
+                path.closeSubpath()
+                if not path.boundingRect().isEmpty():
+                    self._select(path)
             self.stroke = None
         self.view.changed.emit()
         self.view.update()
@@ -420,6 +560,9 @@ class RegionTools(QObject):
         if (request.image_key != source.cacheKey() or request.tool != editor.tool
                 or request.layer != editor.active_layer):
             return
+        if isinstance(result, QPainterPath) and editor.tool == "magnetic_lasso":
+            self._select(result)
+            return
         if not isinstance(result, QImage) or result.isNull() or result.size() != source.size():
             self.view._show_hint("No matching region or usable surrounding pixels")
         elif editor.tool == "magic_erase":
@@ -448,21 +591,34 @@ class RegionTools(QObject):
         painter.translate(target.topLeft())
         painter.scale(target.width() / source.width(), target.height() / source.height())
         painter.setRenderHint(QPainter.Antialiasing)
-        if self._drag_pixels is not None and not self.drag_offset.isNull():
-            _, fragment, origin = self._drag_pixels
-            painter.setClipRect(source.rect())
-            painter.drawImage(origin + self.drag_offset, fragment)
+        if self.drag:
+            self._paint_fragment(painter)
         if self.stroke is not None and self.view.editor.tool == "heal":
             color = QColor(theme.ACCENT)
             color.setAlpha(110)
             painter.fillPath(self._heal_path(), color)
         else:
-            path = self._outline() if self.stroke is not None else self.selection.translated(
-                self.drag_offset.x(), self.drag_offset.y())
+            path = self._outline() if self.stroke is not None else self.selection
+            if self.drag:
+                path = self._transform().map(self.original_path)
             painter.setBrush(Qt.NoBrush)
             for color, width, style in ((Qt.black, 3, Qt.SolidLine), (Qt.white, 1.5, Qt.DashLine)):
                 pen = QPen(color, width, style)
                 pen.setCosmetic(True)
                 painter.setPen(pen)
                 painter.drawPath(path)
+            if self.frame:
+                rect = self.frame.rect
+                painter.translate(rect.center())
+                painter.rotate(self.frame.angle)
+                box = rect.translated(-rect.center())
+                pen = QPen(QColor(theme.ACCENT), 1, Qt.DashLine)
+                pen.setCosmetic(True)
+                painter.setPen(pen)
+                painter.drawRect(box)
+                painter.setBrush(QColor(theme.ACCENT))
+                painter.setPen(QPen(Qt.white, 0))
+                size = min(4 / self._scale(), min(box.width(), box.height()) / 5)
+                for corner in (box.topLeft(), box.topRight(), box.bottomLeft(), box.bottomRight()):
+                    painter.drawRect(QRectF(corner.x() - size, corner.y() - size, 2 * size, 2 * size))
         painter.restore()

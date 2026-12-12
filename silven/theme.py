@@ -106,6 +106,8 @@ _MDL2 = {
     "close": "\ue711",
     "undo": "\ue7a7",
     "back": "\ue72b",
+    "rewind": "\ueb9e",
+    "fast_forward": "\ueb9d",
     "prev_file": "\ue892",
     "next_file": "\ue893",
     "queue": "\ue8fd",
@@ -148,6 +150,8 @@ _FALLBACK = {
     "close": "✕",
     "undo": "↶",
     "back": "‹",
+    "rewind": "\u23ea",
+    "fast_forward": "\u23e9",
     "prev_file": "\u23ee",
     "next_file": "\u23ed",
     "queue": "\u2630",
@@ -471,6 +475,26 @@ WIN11 = sys.platform == "win32" and sys.getwindowsversion().build >= 22000
 POPUP_FRAME = ("border: none; border-radius: 0;" if WIN11
                else f"border: 1px solid {SEPARATOR}; border-radius: 0;")
 
+def playback_button_style(size: int, selector: str = "QToolButton") -> str:
+    """Общая кнопка воспроизведения для обеих панелей и мини-режимов."""
+    from PySide6.QtGui import QColor
+
+    def gradient(hex_color):
+        color = QColor(hex_color)
+        return ("qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+                f"stop:0 {color.lighter(117).name()}, stop:0.45 {color.name()}, "
+                f"stop:1 {color.darker(123).name()})")
+
+    inner = size - 2
+    return f"""
+{selector} {{ min-width: {inner}px; max-width: {inner}px; min-height: {inner}px; max-height: {inner}px;
+    border-radius: {size // 2}px; border: 1px solid rgba(255,255,255,65);
+    padding: 0; color: white; background: {gradient(ACCENT)}; }}
+{selector}:hover {{ background: {gradient(ACCENT_HI)}; border-color: rgba(255,255,255,115); }}
+{selector}:pressed {{ background: {QColor(ACCENT).darker(120).name()}; border-color: rgba(0,0,0,45); }}
+"""
+
+
 def stylesheet() -> str:
     """Стили всего интерфейса (собираются заново при смене цветов)."""
     from PySide6.QtGui import QColor
@@ -563,6 +587,7 @@ QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
    нижние панели — полупрозрачные скруглённые плашки, как в просмотре фото */
 #Central[glass="false"] {{ background: {PANEL}; }}
 #Central[glass="true"] {{ background: {_rgba(TINT, TINT_ALPHA)}; }}
+#Central[pip="true"] {{ background: #101115; }}
 #Central[glass="true"] #Bottom {{ background: transparent; border: none; }}
 #Central[glass="true"] #ControlBar {{
     background: {_rgba(PANEL, PANEL_ALPHA)}; border: 1px solid rgba(255,255,255,0.08); border-radius: 16px;
@@ -574,6 +599,9 @@ QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
 /* Полный экран: те же плашки, что и в «стекле», только поверх видео */
 #Bottom[hud="true"] #ControlBar {{
     background: {_rgba(PANEL, PANEL_ALPHA + 0.04)}; border: 1px solid rgba(255,255,255,0.10); border-radius: 16px;
+}}
+#Bottom[hud="true"] #ControlBar[mini="true"] {{
+    background: rgba(18,19,24,0.86); border: 1px solid rgba(255,255,255,0.16); border-radius: 12px;
 }}
 #Bottom[hud="true"] #EditBar {{
     background: {_rgba(PANEL, PANEL_ALPHA - 0.02)}; border: 1px solid rgba(255,255,255,0.09); border-radius: 16px;
@@ -589,9 +617,11 @@ QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
 #ControlBar QToolButton:checked {{ color: {ACCENT}; }}
 #ControlBar QToolButton:disabled {{ color: #48484a; }}
 #ControlBar QToolButton::menu-indicator {{ image: none; width: 0; }}
-#ControlBar QToolButton#PlayButton {{ padding: 4px 12px; }}
 #ControlBar[mini="true"] QToolButton {{ padding: 0px; }}
-#ControlBar[mini="true"] QToolButton#PlayButton {{ padding: 0px; }}
+{playback_button_style(40, "#ControlBar QToolButton#PlayButton")}
+{playback_button_style(32, '#ControlBar[mini="true"] QToolButton#PlayButton')}
+#ControlBar QToolButton#SkipButton {{ min-width: 34px; max-width: 34px; padding: 4px 2px; font-size: 12px; }}
+#ControlBar[mini="true"] QToolButton#SkipButton {{ min-width: 30px; max-width: 30px; padding: 2px; }}
 #ControlBar[mini="true"] QToolButton#FileNavButton {{ padding: 0px; }}
 #ControlBar QToolButton#FrameButton {{ color: {SECONDARY}; font-size: 12px; padding: 4px 9px; }}
 #ControlBar QToolButton#FrameButton:hover {{ color: {TEXT}; }}

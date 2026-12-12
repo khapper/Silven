@@ -2,10 +2,80 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
+from pathlib import Path
 
 _SETTINGS_KEY = "video_queues"
 _LEGACY_KEY = "video_queue"
+
+MIN_RESUME_SECONDS = 3.0
+MIN_DURATION_FOR_RESUME = 8.0
+END_CLEAR_SECONDS = 4.0
+
+
+def normalize_resume_position(pos: float | None, duration: float | None = None) -> float:
+    """Нормализовать секунду остановки: отсекает самое начало, короткие ролики и конец."""
+    if pos is None or isinstance(pos, bool):
+        return 0.0
+    try:
+        t = float(pos)
+    except (TypeError, ValueError):
+        return 0.0
+    if t < MIN_RESUME_SECONDS:
+        return 0.0
+    if duration is not None and not isinstance(duration, bool):
+        try:
+            d = float(duration)
+        except (TypeError, ValueError):
+            d = 0.0
+        if d > 0.0:
+            if d < MIN_DURATION_FOR_RESUME or t >= d - END_CLEAR_SECONDS:
+                return 0.0
+    return round(t, 1)
+
+
+def _same_path(a: str | Path | None, b: str | Path | None) -> bool:
+    if not a or not b:
+        return False
+    try:
+        return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
+    except OSError:
+        return str(a) == str(b)
+
+
+def save_last_position(
+    settings,
+    prefix: str,
+    path: str | Path | None,
+    pos: float | None,
+    duration: float | None = None,
+) -> float:
+    """Запомнить последний воспроизведённый файл и секунду (перезаписывает предыдущий)."""
+    norm = normalize_resume_position(pos, duration)
+    if not path:
+        return 0.0
+    try:
+        resolved = str(Path(path).resolve())
+    except OSError:
+        resolved = str(path)
+    settings.setValue(f"last_{prefix}_path", resolved)
+    settings.setValue(f"last_{prefix}_pos", norm)
+    return norm
+
+
+def load_last_position(settings, prefix: str, path: str | Path | None) -> float:
+    """Вернуть сохранённую секунду, только если открывается тот же последний файл."""
+    if not path:
+        return 0.0
+    saved_path = settings.value(f"last_{prefix}_path", "", type=str)
+    if not _same_path(saved_path, path):
+        return 0.0
+    try:
+        val = float(settings.value(f"last_{prefix}_pos", 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+    return val if val >= MIN_RESUME_SECONDS else 0.0
 
 
 class VideoQueueStore:
@@ -59,6 +129,7 @@ class VideoQueueStore:
                     "name": b["name"],
                     "items": list(b["items"]),
                     "current_index": int(b["current_index"]),
+                    "position": round(max(0.0, float(b.get("position", 0.0) or 0.0)), 1),
                 }
                 for b in self._branches
             ],
@@ -67,14 +138,21 @@ class VideoQueueStore:
         self.settings.sync()
 
     @staticmethod
-    def _make_branch(name: str, items: list[str] | None = None, current_index: int = 0) -> dict:
+    def _make_branch(
+        name: str,
+        items: list[str] | None = None,
+        current_index: int = 0,
+        position: float = 0.0,
+    ) -> dict:
         clean_items = [p for p in (items or []) if isinstance(p, str) and p]
         idx = max(0, min(int(current_index), len(clean_items) - 1)) if clean_items else 0
+        pos = round(max(0.0, float(position or 0.0)), 1) if clean_items else 0.0
         return {
             "id": uuid.uuid4().hex[:12],
             "name": name.strip() or "Queue",
             "items": clean_items,
             "current_index": idx,
+            "position": pos,
         }
 
     @classmethod
@@ -92,7 +170,12 @@ class VideoQueueStore:
         raw_idx = entry.get("current_index", 0)
         idx = raw_idx if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else 0
         idx = max(0, min(idx, len(items) - 1)) if items else 0
-        return {"id": bid, "name": name.strip(), "items": items, "current_index": idx}
+        raw_pos = entry.get("position", 0.0)
+        try:
+            pos = round(max(0.0, float(raw_pos)), 1) if items and not isinstance(raw_pos, bool) else 0.0
+        except (TypeError, ValueError):
+            pos = 0.0
+        return {"id": bid, "name": name.strip(), "items": items, "current_index": idx, "position": pos}
 
     def branches(self) -> list[dict]:
         return self._branches
@@ -140,10 +223,15 @@ class VideoQueueStore:
         b = self.get_branch(branch_id)
         if b is None:
             return
+        old_cur = b["items"][b["current_index"]] if 0 <= b["current_index"] < len(b["items"]) else None
         clean = [p for p in items if isinstance(p, str) and p]
         b["items"] = clean
         idx = b["current_index"] if current_index is None else int(current_index)
-        b["current_index"] = max(0, min(idx, len(clean) - 1)) if clean else 0
+        new_idx = max(0, min(idx, len(clean) - 1)) if clean else 0
+        b["current_index"] = new_idx
+        new_cur = clean[new_idx] if clean else None
+        if not _same_path(old_cur, new_cur):
+            b["position"] = 0.0
         self.save()
 
     def add_items(self, branch_id: str, paths: list[str]) -> int:
@@ -159,7 +247,13 @@ class VideoQueueStore:
         self.save()
         return len(added)
 
-    def set_active(self, branch_id: str | None, current_index: int | None = None) -> None:
+    def set_active(
+        self,
+        branch_id: str | None,
+        current_index: int | None = None,
+        *,
+        position: float | None = None,
+    ) -> None:
         if branch_id is None:
             self._active_id = None
             self.save()
@@ -171,7 +265,12 @@ class VideoQueueStore:
             return
         self._active_id = branch_id
         if current_index is not None and b["items"]:
-            b["current_index"] = max(0, min(int(current_index), len(b["items"]) - 1))
+            new_idx = max(0, min(int(current_index), len(b["items"]) - 1))
+            if b["current_index"] != new_idx:
+                b["current_index"] = new_idx
+                b["position"] = 0.0
+        if position is not None:
+            b["position"] = round(max(0.0, float(position)), 1)
         self.save()
 
     def update_active_index(self, index: int) -> None:
@@ -181,6 +280,16 @@ class VideoQueueStore:
         clamped = max(0, min(int(index), len(b["items"]) - 1))
         if b["current_index"] != clamped:
             b["current_index"] = clamped
+            b["position"] = 0.0
+            self.save()
+
+    def update_active_position(self, position: float) -> None:
+        b = self.active_branch()
+        if b is None or not b["items"]:
+            return
+        clamped = round(max(0.0, float(position)), 1)
+        if b.get("position", 0.0) != clamped:
+            b["position"] = clamped
             self.save()
 
     def leave_active(self) -> bool:

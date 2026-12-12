@@ -112,6 +112,7 @@ class AudioPlaylist:
 
         self._queued_request_id = 0
         self._index_gen = 0
+        self._scan_gen = 0
         self._closing = False
 
     def has_tracks(self) -> bool:
@@ -248,38 +249,41 @@ class AudioPlaylist:
             return False
         if queue_idx == cur or queue_idx == cur + 1:
             return False
-        path = self.queue.pop(queue_idx)
-        if queue_idx < cur:
-            cur -= 1
-        self.queue.insert(cur + 1, path)
-        self.index = cur
-        self.current_path = self.queue[cur]
-        return True
+        return self.play_next_many([queue_idx])
+
+    def play_next_many(self, indices):
+        if not 0 <= self.index < len(self.queue):
+            return False
+        selected = {i for i in indices if 0 <= i < len(self.queue) and i != self.index}
+        rest = [i for i in range(len(self.queue)) if i not in selected]
+        after = rest.index(self.index) + 1
+        order = rest[:after] + sorted(selected) + rest[after:]
+        if order == list(range(len(self.queue))):
+            return False
+        return self.reorder_from_indices(order)
 
     def remove_from_queue(self, queue_idx: int) -> tuple[bool, bool]:
         """Удалить трек из активной очереди и вернуть (удалён, был_ли_текущим)."""
         if not (0 <= queue_idx < len(self.queue)):
             return False, False
-        path = self.queue.pop(queue_idx)
-        # В режиме перемешивания дефолтный порядок (ordered_queue) не затрагивается
+        return self.remove_rows({queue_idx})
+
+    def remove_rows(self, indices):
+        rows = set(indices).intersection(range(len(self.queue)))
+        if not rows:
+            return False, False
+        was_current = self.index in rows
+        next_index = self.index - sum(i < self.index for i in rows)
+        remaining = [p for i, p in enumerate(self.queue) if i not in rows]
+        # В перемешанной очереди исходный порядок и его теги сохраняются.
         if not self.shuffle_enabled:
-            if path in self.ordered_queue:
-                self.ordered_queue.remove(path)
-            self.tag_cache.pop(path, None)
-        was_current = queue_idx == self.index
-        if not self.queue:
-            self.index = -1
-            self.current_path = None
-            return True, was_current
-        if was_current:
-            next_idx = queue_idx if queue_idx < len(self.queue) else 0
-            self.index = next_idx
-            self.current_path = self.queue[next_idx]
-            return True, True
-        if self.index > queue_idx:
-            self.index -= 1
-        self.current_path = self.queue[self.index] if 0 <= self.index < len(self.queue) else None
-        return True, False
+            for path in set(self.queue).difference(remaining):
+                self.tag_cache.pop(path, None)
+            self.ordered_queue[:] = remaining
+        self.queue[:] = remaining
+        self.index = next_index % len(remaining) if remaining and next_index >= 0 else -1
+        self.current_path = self.queue[self.index] if self.index >= 0 else None
+        return True, was_current
 
     def select_index(self, idx: int) -> Path | None:
         """Выбрать трек по индексу текущей очереди и запомнить позицию папки-плейлиста."""
@@ -333,6 +337,29 @@ class AudioPlaylist:
             on_done(fut)
 
         self._schedule(delay_ms, poll)
+
+    def check_files(self, paths, on_ready, *, explicit=False):
+        paths = tuple(paths)
+        self._scan_gen += 1
+        gen = self._scan_gen
+
+        def scan():
+            missing = set()
+            for path in paths:
+                if self._closing or (not explicit and gen != self._scan_gen):
+                    return None
+                if not path.is_file():
+                    missing.add(path)
+            return missing
+
+        def finish(done):
+            if self._closing or done.cancelled():
+                return
+            missing = done.result()
+            if missing is not None and (explicit or gen == self._scan_gen):
+                on_ready(missing)
+
+        self._watch_future(self._executor.submit(scan), 30, 80, finish)
 
     def index_queue_tags(
         self,
@@ -398,7 +425,11 @@ class AudioPlaylist:
         ff = find_ffmpeg(self._lib_dir)
 
         def worker() -> tuple[AudioTags, Any]:
+            if self._closing or req_id != self._queued_request_id:
+                return AudioTags(), None
             tags = read_audio_tags(path, ffmpeg=ff)
+            if self._closing or req_id != self._queued_request_id:
+                return tags, None
             extra = transform(tags) if transform is not None else None
             return tags, extra
 

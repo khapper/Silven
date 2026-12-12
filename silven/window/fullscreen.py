@@ -23,6 +23,8 @@ from ..titlebar import (
     RESIZE_BORDER,
     apply_backdrop,
     apply_on_top as titlebar_apply_on_top,
+    flush_overlay_resize,
+    place_tool_overlay,
     sync_titlebar_on_show,
 )
 from ..widgets import (
@@ -44,6 +46,7 @@ class FullscreenController:
         self._hud_anim: QVariantAnimation | None = None
         self._hud_offset: int = 0
         self._was_maximized: bool = False
+        self._restoring_maximized = False
         ctx = host if isinstance(host, QObject) else None
         self.hide_timer = QTimer(ctx, singleShot=True, interval=1200)
         self.hide_timer.timeout.connect(self._autohide_bar)
@@ -98,7 +101,9 @@ class FullscreenController:
         h = self.host
         tb = getattr(h, "_titlebar", None)
         if tb is not None:
-            return tb.handle_native_event(event_type, message)
+            return tb.handle_native_event(
+                event_type, message, restoring_maximized=self._restoring_maximized,
+            )
         return False, 0
 
     def on_show(self) -> None:
@@ -171,23 +176,26 @@ class FullscreenController:
         """Слой лежит ровно над видео, пока видео открыто (и не идёт кадрирование)."""
         h = self.host
         ov = getattr(h, "click_overlay", None)
-        if ov is None:
+        if ov is None or not h.updatesEnabled():
             return
         # Оставляем рамку главному HWND: и mpv, и слой мыши имеют собственные окна.
         border = (RESIZE_BORDER if not h.idle and h._titlebar.frameless_active
-                  and not h.isMaximized() and not h.isFullScreen() and not h.video_mini_active else 0)
-        if h.stack.contentsMargins().left() != border:
-            h.stack.setContentsMargins(border, border, border, 0)
+                  and not h.isMaximized() and not h.isFullScreen() else 0)
+        b_bot = border if h.video_mini_active else 0
+        if h.stack.contentsMargins().left() != border or h.stack.contentsMargins().bottom() != b_bot:
+            h.stack.setContentsMargins(border, border, border, b_bot)
         want = (not h.idle and not h.crop_ctrl.cropping and h.isVisible()
                 and not h.isMinimized() and h.video_frame.isVisible())
         if not want:
             ov.hide()
             return
         vf = h.video_frame  # вся область видео, вместе с полями
-        ov.setGeometry(QRect(vf.mapToGlobal(QPoint(0, 0)), vf.size()))
+        vf_tl = vf.mapTo(h, QPoint(0, 0))
+        place_tool_overlay(h, ov, vf_tl.x(), vf_tl.y(), vf.width(), vf.height())
         if not ov.isVisible():
             ov.show()
             ov._wake_cursor()
+            place_tool_overlay(h, ov, vf_tl.x(), vf_tl.y(), vf.width(), vf.height())
         if (h.isFullScreen() or h.video_mini_active or self._window_hud) and self._hud_shown():
             self.hud_win.raise_()  # плавающая панель — поверх слоя
         if getattr(h, "_titlebar", None) is not None:
@@ -216,19 +224,24 @@ class FullscreenController:
         # (поверх нативного окна mpv обычный виджет не нарисовать).
         if self.hud_win is None:
             self.hud_win = HudWindow(h)
-        self.hud_win.setMinimumSize(0, 0)
-        self.hud_win.setMaximumSize(16777215, 16777215)
-        if h.bottom.parentWidget() is not self.hud_win:
-            h.layout_.removeWidget(h.bottom)
-            self.hud_win.lay.addWidget(h.bottom)  # переезжает в прозрачное окно
-        h.bottom.set_hud(True)
-        h.bottom.show()
-        self._bottom_margins()
-        h.bar.set_fullscreen(True)
-        h.video_frame.set_solid(True)
-        h.showFullScreen()
-        self.hud_win.hide()
-        self._fs_poll.start()
+        h.setUpdatesEnabled(False)
+        try:
+            self.hud_win.setMinimumSize(0, 0)
+            self.hud_win.setMaximumSize(16777215, 16777215)
+            if h.bottom.parentWidget() is not self.hud_win:
+                h.layout_.removeWidget(h.bottom)
+                self.hud_win.lay.addWidget(h.bottom)  # переезжает в прозрачное окно
+            h.bottom.set_hud(True)
+            h.bottom.show()
+            self._bottom_margins()
+            h.bar.set_fullscreen(True)
+            h.video_frame.set_solid(True)
+            h.showFullScreen()
+            self.hud_win.hide()
+            self._fs_poll.start()
+        finally:
+            h.setUpdatesEnabled(True)
+        self._sync_click_overlay()
         # Слой для мыши подстроится сам: окно и область видео, меняя размер, присылают
         # события Resize/Move/WindowStateChange, а eventFilter на них его подгоняет.
 
@@ -241,22 +254,36 @@ class FullscreenController:
         if self._hud_anim is not None:
             self._hud_anim.stop()
         self._hud_offset = 0
-        self.hud_win.hide()
-        self.hud_win.setWindowOpacity(1.0)
-        self.hud_win.lay.removeWidget(h.bottom)
-        h.bottom.setParent(h.central)
-        h.bottom.set_hud(False)
-        self._bottom_margins()
-        h.layout_.addWidget(h.bottom)
-        h.bar.set_fullscreen(False)
-        h.bottom.show()
-        if self._was_maximized:
-            h.showMaximized()
-        else:
-            h.showNormal()
-        self._update_frame_fill()
+        h.setUpdatesEnabled(False)
+        try:
+            self.hud_win.hide()
+            self.hud_win.setWindowOpacity(1.0)
+            # Переключаем FullScreen -> Maximized/Normal атомарно до перекладки панелей,
+            # чтобы Qt не дёргал окно через промежуточный normal-размер.
+            target_state = h.windowState() & ~Qt.WindowFullScreen
+            if self._was_maximized:
+                target_state |= Qt.WindowMaximized
+            else:
+                target_state &= ~Qt.WindowMaximized
+            # Win32 запрашивает рамку синхронно, пока Qt ещё сообщает FullScreen.
+            self._restoring_maximized = self._was_maximized
+            try:
+                h.setWindowState(target_state)
+            finally:
+                self._restoring_maximized = False
+            self.hud_win.lay.removeWidget(h.bottom)
+            h.bottom.setParent(h.central)
+            h.bottom.set_hud(False)
+            self._bottom_margins()
+            h.layout_.addWidget(h.bottom)
+            h.bar.set_fullscreen(False)
+            h.bottom.show()
+            self._update_frame_fill()
+            self.sync_autohide_mode()
+        finally:
+            h.setUpdatesEnabled(True)
+        self._sync_click_overlay()
         # Пересчитать высоту панели монтажа под ширину обычного окна, даже если Resize не пришёл.
-        self.sync_autohide_mode()
         QTimer.singleShot(0, h._fit_min_height)
         # Слой для мыши и «поверх всех» восстанавливаются по событиям (см. eventFilter).
 
@@ -279,7 +306,7 @@ class FullscreenController:
         rect = QRect(geo.center().x() - w // 2, geo.bottom() - h_px - 28 + self._hud_offset, w, h_px)
         self._present_hud(rect)
 
-    def _present_hud(self, rect: QRect) -> None:
+    def _present_hud(self, rect: QRect | None) -> None:
         """Плавно показать (или удержать) HudWindow в заданной геометрии и запустить таймер скрытия."""
         h = self.host
         hiding = (
@@ -290,13 +317,17 @@ class FullscreenController:
         if hiding:  # мышь вернулась, пока панель гасла, — показываем обратно
             self._hud_anim.stop()
             self._animate_hud(True)
-        if self.hud_win.geometry() != rect:
+        mini = rect is None
+        if mini:
+            self._sync_mini_hud_box()
+        elif self.hud_win.geometry() != rect:
             self.hud_win.setGeometry(rect)
         if not self._hud_shown():
             if h.cfg.animations:
-                self._hud_offset = 16
+                self._hud_offset = 0 if mini else 16
                 self.hud_win.setWindowOpacity(0.0)
-                self.hud_win.setGeometry(rect.translated(0, 16))
+                if not mini:
+                    self.hud_win.setGeometry(rect.translated(0, 16))
                 self._animate_hud(True)
             else:
                 self.hud_win.setWindowOpacity(1.0)
@@ -322,10 +353,16 @@ class FullscreenController:
         v = float(v)
         self.hud_win.setWindowOpacity(v)
         if self._hud_anim.endValue() == 1.0:  # всплытие: съезжаем на место
-            off = round(16 * (1.0 - v))
+            off = 0 if self.host.video_mini_active else round(16 * (1.0 - v))
             if off != self._hud_offset:
-                self.hud_win.move(self.hud_win.x(), self.hud_win.y() - (self._hud_offset - off))
+                delta = self._hud_offset - off
                 self._hud_offset = off
+                if self.host.video_mini_active and not self.host.isFullScreen():
+                    self._sync_mini_hud_box()
+                elif self._window_hud and not self.host.isFullScreen():
+                    self.sync_window_hud_geometry()
+                else:
+                    self.hud_win.move(self.hud_win.x(), self.hud_win.y() - delta)
 
     def _hud_done(self) -> None:
         if self._hud_anim.endValue() == 0.0:
@@ -465,35 +502,37 @@ class FullscreenController:
         h.bottom.show()
         QTimer.singleShot(0, h._fit_min_height)
 
-    def _window_hud_rect(self) -> QRect:
+    def _window_hud_layout(self) -> tuple[int, int, int, int]:
         h = self.host
-        tl = h.mapToGlobal(QPoint(0, 0))
         avail_w = max(440, h.central.width() - 24)
         wide = h._edit_visible()
         if wide:
             m = h._bottom_layout.contentsMargins()
             self._fit_edit_to(avail_w - m.left() - m.right())
         w = min(max(min(avail_w, 960), h.bottom.sizeHint().width() + 16) if wide else min(avail_w, 1040), avail_w)
+        h.bar._update_responsive(w)
         h._bottom_layout.invalidate()
         h_px = h.bottom.heightForWidth(w)
         if h_px <= 0:
             h_px = h.bottom.sizeHint().height()
         h_px = min(h_px + 8, max(60, h.central.height() - 24))
-        return QRect(
-            tl.x() + (h.width() - w) // 2,
-            tl.y() + h.height() - h_px - 16 + self._hud_offset,
-            w,
-            h_px,
-        )
+        return (h.width() - w) // 2, h.height() - h_px - 16 + self._hud_offset, w, h_px
+
+    def _window_hud_rect(self) -> QRect:
+        tl = self.host.mapToGlobal(QPoint(0, 0))
+        rx, ry, rw, rh = self._window_hud_layout()
+        return QRect(tl.x() + rx, tl.y() + ry, rw, rh)
 
     def sync_window_hud_geometry(self) -> None:
         h = self.host
         if not self._window_hud or h.isFullScreen() or h.video_mini_active or self.hud_win is None:
             return
         if self._hud_shown():
-            rect = self._window_hud_rect()
-            if self.hud_win.geometry() != rect:
-                self.hud_win.setGeometry(rect)
+            rx, ry, rw, rh = self._window_hud_layout()
+            _, resized = place_tool_overlay(h, self.hud_win, rx, ry, rw, rh)
+            if resized:
+                h.bar._update_responsive(max(1, self.hud_win.width()))
+                flush_overlay_resize(self.hud_win)
 
     def _window_hud_wanted(self) -> bool:
         h = self.host
@@ -532,7 +571,15 @@ class FullscreenController:
             self._show_window_hud()
 
     # --- Мини-плеер (браузерный Picture-in-Picture HUD) ----------------------
+    def freeze_mini_motion(self) -> None:
+        if self._hud_anim is not None:
+            self._hud_anim.stop()
+        self._hud_offset = 0
+        if self._hud_shown():
+            self.hud_win.setWindowOpacity(1.0)
+
     def enter_mini_hud(self) -> None:
+        self.freeze_mini_motion()
         h = self.host
         self._win_poll.stop()
         self._window_hud = False
@@ -542,6 +589,7 @@ class FullscreenController:
             h.layout_.removeWidget(h.bottom)
             self.hud_win.lay.addWidget(h.bottom)
         h.bottom.set_hud(True)
+        h.click_overlay.cancel_pointer()
         h.bar.set_mini(True)
         self._bottom_margins()
         h.bottom.show()
@@ -565,44 +613,48 @@ class FullscreenController:
             self.hud_win.lay.removeWidget(h.bottom)
         h.bottom.setParent(h.central)
         h.bottom.set_hud(False)
+        h.click_overlay.cancel_pointer()
         h.bar.set_mini(False)
         self._bottom_margins()
         h.layout_.addWidget(h.bottom)
         h.bottom.show()
         if getattr(h, "_titlebar", None) is not None:
             h._titlebar.hide_overlay(animate=False)
-        self.sync_autohide_mode()
 
-    def _mini_hud_rect(self) -> QRect:
+    def _mini_hud_layout(self) -> tuple[int, int, int, int]:
         h = self.host
-        tl = h.mapToGlobal(QPoint(0, 0))
-        w = max(220, h.width() - 16)
-        h_px = max(h.bottom.heightForWidth(w), h.bottom.sizeHint().height(), 44)
-        h_px = min(h_px + 2, max(44, h.height() - 40))
-        return QRect(
-            tl.x() + (h.width() - w) // 2,
-            tl.y() + h.height() - h_px - 8 + self._hud_offset,
-            w,
-            h_px,
-        )
+        w = max(180, h.width() - 16)
+        h.bar.fit_mini(w, h.height())
+        h._bottom_layout.invalidate()
+        h_px = max(h.bottom.heightForWidth(w), h.bottom.sizeHint().height(), 40)
+        h_px = min(h_px, max(40, h.height() - 40))
+        return (h.width() - w) // 2, h.height() - h_px - 8 + self._hud_offset, w, h_px
+
+    def _sync_mini_hud_box(self) -> None:
+        h = self.host
+        if self.hud_win is None:
+            return
+        self.hud_win.setMinimumSize(0, 0)
+        self.hud_win.setMaximumSize(16777215, 16777215)
+        rx, ry, rw, rh = self._mini_hud_layout()
+        _, resized = place_tool_overlay(h, self.hud_win, rx, ry, rw, rh)
+        if resized:
+            h.bar._update_responsive(max(1, self.hud_win.width()))
+            flush_overlay_resize(self.hud_win)
 
     def sync_mini_overlays(self) -> None:
         h = self.host
         if not h.video_mini_active or h.isFullScreen():
             return
         if self._hud_shown() and self.hud_win is not None:
-            rect = self._mini_hud_rect()
-            if self.hud_win.minimumWidth() != rect.width() or self.hud_win.maximumWidth() != rect.width():
-                self.hud_win.setFixedWidth(rect.width())
-            if self.hud_win.geometry() != rect:
-                self.hud_win.setGeometry(rect)
+            self._sync_mini_hud_box()
         tb = getattr(h, "_titlebar", None)
         if tb is not None and tb.overlay_shown():
             tb._position_overlay()
 
     def wake_mini_hud(self) -> None:
         h = self.host
-        if not h.video_mini_active or h.isFullScreen() or not h.isVisible():
+        if not h.video_mini_active or h.isFullScreen() or not h.isVisible() or h.isMinimized():
             return
         if QApplication.activeModalWidget() is not None:
             return
@@ -680,12 +732,21 @@ class FullscreenController:
         h = self.host
         if not h.video_mini_active or h.isFullScreen() or self.hud_win is None:
             return
-        rect = self._mini_hud_rect()
-        if self.hud_win.minimumWidth() != rect.width() or self.hud_win.maximumWidth() != rect.width():
-            self.hud_win.setFixedWidth(rect.width())
-        self._present_hud(rect)
-        if getattr(h, "_titlebar", None) is not None:
-            h._titlebar.show_overlay()
+        tb = getattr(h, "_titlebar", None)
+        if tb is not None and h.bar.needs_inline_seek(h.width() - 16, h.height()) and not h.bar.dragging:
+            # In a short window show only the controls nearest the pointer.
+            if tb._trigger_wanted():
+                self.freeze_mini_motion()
+                self.hud_win.hide()
+                tb.show_overlay()
+                return
+            tb.hide_overlay(animate=False)
+        was_visible = self._hud_shown()
+        self._present_hud(None)
+        if not was_visible:
+            self._sync_mini_hud_box()
+        if tb is not None and not h.bar.mini_inline:
+            tb.show_overlay()
 
     def _hide_mini_hud(self, *, animate: bool = True) -> None:
         h = self.host

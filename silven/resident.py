@@ -180,6 +180,7 @@ class ResidentHost(QObject):
                 return
             name = next(modules, None)
             if name is None:
+                self._schedule_memory_trim()
                 return
             try:
                 import_module(name)
@@ -195,12 +196,12 @@ class ResidentHost(QObject):
         QTimer.singleShot(25, self, warm_next)
 
     def _schedule_memory_trim(self) -> None:
-        if self._enabled and not self._has_open_windows():
+        if self._enabled and not self._has_open_windows() and self._settings_dlg is None:
             self._memory_trim_timer.start()
 
     def _trim_idle_memory(self) -> None:
         """Освободить кэш pixmap, собрать мусор Python и сжать рабочий набор спящего резидента."""
-        if not self._enabled or self._has_open_windows():
+        if not self._enabled or self._has_open_windows() or self._settings_dlg is not None:
             return
         QPixmapCache.clear()
         gc.collect()
@@ -291,6 +292,8 @@ class ResidentHost(QObject):
         self._hub_win = None
         if self._exit_pending:
             self._finish_exit()
+        else:
+            self._schedule_memory_trim()
 
     def _hand_off_if_unowned(self, mode: str, files: list[str]) -> bool:
         """Если канал режима занят другим процессом и включён Single Instance — отдать запрос ему."""
@@ -443,10 +446,14 @@ class ResidentHost(QObject):
             return
         dlg = SettingsDialog(Settings(), mode="video")
         dlg.setAttribute(Qt.WA_DeleteOnClose, True)
-        dlg.destroyed.connect(lambda *_a: setattr(self, "_settings_dlg", None))
+        dlg.destroyed.connect(self._settings_closed)
         self._settings_dlg = dlg
         dlg.show()
         self._bring_to_front(dlg)
+
+    def _settings_closed(self, *_args):
+        self._settings_dlg = None
+        self._schedule_memory_trim()
 
     def set_enabled(self, enabled: bool) -> None:
         """Синхронизация с переключателем background_warmup из настроек."""

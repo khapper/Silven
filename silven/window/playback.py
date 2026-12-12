@@ -28,6 +28,9 @@ class PlaybackController:
 
     def __init__(self, host: PlaybackHost) -> None:
         self.host = host
+        self._seek_stamp = 0.0
+        self._seek_total = 0.0
+        self._seek_path = None
         self._in_slow: float | None = 1.0
         self._skip_target: float | None = None
         self._skip_requested_at = 0.0
@@ -220,22 +223,42 @@ class PlaybackController:
     def change_volume(self, delta: int) -> None:
         h = self.host
         vol = max(0, min(100, int(round(h.player.get("volume", 0))) + delta))
+        self.set_volume(vol)
+
+    def seek_relative(self, seconds: float, exact: bool = True) -> None:
+        h = self.host
+        if h.idle:
+            return
+        now = time.monotonic()
+        if now - self._seek_stamp > 0.6 or self._seek_path != h.current_path:
+            self._seek_total = 0.0
+        self._seek_path = h.current_path
+        self._seek_stamp = now
+        self._seek_total += seconds
+        h.player.seek(seconds, exact=exact)
+        self._feedback("Seek", f"{self._seek_total:+g} s")
+
+    def _feedback(self, label: str, value: str) -> None:
+        self.host.player.osd(f"{label}  {value}", 900)
+
+    def set_volume(self, vol: int) -> None:
+        h = self.host
         h.player.set("volume", vol)
         h.player.set("mute", False)
-        h.player.osd(f"Volume  {vol}%")
+        self._feedback("Volume", f"{vol}%")
 
     def toggle_mute(self) -> None:
         h = self.host
         muted = not h.player.get("mute", False)
         h.player.set("mute", muted)
-        h.player.osd("Muted" if muted else "Sound on")
+        self._feedback("Sound", "Muted" if muted else "On")
 
     def set_speed(self, speed: float) -> None:
         h = self.host
         h.base_speed = speed
         h.bar.set_speed(speed)
         self._apply_speed(h.now(), force=True)
-        h.player.osd(f"Speed  {fmt_percent(speed)}")
+        self._feedback("Speed", f"{speed:g}×")
 
     def _speed_pieces(self):
         """Кэшированные участки таймлайна в секундах исходника с учётом вырезок и рамп."""

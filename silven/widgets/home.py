@@ -97,7 +97,7 @@ class Placeholder(QWidget):
         # прячет лишнее (_fit_height), а место нужно панели монтажа под видео.
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Ignored)
         self._drop = False
-        self._bg_path: Path | None = ASSETS_DIR / "background.jpg"  # см. set_background
+        self._bg_path: Path | None = None  # см. set_background
         # Вместо встроенной картинки — магические круги на прозрачном фоне окна
         # (своя картинка из настроек и «без фона» работают как раньше).
         self._magic = MagicBackdrop(self)
@@ -231,7 +231,7 @@ class Placeholder(QWidget):
 
     def _circles(self) -> bool:
         """Выбран встроенный фон — рисуем магические круги вместо картинки."""
-        return self._bg_path is not None and self._bg_path == ASSETS_DIR / "background.jpg"
+        return self._bg_path is None
 
     def _apply_art(self):
         # свой непрозрачный фон (#Placeholder в теме) — только для картинки и «без фона»;

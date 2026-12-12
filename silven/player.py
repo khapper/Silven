@@ -202,7 +202,7 @@ class Player(QObject):
     def seek(self, seconds: float, exact: bool = True):
         # Всегда точно: «быстрая» перемотка mpv прыгает к ближайшему ключевому кадру,
         # а в записях игр они бывают раз в 5–10 с — шаг «1 с» превращался в 10 с.
-        self.cmd("osd-msg-bar", "seek", seconds, "relative+exact" if exact else "relative")
+        self.cmd("seek", seconds, "relative+exact" if exact else "relative")
 
     def seek_to(self, seconds: float, fast: bool = False) -> bool:
         return self.cmd("seek", seconds, "absolute+keyframes" if fast else "absolute+exact")

@@ -26,7 +26,7 @@ class VideoWidget(QWidget):
         pal = self.palette()
         pal.setColor(self.backgroundRole(), QColor("#000000"))
         self.setPalette(pal)
-        self.setMinimumSize(320, 120)
+        self.setMinimumSize(200, 112)
 
 
 class ClickOverlay(QWidget):
@@ -69,6 +69,15 @@ class ClickOverlay(QWidget):
         p.fillRect(self.rect(), QColor(0, 0, 0, 1))  # совсем прозрачное окно клики не получает
         p.end()
 
+    def cancel_pointer(self):
+        self._click_timer.stop()
+        self._drag_origin = None
+        self.update()
+
+    def hideEvent(self, event):
+        self.cancel_pointer()
+        super().hideEvent(event)
+
     def _wake_cursor(self):
         self.unsetCursor()
         self._cursor_timer.start()
@@ -83,7 +92,8 @@ class ClickOverlay(QWidget):
         if b == Qt.LeftButton:
             if getattr(self._owner, "video_mini_active", False):
                 self._drag_origin = e.globalPosition().toPoint()
-            self._click_timer.start()
+            else:
+                self._click_timer.start()
         elif b == Qt.RightButton:
             self.context_menu.emit()
         elif b == Qt.BackButton:
@@ -93,6 +103,7 @@ class ClickOverlay(QWidget):
 
     def mouseDoubleClickEvent(self, e):
         if e.button() == Qt.LeftButton:
+            self._drag_origin = None
             self._click_timer.stop()  # это был двойной клик — одиночный отменяем
             self.double_clicked.emit()
 
@@ -115,8 +126,9 @@ class ClickOverlay(QWidget):
         self.hovered.emit()
 
     def mouseReleaseEvent(self, e):
-        if e.button() == Qt.LeftButton:
+        if e.button() == Qt.LeftButton and self._drag_origin is not None:
             self._drag_origin = None
+            self._click_timer.start()
         super().mouseReleaseEvent(e)
 
     def wheelEvent(self, e):
@@ -147,7 +159,7 @@ class VideoFrame(QWidget):
         self.video = video
         video.setParent(self)
         video.setMinimumSize(1, 1)
-        self.setMinimumSize(320, 120)
+        self.setMinimumSize(200, 112)
         self.aspect: float | None = None   # ширина / высота кадра; None — на всю область
         self.solid = True                  # чёрные поля
 
@@ -221,3 +233,10 @@ class HudWindow(QWidget):
         self.lay = QVBoxLayout(self)
         self.lay.setContentsMargins(0, 0, 0, 0)
         self.lay.setSpacing(0)
+
+    def wheelEvent(self, event):
+        owner = self.parentWidget()
+        if owner is not None and getattr(owner, "video_mini_active", False):
+            owner.wheelEvent(event)
+        else:
+            super().wheelEvent(event)

@@ -17,6 +17,7 @@ from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import (
     QGraphicsOpacityEffect,
     QInputDialog,
+    QSizePolicy,
 )
 
 from ..crop import RATIOS
@@ -91,7 +92,7 @@ class EditController:
 
     def fit_panel_to_width(self, width: int) -> None:
         panel = self._edit
-        if panel is not None:
+        if panel is not None and not self.panel_animating:
             height = panel.heightForWidth(width)
             if height > 0 and panel.minimumHeight() != height:
                 panel.setMinimumHeight(height)
@@ -185,8 +186,11 @@ class EditController:
                 QTimer.singleShot(0, ctx, h._fit_min_height)
             else:
                 QTimer.singleShot(0, h._fit_min_height)
-            if h.isFullScreen() and h._hud_shown():
-                h._show_bar_temporarily()
+            if h.isFullScreen():
+                if h._hud_shown():
+                    h._show_bar_temporarily()
+            else:
+                h._sync_edit_hud(finished=True)
 
     def _preview_on(self) -> bool:
         h = self.host
@@ -209,6 +213,29 @@ class EditController:
             anim.stop()
             self._finish_edit_anim()
 
+    def _apply_edit_anim_height(self, cur: int) -> None:
+        """Синхронно обновляет высоту EditBar и BottomPanel/central, чтобы ControlBar не дёргался."""
+        h = self.host
+        e = self._edit
+        if e is None:
+            return
+        docked = h.bottom.parentWidget() is h.central
+        if not docked:
+            e.setFixedHeight(cur)
+            return
+        m = h._bottom_layout.contentsMargins()
+        spacing = h._bottom_layout.spacing() if not e.isHidden() else 0
+        bar_h = h.bar.height() if (h.bar.isVisible() and h.bar.height() > 0) else max(h.bar.sizeHint().height(), 1)
+        bottom_h = m.top() + cur + spacing + bar_h + m.bottom()
+        h.bottom.setUpdatesEnabled(False)
+        try:
+            e.setFixedHeight(cur)
+            h.bottom.setFixedHeight(bottom_h)
+            h.layout_.activate()
+            h._bottom_layout.activate()
+        finally:
+            h.bottom.setUpdatesEnabled(True)
+
     def _animate_edit(self, show: bool) -> None:
         h = self.host
         e = self.edit
@@ -221,19 +248,30 @@ class EditController:
         anim = self._edit_anim
         running = anim.state() == QVariantAnimation.Running
         anim.stop()
-        m = h._bottom_layout.contentsMargins()
-        width = max(h.bottom.width() - m.left() - m.right(), 200)
-        full = max(e.heightForWidth(width), e.minimumSizeHint().height())
         start = e.height() if (running or not e.isHidden()) else 0
+        dock = show and h._window_hud_active()
+        # Measure in the destination layout before the first animation frame.
+        if dock or (show and h.isFullScreen() and e.isHidden()):
+            e.setFixedHeight(start)
+            e.show()
+            h._sync_edit_hud(finished=True)
+        m = h._bottom_layout.contentsMargins()
+        available = h.width() if dock else h.bottom.width()
+        width = max(available - m.left() - m.right(), 200)
+        full = e.heightForWidth(width)
+        if full <= 0:
+            full = e.minimumSizeHint().height()
         self._edit_target = show
         self._edit_from, self._edit_to = start, (full if show else 0)
-        e.setMinimumHeight(0)
-        e.setMaximumHeight(start)
+        e.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        if h.bottom.parentWidget() is h.central:
+            h.bottom.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         if self._edit_effect is None:
             self._edit_effect = QGraphicsOpacityEffect(e)
             self._edit_effect.setOpacity(0.0 if show else 1.0)
             e.setGraphicsEffect(self._edit_effect)
         e.show()
+        self._apply_edit_anim_height(start)
         self._win_from = self._win_to = h.height()
         if show and not (h.isFullScreen() or h.isMaximized() or h._window_hud_active()):
             spacing = h._bottom_layout.spacing() if start == 0 else 0
@@ -255,7 +293,7 @@ class EditController:
         if e is None:
             return
         v = float(v)
-        e.setMaximumHeight(round(self._edit_from + (self._edit_to - self._edit_from) * v))
+        cur = round(self._edit_from + (self._edit_to - self._edit_from) * v)
         if self._edit_effect is not None:
             if self._edit_target:
                 op = min(max((v - 0.3) / 0.7, 0.0), 1.0)
@@ -264,6 +302,7 @@ class EditController:
             self._edit_effect.setOpacity(op)
         if self._win_to != self._win_from:
             h.resize(h.width(), round(self._win_from + (self._win_to - self._win_from) * v))
+        self._apply_edit_anim_height(cur)
         h._sync_edit_hud(finished=False)
 
     def _finish_edit_anim(self) -> None:
@@ -271,12 +310,25 @@ class EditController:
         e = self._edit
         if e is None:
             return
-        e.setGraphicsEffect(None)
-        self._edit_effect = None
-        e.setMaximumHeight(16777215)
-        if not self._edit_target:
-            e.hide()
-        h._fit_min_height()
+        docked = h.bottom.parentWidget() is h.central
+        h.bottom.setUpdatesEnabled(False)
+        try:
+            e.setGraphicsEffect(None)
+            self._edit_effect = None
+            e.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+            e.setMinimumHeight(0)
+            e.setMaximumHeight(16777215)
+            h.bottom.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+            h.bottom.setMinimumHeight(0)
+            h.bottom.setMaximumHeight(16777215)
+            if not self._edit_target:
+                e.hide()
+            h._fit_min_height()
+            if docked:
+                h.layout_.activate()
+                h._bottom_layout.activate()
+        finally:
+            h.bottom.setUpdatesEnabled(True)
         h._sync_edit_hud(finished=True)
         h._overlay_timer.start()
 

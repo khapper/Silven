@@ -6,6 +6,7 @@ import os
 import random
 import sys
 import time
+from collections import deque
 from concurrent.futures import Future
 from pathlib import Path
 from threading import Thread
@@ -48,6 +49,7 @@ from ..titlebar import (
     _WM_STYLECHANGING,
     _WM_THEMECHANGED,
     WindowTitleController,
+    window_frame_options,
     _strip_caption_on_stylechanging,
     apply_backdrop,
     apply_custom_frame_margins,
@@ -66,6 +68,7 @@ from ..widgets.common import RoundMenu, fmt_time
 from ..widgets.sliders import SeekSlider
 from ..winintegration import reveal_in_explorer
 from .common import (
+    ROLE_INDEX,
     TRANSLUCENT,
     AudioVectorButton,
     MarqueeLabel,
@@ -188,8 +191,9 @@ class AudioWindow(QWidget):
         self._playlists_pane = None
         self._active_saved_playlist = None
         self.cfg = Settings()
-        self._glass_frame_mode = (self.cfg.window_frame_mode == "native_1px") and ("--audio-native-frame" not in sys.argv)
-        self._classic_caption = self.cfg.window_frame_mode == "legacy" and "--audio-native-frame" not in sys.argv
+        self._glass_frame_mode, self._classic_caption = window_frame_options(True, self.cfg.window_frame_mode)
+        if "--audio-native-frame" in sys.argv:
+            self._glass_frame_mode = self._classic_caption = False
         if self.cfg.audio_windows_media_controls and sys.platform == "win32" and QApplication.platformName() == "windows":
             from ..winintegration.smtc import set_process_app_id
 
@@ -224,6 +228,12 @@ class AudioWindow(QWidget):
         self._scrubbing = False
         self._scrub_was_playing = False
         self._pending_restore: tuple[float, bool] | None = None
+        self._startup_resume_eligible = True
+        self._back_tracks = deque(maxlen=500)
+        self._forward_tracks = deque(maxlen=500)
+        self._undo_queue = deque(maxlen=10)
+        self._restart_until = 0.0
+        self._file_check = 0
         self._pending_track_load: tuple[Path, float | None, bool] | None = None
         self._last_track_switch_ts = 0.0
         self._track_load_timer = QTimer(self, singleShot=True, interval=55)
@@ -387,6 +397,15 @@ class AudioWindow(QWidget):
         )
 
         self.queue_panel = QueueSidebar(self)
+        self._undo_notice = QToolButton(self)
+        self._undo_notice.setStyleSheet(
+            "QToolButton {background:#292935; color:white; padding:8px; border-radius:8px;}"
+            "QToolButton:hover {background:#474778;}"
+        )
+        self._undo_notice.hide()
+        self._undo_notice.clicked.connect(self._undo_removal)
+        self._notice_timer = QTimer(self, singleShot=True, interval=5000)
+        self._notice_timer.timeout.connect(self._undo_notice.hide)
         self.folder_btn = self.queue_panel.folder_btn
         self.queue_panel.folder_requested.connect(self.open_folder_requested.emit)
         self.queue_panel.track_picked.connect(lambda idx: self.play_index(idx, ensure_visible=False))
@@ -437,19 +456,24 @@ class AudioWindow(QWidget):
         root.addItem(self._coverless_space)
 
     def _build_top_bar(self, root: QVBoxLayout):
-        # Верхняя строка плеера: открыть файл слева | кнопка плейлиста справа
+        # Верхняя строка плеера: открыть файл слева | тех-инфо по центру | кнопка плейлиста справа
         top = QHBoxLayout()
         top.setSpacing(6)
         self.open_btn = self._tool_btn("open", 11, 28)
         self.open_btn.setAccessibleName("Open Audio or Playlist")
         self.open_btn.clicked.connect(self.open_files_requested.emit)
+        self.tech_lbl = QLabel("")
+        self.tech_lbl.setAlignment(Qt.AlignCenter)
+        self.tech_lbl.setStyleSheet(f"color: {theme.TERTIARY}; font-size: 10.5px;")
+        self.tech_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.tech_lbl.setMouseTracking(True)
         self.queue_btn = AudioVectorButton("queue_toggle", fixed=(32, 28), parent=self)
         self.queue_btn.setAccessibleName("Show or Hide Playlist")
         self.queue_btn.setCheckable(True)
         self.queue_btn.setChecked(self._queue_open)
         self.queue_btn.clicked.connect(self.toggle_queue)
         top.addWidget(self.open_btn)
-        top.addStretch(1)
+        top.addWidget(self.tech_lbl, 1)
         top.addWidget(self.queue_btn)
         root.addLayout(top)
 
@@ -489,12 +513,8 @@ class AudioWindow(QWidget):
         self.artist_lbl = QLabel("")
         self.artist_lbl.setAlignment(Qt.AlignCenter)
         self.artist_lbl.setStyleSheet(f"color: {theme.SECONDARY}; font-size: 12px;")
-        self.tech_lbl = QLabel("")
-        self.tech_lbl.setAlignment(Qt.AlignCenter)
-        self.tech_lbl.setStyleSheet(f"color: {theme.TERTIARY}; font-size: 10.5px;")
-        for lbl in (self.artist_lbl, self.tech_lbl):
-            lbl.setMouseTracking(True)
-            meta.addWidget(lbl)
+        self.artist_lbl.setMouseTracking(True)
+        meta.addWidget(self.artist_lbl)
         root.addLayout(meta)
 
     def _build_seek_area(self, root: QVBoxLayout):
@@ -705,10 +725,7 @@ class AudioWindow(QWidget):
         self.play_btn.setText(theme.icon("play"))
         self.play_btn.setFixedSize(48, 48)
         self.play_btn.setFocusPolicy(Qt.NoFocus)
-        self.play_btn.setStyleSheet(
-            f"QToolButton {{ background: {theme.ACCENT}; border: none; border-radius: 24px; color: #ffffff; }}"
-            f"QToolButton:hover {{ background: {theme.ACCENT_HI}; }}"
-        )
+        self.play_btn.setStyleSheet(theme.playback_button_style(48))
         self.play_btn.clicked.connect(self.toggle_pause)
 
         self.next_btn = self._tool_btn("next_file", 14, 38)
@@ -1058,10 +1075,11 @@ class AudioWindow(QWidget):
             return
         added = self.playlist.append_tracks(tracks)
         if added:
+            self._reset_removals()
             multi = len(self.queue) > 1
-            self.prev_btn.setEnabled(multi)
+            self.prev_btn.setEnabled(multi or self.current_path is not None)
             self.next_btn.setEnabled(multi)
-            self.mini_pane.set_nav_enabled(multi)
+            self.mini_pane.set_nav_enabled(multi, has_track=self.current_path is not None)
             self._index_queue_tags(self.queue)
             self._sync_queue_sidebar(force_rebuild=True)
 
@@ -1104,7 +1122,7 @@ class AudioWindow(QWidget):
             self._system_media.publish(
                 path, title,
                 tags.artist if tags else "", tags.album if tags else "",
-                paused=self._paused, can_skip=len(self.queue) > 1, cover=cover,
+                paused=self._paused, can_skip=len(self.queue) > 1, can_prev=path is not None, cover=cover,
             )
         except (AttributeError, OSError, RuntimeError, TypeError):
             self._system_media_error()
@@ -1154,6 +1172,7 @@ class AudioWindow(QWidget):
             has_track=has_track,
             can_skip=len(getattr(self, "queue", ())) > 1,
             muted=bool(getattr(self, "_muted", False)),
+            **({"can_prev": True} if has_track and len(self.queue) == 1 else {}),
         )
 
     def _close_taskbar_controls(self):
@@ -1220,7 +1239,9 @@ class AudioWindow(QWidget):
         dlg = SettingsDialog(self.cfg, self, mode="audio")
         if keys:
             dlg.tab_group.button(1).click()
-        if dlg.exec():
+        accepted = dlg.exec()
+        dlg.deleteLater()
+        if accepted:
             self._apply_audio_settings()
             if self.cfg.audio_glass:
                 apply_backdrop(self, enabled=TRANSLUCENT, on_applied=self.update)
@@ -1321,7 +1342,7 @@ class AudioWindow(QWidget):
 
     def _sync_mini_from_current(self):
         self.mini_pane.set_paused(self._paused)
-        self.mini_pane.set_nav_enabled(len(self.queue) > 1)
+        self.mini_pane.set_nav_enabled(len(self.queue) > 1, has_track=self.current_path is not None)
         self.mini_pane.set_repeat_mode(self.repeat_mode, flash=False)
         vol = self._read_volume(self.vol.value())
         muted = bool(self.engine.get("mute", False))
@@ -1384,6 +1405,14 @@ class AudioWindow(QWidget):
             tb = getattr(self, "_titlebar", None)
             frameless = True if not enabled else (tb.frameless_active if tb is not None else True)
             refresh_window_frame(self, frameless)
+            # На Windows 11 гарантируем отсутствие системной заливки заголовка (35 = DWMWA_COLOR_NONE),
+            # чтобы верхняя половина мини-плеера не отличалась по цвету от нижней.
+            if sys.getwindowsversion().build >= 22000:
+                dwm = ctypes.windll.dwmapi
+                no_caption_fill = ctypes.c_uint(0xFFFFFFFE)  # DWMWA_COLOR_NONE
+                dwm.DwmSetWindowAttribute(
+                    wintypes.HWND(hwnd), 35, ctypes.byref(no_caption_fill), ctypes.sizeof(no_caption_fill)
+                )
         except Exception:
             pass
 
@@ -1494,6 +1523,9 @@ class AudioWindow(QWidget):
             QTimer.singleShot(0, self._sync_system_media)
 
     def event(self, e):
+        if (e.type() == QEvent.WindowActivate and hasattr(self, "queue_panel")
+                and self.queue and not self._closing):
+            self._check_files()
         if e.type() == QEvent.WinIdChange:
             if getattr(self, "_system_media", None) is not None:
                 QTimer.singleShot(0, self._sync_system_media)
@@ -1527,6 +1559,17 @@ class AudioWindow(QWidget):
             self._layout_refresh_timer.start()
 
     def eventFilter(self, watched, e):
+        if (e.type() == QEvent.MouseButtonPress and e.button() == Qt.LeftButton
+                and isinstance(watched, QWidget) and watched.window() is self
+                and not self._closing and self.queue_panel.list.isVisible()):
+            tracks = self.queue_panel.list
+            if watched is tracks.viewport():
+                if tracks.itemAt(e.position().toPoint()) is None:
+                    tracks.clearSelection()
+            elif (not tracks.isAncestorOf(watched) and watched is not tracks
+                  and not isinstance(watched, (QToolButton, QLineEdit, QSlider))
+                  and watched.childAt(e.position().toPoint()) is None):
+                tracks.clearSelection()
         if e.type() == QEvent.KeyPress and isinstance(watched, QWidget) and watched.window() is self and not self._closing:
             if isinstance(watched, QLineEdit):
                 name = key_name(e)
@@ -1692,6 +1735,11 @@ class AudioWindow(QWidget):
         if self._playlists_pane is not None:
             self._playlists_pane.shutdown()
         self.queue_panel.shutdown_thumbs()
+        if self.current_path is not None and getattr(self.cfg, "audio_resume_playback", False):
+            from ..window.queue_store import save_last_position
+
+            cur_pos = self.engine.get("time-pos", None)
+            save_last_position(self._settings, "audio", self.current_path, cur_pos, self.duration)
         self.playlist.remember_current_track()
         self.queue_panel._delegate.sync()
         self.playlist.shutdown()
@@ -1890,6 +1938,11 @@ class AudioWindow(QWidget):
         playlist_folder: Path | None = None,
         restore_shuffled: bool = False,
     ):
+        self._back_tracks.clear()
+        self._forward_tracks.clear()
+        self._reset_removals()
+        self.queue_panel.list.clearSelection()
+        self.queue_panel.missing_paths.clear()
         self._active_saved_playlist = saved_playlist_id
         if saved_playlist_id is None and self.cfg.audio_saved_playlists:
             self._saved_playlists().remember(None)
@@ -1918,14 +1971,15 @@ class AudioWindow(QWidget):
 
     def _toggle_shuffle(self, on: bool):
         was_empty = self.current_path is None
+        self._reset_removals()
         self.playlist.toggle_shuffle(on)
         self._persist_queue_state()
         if hasattr(self, "queue_panel"):
             self.queue_panel.set_reorder_enabled(True)
         multi = len(self.queue) > 1
-        self.prev_btn.setEnabled(multi)
+        self.prev_btn.setEnabled(multi or self.current_path is not None)
         self.next_btn.setEnabled(multi)
-        self.mini_pane.set_nav_enabled(multi)
+        self.mini_pane.set_nav_enabled(multi, has_track=self.current_path is not None)
         if not on and was_empty and self.queue:
             self._sync_queue_sidebar(force_rebuild=True, ensure_visible=True)
             self._play_first_available(range(len(self.queue)), paused=True)
@@ -1950,6 +2004,7 @@ class AudioWindow(QWidget):
 
     def _on_queue_reordered(self, order: list[int]):
         """Применить новый порядок треков после перетаскивания."""
+        self._reset_removals()
         self.playlist.reorder_from_indices(order)
         self._persist_queue_state()
         self._sync_queue_sidebar(force_rebuild=True)
@@ -1957,19 +2012,65 @@ class AudioWindow(QWidget):
     def move_in_default_order(self, queue_idx: int, *, target_pos: int | None = None, delta: int | None = None):
         """Переместить трек в дефолтном порядке (до шафла) и сохранить на диск."""
         if self.playlist.move_in_default_order(queue_idx, target_pos=target_pos, delta=delta):
+            self._reset_removals()
             self._sync_queue_sidebar(force_rebuild=True)
 
     def play_next_in_queue(self, queue_idx: int):
-        """Поставить трек сразу после текущего в активной очереди (в режиме шафла)."""
-        if self.playlist.play_next_in_queue(queue_idx):
+        self._play_next_many([queue_idx])
+
+    def _play_next_many(self, indices):
+        if self.playlist.play_next_many(indices):
+            self.queue_panel.list.clearSelection()
+            self._reset_removals()
+            self._forward_tracks.clear()
             self._persist_queue_state()
             self._sync_queue_sidebar(force_rebuild=True)
 
-    def remove_from_queue(self, queue_idx: int):
-        """Удалить трек из активной очереди воспроизведения."""
-        removed, was_current = self.playlist.remove_from_queue(queue_idx)
-        if not removed:
+    def _reset_removals(self):
+        self._undo_queue.clear()
+        self._undo_notice.hide()
+
+    def _undo_removal(self):
+        if not self._undo_queue:
             return
+        self._undo_notice.hide()
+        current = self.current_path
+        pl = self.playlist
+        pl.queue, pl.ordered_queue, old, active = self._undo_queue.pop()
+        self._active_saved_playlist = active
+        if active and self.cfg.audio_saved_playlists:
+            self._saved_playlists().remember(active, current or old)
+        self._persist_queue_state()
+        self._index_queue_tags(pl.queue)
+        if current in pl.queue:
+            pl.index = pl.queue.index(current)
+            multi = len(pl.queue) > 1
+            self.prev_btn.setEnabled(True)
+            self.next_btn.setEnabled(multi)
+            self.mini_pane.set_nav_enabled(multi, has_track=True)
+            self._sync_queue_sidebar(force_rebuild=True)
+        elif old not in pl.queue or not self.play_index(pl.queue.index(old), paused=True):
+            self._clear_loaded_track()
+
+    def remove_from_queue(self, queue_idx: int):
+        self._remove_many([queue_idx])
+
+    def _remove_many(self, indices):
+        rows = sorted({i for i in indices if 0 <= i < len(self.queue)}, reverse=True)
+        if not rows:
+            return
+        self.queue_panel.list.clearSelection()
+        self._undo_queue.append((list(self.queue), list(self._ordered_queue),
+                                 self.current_path, self._active_saved_playlist))
+        _, was_current = self.playlist.remove_rows(rows)
+        self._persist_queue_state()
+        notice = self._undo_notice
+        notice.setText(("Track removed" if len(rows) == 1 else f"{len(rows)} tracks removed") + "    Undo")
+        notice.adjustSize()
+        notice.move(max(0, (self.width() - notice.width()) // 2), max(0, self.height() - notice.height() - 12))
+        notice.show()
+        notice.raise_()
+        self._notice_timer.start()
         if not self.queue:
             self._active_saved_playlist = None
             if self.cfg.audio_saved_playlists:
@@ -1977,9 +2078,9 @@ class AudioWindow(QWidget):
             self._clear_loaded_track()
             return
         multi = len(self.queue) > 1
-        self.prev_btn.setEnabled(multi)
+        self.prev_btn.setEnabled(multi or self.current_path is not None)
         self.next_btn.setEnabled(multi)
-        self.mini_pane.set_nav_enabled(multi)
+        self.mini_pane.set_nav_enabled(multi, has_track=self.current_path is not None)
         if was_current:
             indices = ((self.index + offset) % len(self.queue) for offset in range(len(self.queue)))
             if not self._play_first_available(indices, paused=self._paused):
@@ -2014,21 +2115,35 @@ class AudioWindow(QWidget):
             return
         m = self._audio_menu()
         path = self.queue[queue_idx]
-        ordered_queue = self.playlist.ordered_queue
+        selected = self._selected_rows()
+        rows = selected if queue_idx in selected else [queue_idx]
+        paths = [self.queue[i] for i in rows]
+        if len(rows) > 1:
+            m.triggered.connect(lambda _action: self.queue_panel.list.clearSelection())
+        snapshot = tuple(self.queue)
 
         def apply_to_track(action, **kwargs):
-            if self.playlist.ordered_queue is ordered_queue and path in self.queue:
-                action(self.queue.index(path), **kwargs)
+            if tuple(self.queue) == snapshot:
+                action(queue_idx, **kwargs)
 
+        def apply_many(action):
+            if tuple(self.queue) == snapshot:
+                action(rows)
+
+        act = m.addAction("Play Next", lambda: apply_many(self._play_next_many))
+        act.setEnabled(self.index >= 0 and any(i not in (self.index, self.index + 1) for i in rows))
         if self.cfg.audio_saved_playlists:
-            self._populate_add_playlist_menu(m, [path])
-            m.addSeparator()
-        if self.shuffle_enabled:
-            next_idx = self.index + 1 if 0 <= self.index < len(self.queue) else 0
-            act_next = m.addAction("Play Next", lambda: apply_to_track(self.play_next_in_queue))
-            act_next.setEnabled(queue_idx != self.index and queue_idx != next_idx and len(self.queue) > 1)
-            m.addAction("Remove from Queue", lambda: apply_to_track(self.remove_from_queue))
-        else:
+            self._populate_add_playlist_menu(m, paths)
+        m.addSeparator()
+        available = path.is_file()
+        if len(rows) == 1:
+            m.addAction("Show in Explorer", lambda: reveal_in_explorer(path)).setEnabled(available)
+            m.addAction("Edit Tags", lambda: self.open_tag_editor(path=path)).setEnabled(
+                available and self._tag_write_path is None)
+        m.addAction("Copy File Path" if len(rows) == 1 else "Copy File Paths",
+                    lambda: QApplication.clipboard().setText("\n".join(map(str, paths))))
+        m.addSeparator()
+        if not self.shuffle_enabled and len(rows) == 1:
             if path not in self._ordered_queue:
                 return
             ord_pos = self._ordered_queue.index(path)
@@ -2043,9 +2158,35 @@ class AudioWindow(QWidget):
             act_bot = m.addAction("Move to Bottom", lambda: apply_to_track(self.move_in_default_order, target_pos=-1))
             act_bot.setEnabled(ord_pos < last_pos)
             m.addSeparator()
-            m.addAction("Remove from Queue", lambda: apply_to_track(self.remove_from_queue))
+        m.addAction("Remove from Queue", lambda: apply_many(self._remove_many))
+        if self.queue_panel.missing_paths.intersection(self.queue) or not available:
+            m.addAction("Remove Unavailable Tracks", self._remove_unavailable)
         m.exec(global_pos)
         m.deleteLater()
+
+    def _selected_rows(self):
+        return sorted(it.data(ROLE_INDEX) for it in self.queue_panel.list.selectedItems())
+
+    def _remove_unavailable(self):
+        self._check_files(remove=True)
+
+    def _check_files(self, *, remove=False):
+        self._file_check += 1
+        token = self._file_check
+        paths = tuple(self.queue)
+
+        def ready(missing):
+            if (not remove and token != self._file_check) or tuple(self.queue) != paths:
+                return
+            if not remove and missing == self.queue_panel.missing_paths:
+                return
+            self.queue_panel.missing_paths = missing
+            if remove and missing:
+                self._remove_many([i for i, p in enumerate(paths) if p in missing])
+            else:
+                self._sync_queue_sidebar()
+
+        self.playlist.check_files(paths, ready, explicit=remove)
 
     def _on_queue_tags_indexed(self):
         if not self._closing and hasattr(self, "queue_panel") and self.queue_panel.isVisible():
@@ -2055,16 +2196,22 @@ class AudioWindow(QWidget):
 
     def _index_queue_tags(self, paths: list[Path]):
         """Быстро проиндексировать только текстовые теги всей очереди в фоне (0 байт картинок в кэше)."""
+        self._check_files()
         self.playlist.index_queue_tags(paths, on_ready=self._on_queue_tags_indexed)
 
-    def play_index(self, idx: int, *, start: float | None = None, paused: bool = False, ensure_visible: bool = True) -> bool:
+    def play_index(self, idx: int, *, start: float | None = None, paused: bool = False, ensure_visible: bool = True, navigating=False) -> bool:
         if not (0 <= idx < len(self.queue)) or not self.queue[idx].is_file():
             return False
         if self._tag_resume is not None and self.queue[idx] == self._tag_write_path:
             return False
+        previous = self.current_path
         p = self.playlist.select_index(idx)
         if p is None:
             return False
+        if previous is not None and previous != p and not navigating and previous in self.queue:
+            self._back_tracks.append(previous)
+            self._forward_tracks.clear()
+        self._restart_until = 0.0
         if self.cfg.audio_saved_playlists and self._active_saved_playlist:
             from .saved_playlists import _norm_key
 
@@ -2083,14 +2230,24 @@ class AudioWindow(QWidget):
         self.time_r.setText("0:00")
         self.tags_btn.setEnabled(True)
         multi = len(self.queue) > 1
-        self.prev_btn.setEnabled(multi)
+        self.prev_btn.setEnabled(multi or self.current_path is not None)
         self.next_btn.setEnabled(multi)
-        self.mini_pane.set_nav_enabled(multi)
+        self.mini_pane.set_nav_enabled(multi, has_track=self.current_path is not None)
         self.mini_pane.set_progress(0.0, 0.0)
         self._set_track_caption(p.stem)
         self.mini_pane.set_title(p.stem)
         self._set_paused_ui(paused)
         self._sync_queue_sidebar(ensure_visible=ensure_visible)
+        if start is None and getattr(self, "_startup_resume_eligible", False):
+            self._startup_resume_eligible = False
+            if getattr(self.cfg, "audio_resume_playback", False):
+                from ..window.queue_store import load_last_position
+
+                saved = load_last_position(self._settings, "audio", p)
+                if saved > 0.0:
+                    start = saved
+        else:
+            self._startup_resume_eligible = False
         now = time.monotonic()
         if now - self._last_track_switch_ts >= 0.09 and not self._track_load_timer.isActive():
             self._last_track_switch_ts = now
@@ -2122,11 +2279,33 @@ class AudioWindow(QWidget):
                            queue=self.playlist.ordered_queue)
 
     def step(self, delta: int):
+        if delta < 0 and self.current_path is not None and self._pending_track_load is None:
+            now = time.monotonic()
+            if len(self.queue) == 1 or (self.seek.value() >= 3000 and now >= self._restart_until):
+                self._restart_until = now + 0.6
+                self.engine.seek_to(0.0)
+                self._on_prop("time-pos", 0.0)
+                return
+        source, target = self._back_tracks, self._forward_tracks
+        if delta > 0:
+            source, target = target, source
+        current = self.current_path
+        while source:
+            path = source.pop()
+            if path != current and path in self.queue and self.play_index(
+                    self.queue.index(path), paused=self._paused, navigating=True):
+                if current is not None:
+                    target.append(current)
+                return
         nxt = self.playlist.step_index(delta)
         if nxt is not None:
             direction = 1 if delta >= 0 else -1
             indices = ((nxt + offset * direction) % len(self.queue) for offset in range(len(self.queue)))
-            self._play_first_available(indices)
+            for idx in indices:
+                if self.play_index(idx, paused=self._paused, navigating=True):
+                    if current is not None and current != self.current_path:
+                        target.append(current)
+                    break
 
     def _play_first_available(self, indices, *, paused: bool = False) -> bool:
         return any(self.play_index(idx, paused=paused) for idx in indices)
@@ -2404,8 +2583,9 @@ class AudioWindow(QWidget):
         apply_on_top(self, self.on_top, sync_titlebar=True)
 
     # --- редактор тегов и обложки -------------------------------------------
-    def open_tag_editor(self, staged_image: Path | None = None):
-        if self._tag_write_path is not None or self.current_path is None or not self.current_path.is_file():
+    def open_tag_editor(self, staged_image: Path | None = None, *, path=None):
+        path = path or self.current_path
+        if self._tag_write_path is not None or path is None or not path.is_file():
             return
         ff = find_ffmpeg(self._lib_dir)
         if not ff:
@@ -2414,14 +2594,16 @@ class AudioWindow(QWidget):
                 "ffmpeg was not found. Run setup.bat again — it is required to save tags and covers.",
             )
             return
-        path = self.current_path
         cached = self._tag_cache.get(path)
         tags = cached if (cached is not None and cached.cover_bytes is not None) else read_audio_tags(path, ffmpeg=ff)
         dlg = AudioTagDialog(path, tags, staged_image=staged_image, parent=self)
-        if not dlg.exec():
-            return
-        new_tags, cover_action, cover_bytes = dlg.result_data()
-        changed_fields = dlg.changed_fields()
+        try:
+            if not dlg.exec():
+                return
+            new_tags, cover_action, cover_bytes = dlg.result_data()
+            changed_fields = dlg.changed_fields()
+        finally:
+            dlg.deleteLater()
         self._tag_write_path = path
         self.tags_btn.setEnabled(False)
 
@@ -2480,6 +2662,7 @@ class AudioWindow(QWidget):
         resume, self._tag_resume = self._tag_resume, None
         if refreshed is not None:
             self.playlist.update_tags(path, refreshed)
+            self._sync_queue_sidebar()
             if self._playlists_pane is not None:
                 self._playlists_pane.on_tags_updated()
         if self.current_path == path:
@@ -2537,6 +2720,23 @@ class AudioWindow(QWidget):
         return True
 
     def keyPressEvent(self, e):
+        if not isinstance(QApplication.focusWidget(), QLineEdit):
+            if (e.modifiers() == Qt.ControlModifier and e.key() == Qt.Key_Z and self._undo_queue
+                    and (not self.is_queue_open() or self.queue_panel._tabs.currentIndex() == 0)):
+                if not e.isAutoRepeat():
+                    self._undo_removal()
+                e.accept()
+                return
+            if self.is_queue_open() and self.queue_panel._tabs.currentIndex() == 0:
+                if e.modifiers() == Qt.ControlModifier and e.key() == Qt.Key_A:
+                    self.queue_panel.list.selectAll()
+                    e.accept()
+                    return
+                if e.key() == Qt.Key_Delete and not e.modifiers():
+                    if not e.isAutoRepeat():
+                        self._remove_many(self._selected_rows())
+                    e.accept()
+                    return
         media_keys = {
             Qt.Key.Key_MediaTogglePlayPause: self.toggle_pause,
             Qt.Key.Key_MediaPlay: lambda: (self.engine.set("pause", False), self._set_paused_ui(False)),

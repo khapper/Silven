@@ -23,6 +23,7 @@ from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
     QObject,
+    QMimeData, QUrl,
     QPoint,
     QPointF,
     QRect,
@@ -33,7 +34,7 @@ from PySide6.QtCore import (
     QVariantAnimation,
     Signal,
 )
-from PySide6.QtGui import QColor, QCursor, QIcon, QImage, QPainter, QPen, QTransform
+from PySide6.QtGui import QColor, QCursor, QIcon, QImage, QPainter, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -55,11 +56,11 @@ from .images import read_image
 from .keys import key_name, wheel_name
 from .media import PHOTO_EXTS, is_photo, natural_key
 from .paths import ASSETS_DIR
-from .photo_editor import PhotoEditBar, PhotoEditor, checkerboard_brush, has_transparent_pixels
-from .photo_regions import REGION_TOOLS, RegionTools
+from .photo_algorithms import REGION_TOOLS
 from .settings import Settings
 from .titlebar import (
     WindowTitleController,
+    window_frame_options,
     apply_backdrop,
     apply_custom_frame_margins,
     apply_on_top,
@@ -95,6 +96,11 @@ PHOTO_KEYS = [
     ("Ctrl+O", "Open a file"),
     ("Right-click", "Menu"),
 ]
+
+
+def has_transparent_pixels(image):
+    from .photo_editor import has_transparent_pixels as check
+    return check(image)
 
 
 class _Prefetcher:
@@ -140,8 +146,10 @@ class _Prefetcher:
                     logging.getLogger("silven.photo").warning("prefetch failed: %s", path, exc_info=True)
             elif on_ready is not None:
                 def _cb(done_fut, k=key):
-                    self._jobs.pop(k, None)
-                    self._cancels.pop(k, None)
+                    # Словари принадлежат UI. Старый callback не должен удалить
+                    # новую загрузку того же файла после быстрого перелистывания.
+                    if done_fut.cancelled() or (cancel is not None and cancel.is_set()):
+                        return
                     try:
                         img, err = done_fut.result()
                     except Exception as exc:
@@ -158,8 +166,9 @@ class _Prefetcher:
             if key not in keys:  # ушли далеко — старый запас больше не нужен
                 job = self._jobs.pop(key)
                 cancel = self._cancels.pop(key, None)
-                if job.cancel() and cancel is not None:
+                if cancel is not None:
                     cancel.set()
+                job.cancel()
         for key, p in keys.items():
             if key not in self._jobs:
                 fut, cancel = self._submit(p)
@@ -263,8 +272,9 @@ class PhotoView(QWidget):
         # со сглаживанием на каждом кадре дорого, а с копии близкого размера — быстро.
         self._mips: list[QImage] = []
         self._mip_key = None
-        self.editor = PhotoEditor()
-        self.regions = RegionTools(self)
+        self._editor = None
+        self._regions = None
+        self.screen_fit = None
         self._checker_brush = None
         self._checker_alpha_key: int | None = None
         self._checker_has_alpha = False
@@ -315,11 +325,13 @@ class PhotoView(QWidget):
             near.insert(0, self.path)
         self._prefetch.want(near)
         self.rotation = 0
-        self.editor.reset()
+        if self._editor is not None:
+            self.editor.reset()
         self.reset_interaction()
         self.cancel_crop()
         self._apply_rotation()
-        self.editor.set_default_brush_for(self.image)
+        if self._editor is not None:
+            self.editor.set_default_brush_for(self.image)
         self.fit = True
         self._fit()
         self._show_hint()
@@ -335,12 +347,14 @@ class PhotoView(QWidget):
                 img, err = read_image(self.path)
         self._error = "" if not img.isNull() else f"Can’t open this picture: {err}"
         self.original = img
-        prev_open, prev_tool = self.editor.open, self.editor.tool
-        self.editor.reset()
-        self.editor.open = prev_open
-        self.editor.tool = prev_tool
+        if self._editor is not None:
+            prev_open, prev_tool = self.editor.open, self.editor.tool
+            self.editor.reset()
+            self.editor.open = prev_open
+            self.editor.tool = prev_tool
         self._apply_rotation()
-        self.editor.set_default_brush_for(self.image)
+        if self._editor is not None:
+            self.editor.set_default_brush_for(self.image)
         self.fit = True
         self._fit()
         self.changed.emit()
@@ -400,9 +414,9 @@ class PhotoView(QWidget):
         if self.original.isNull() and self.image.isNull():
             return
         self._finish_stroke()
-        self.regions.clear()
+        self._clear_regions()
         self.cancel_crop()
-        if self.editor.dirty or self.editor.overlay is not None or self.editor.base_image is not None:
+        if self.editing or self.has_edits or (self._editor is not None and self.editor.base_image is not None):
             self.editor.rotate(degrees, self.image)
             self.image = self.editor.current_base(self.image)
             self._content_rect = _content_bounds(self.image)
@@ -430,7 +444,7 @@ class PhotoView(QWidget):
     def _source_for(self, scale: float) -> QImage:
         """Картинка для рисования в масштабе scale: самая маленькая из копий,
         которая ещё не меньше нужного размера (дальше Qt уменьшает её меньше чем вдвое)."""
-        img = self.editor.current_base(self.image)
+        img = self.editor.current_base(self.image) if self._editor is not None else self.image
         if img.isNull():
             return img
         if self._erase_last is not None:
@@ -463,6 +477,9 @@ class PhotoView(QWidget):
             return 1.0
         ratio = self.devicePixelRatioF()
         w, h = self.image.width() / ratio, self.image.height() / ratio
+        if self.screen_fit:
+            scale = max if self.screen_fit == "fill" else min
+            return scale(self.width() / w, self.height() / h)
         return min(self.width() / w, self.height() / h, 1.0)  # мелкие фото не растягиваем
 
     def _fit(self):
@@ -588,6 +605,42 @@ class PhotoView(QWidget):
         super().resizeEvent(e)
 
     # --- обрезка и редактор слоёв -----------------------------------------------
+    @property
+    def editor(self):
+        if self._editor is None:
+            from .photo_editor import PhotoEditor
+            self._editor = PhotoEditor()
+            self._editor.set_default_brush_for(self.image)
+        return self._editor
+
+    @property
+    def editing(self):
+        return self._editor is not None and self._editor.open
+
+    @property
+    def has_edits(self):
+        return self._editor is not None and (self._editor.dirty or self._editor.overlay is not None)
+
+    @property
+    def active_tool(self):
+        return self._editor.tool if self._editor is not None else "view"
+
+    @property
+    def regions(self):
+        if self._regions is None:
+            from .photo_regions import RegionTools
+            self._regions = RegionTools(self)
+        return self._regions
+
+    @regions.setter
+    def regions(self, controller):
+        self._clear_regions()
+        self._regions = controller
+
+    def _clear_regions(self):
+        if self._regions is not None:
+            self._regions.clear()
+
     def toggle_editor(self, show: bool | None = None):
         if self.image.isNull():
             return
@@ -610,11 +663,14 @@ class PhotoView(QWidget):
         if tool == "crop":
             self.start_crop()
             return
-        self.regions.clear()
+        self._clear_regions()
         if self.cropping:
             self.cancel_crop()
-        if tool == "move" and self.editor.overlay is None:
-            tool = "view"
+        if tool == "move":
+            if self.editor.overlay is None:
+                tool = "view"
+            else:
+                self.editor.active_layer = "overlay"
         self.editor.tool = tool
         if tool in ("eraser", "move", "brush", "restore", "eyedropper", *REGION_TOOLS):
             self.editor.open = True
@@ -630,6 +686,9 @@ class PhotoView(QWidget):
             self._show_hint({
                 "magic_erase": "Click a color · adjust tolerance · Enter to apply",
                 "heal": "Paint over the area to remove · release to fill",
+                "rectangle": "Drag a rectangle • Shift to add • Alt to subtract",
+                "ellipse": "Drag an ellipse • Shift to add • Alt to subtract",
+                "polygon": "Click corners • Backspace to undo • Enter or double-click to close",
                 "lasso": "Draw a loop · drag inside to move · Delete to erase",
                 "magnetic_lasso": "Trace along a contrast edge · release to close",
             }[tool])
@@ -656,7 +715,7 @@ class PhotoView(QWidget):
     def set_active_angle(self, angle: float):
         if self.image.isNull():
             return
-        self.regions.clear()
+        self._clear_regions()
         self.editor.set_active_angle(angle, self.image)
         self.image = self.editor.current_base(self.image)
         self._content_rect = _content_bounds(self.image)
@@ -670,8 +729,10 @@ class PhotoView(QWidget):
         self._finish_stroke()
         if layer == "overlay" and self.editor.overlay is None:
             layer = "base"
-        self.regions.clear()
+        self._clear_regions()
         self.editor.active_layer = layer
+        if layer == "base" and self.active_tool == "move":
+            self.editor.tool = "view"
         self.changed.emit()
         self.update()
 
@@ -684,7 +745,7 @@ class PhotoView(QWidget):
         if self.image.isNull() or img.isNull():
             return False
         self._finish_stroke()
-        self.regions.clear()
+        self._clear_regions()
         self.cancel_crop()
         if self.editor.add_overlay(img, self.image):
             self.image = self.editor.current_base(self.image)
@@ -697,18 +758,45 @@ class PhotoView(QWidget):
 
     def remove_overlay(self):
         self._finish_stroke()
-        self.regions.clear()
+        self._clear_regions()
         if self.editor.remove_overlay(self.image):
             self._show_hint("Layer 2 removed")
             self.changed.emit()
             self.update()
 
-    def undo_edit(self) -> bool:
+    def copy_image(self, *, merged=False, cut=False):
+        if self.image.isNull():
+            return False
+        selected = self._regions is not None and not self.regions.selection.isEmpty()
+        if cut and not selected:
+            self._show_hint("Select an area to cut")
+            return False
+        if selected and not merged:
+            image = self.regions.copy_selection()
+        else:
+            image = self.composite_image()
+        if image.isNull():
+            return False
+        QApplication.clipboard().setImage(image)
+        if cut:
+            self.regions.delete_selection()
+        self._show_hint("Selection cut" if cut else "Copied to clipboard")
+        return True
+
+    def redo_edit(self):
+        return self.undo_edit(redo=True)
+
+    def undo_edit(self, *, redo=False) -> bool:
+        if self._layer_drag:
+            self._finish_transform(cancel=True)
+            return True
+        if self._editor is None:
+            return False
         old_size = self.image.size()
-        if not self.editor.undo():
+        if not (self.editor.redo() if redo else self.editor.undo()):
             return False
         self._erase_last = None
-        self.regions.clear()
+        self._clear_regions()
         self.image = self.editor.current_base(self.image)
         if not self.image.isNull():
             self._content_rect = _content_bounds(self.image)
@@ -718,13 +806,13 @@ class PhotoView(QWidget):
                 else:
                     self._clamp()
         self._mip_key = None
-        self._show_hint("Undone")
+        self._show_hint("Redone" if redo else "Undone")
         self.changed.emit()
         self.update()
         return True
 
     def composite_image(self) -> QImage:
-        return self.editor.flatten(self.image)
+        return self.editor.flatten(self.image) if self._editor is not None else QImage(self.image)
 
     def apply_region_result(self, result: QImage):
         if result.isNull():
@@ -739,7 +827,7 @@ class PhotoView(QWidget):
     def start_crop(self):
         self._finish_stroke()
         self._end_space_pan()
-        self.regions.clear()
+        self._clear_regions()
         if self.image.isNull():
             return
         self.cropping = True
@@ -755,7 +843,7 @@ class PhotoView(QWidget):
         self.cropping = False
         self.crop_rect = None
         self._crop_start = None
-        if self.editor.tool == "crop":
+        if self.active_tool == "crop":
             self.editor.tool = "view"
         self.unsetCursor()
         self.changed.emit()
@@ -794,7 +882,7 @@ class PhotoView(QWidget):
         return self.editor.active_layer == "overlay" and self.editor.overlay is not None
 
     def _finish_stroke(self) -> bool:
-        if self._erase_last is None and self.editor._stroke_buf is None:
+        if self._editor is None or (self._erase_last is None and self.editor._stroke_buf is None):
             return False
         self.editor.commit_brush_stroke(self.image)
         self.image = self.editor.current_base(self.image)
@@ -809,8 +897,8 @@ class PhotoView(QWidget):
         self._erase_last = None
         self._layer_drag = None
         self._space_pan = False
-        self.regions.clear()
-        if not self.cropping and self.editor.tool not in ("eraser", "brush", "restore"):
+        self._clear_regions()
+        if not self.cropping and self.active_tool not in ("eraser", "brush", "restore"):
             self.unsetCursor()
 
     # --- мышь ----------------------------------------------------------------------
@@ -821,7 +909,7 @@ class PhotoView(QWidget):
         wname = wheel_name(e)
         win = self.window()
         owner = getattr(win, "owner", win)
-        if (self.editor.tool in ("eraser", "brush", "restore") and (e.modifiers() & Qt.ShiftModifier)
+        if (self.active_tool in ("eraser", "brush", "restore") and (e.modifiers() & Qt.ShiftModifier)
                 and not (wname and hasattr(owner, "has_photo_shortcut") and owner.has_photo_shortcut(wname))):
             step = 4 if dy > 0 else -4
             self.set_brush_size(self.editor.brush_size + step)
@@ -843,44 +931,41 @@ class PhotoView(QWidget):
                 pt = self._to_image(e.position())
                 self._crop_start = pt
                 self.crop_rect = QRectF(pt, pt)
-            elif self.editor.tool in REGION_TOOLS and not self._space_pan:
-                self.regions.press(self._to_image(e.position()))
+            elif self.active_tool in REGION_TOOLS and not self._space_pan:
+                self.regions.press(self._to_image(e.position()), e.modifiers())
                 self.update()
-            elif self.editor.tool == "eyedropper" and not self.image.isNull():
+            elif self.active_tool == "eyedropper" and not self.image.isNull():
                 pt = self._to_image(e.position())
                 picked = self.editor.pick_color(pt, self.image)
                 if picked is not None:
                     self.editor.brush_color = picked
                     self._show_hint(f"Picked {picked.name().upper()}")
                 self.set_tool("brush")
-            elif self.editor.tool == "brush" and not self._space_pan and not self.image.isNull():
+            elif self.active_tool == "brush" and not self._space_pan and not self.image.isNull():
                 pt = self._to_image(e.position())
                 self._erase_last = pt
                 self.editor.begin_brush_stroke(self.image)
                 self.editor.brush_segment(pt, pt, self.image)
                 self.image = self.editor.current_base(self.image)
                 self.update()
-            elif self.editor.tool in ("eraser", "restore") and not self._space_pan and not self.image.isNull():
+            elif self.active_tool in ("eraser", "restore") and not self._space_pan and not self.image.isNull():
                 pt = self._to_image(e.position())
                 self.editor.push_undo(self.image)
                 self._erase_last = pt
-                restore = (self.editor.tool == "restore") or bool(e.modifiers() & Qt.AltModifier)
+                restore = (self.active_tool == "restore") or bool(e.modifiers() & Qt.AltModifier)
                 if restore:
                     self.editor.restore_segment(pt, pt, self.image)
                 else:
                     self.editor.erase_segment(pt, pt, self.image)
                 self.image = self.editor.current_base(self.image)
                 self.update()
-            elif self.editor.tool == "move" and not self._space_pan and self.editor.overlay is not None:
+            elif self.active_tool == "move" and not self._space_pan and self.editor.overlay is not None:
                 pt = self._to_image(e.position())
-                hit = self.editor.overlay.hit_handle(pt, 10.0 / max(self._scale(), 1e-4))
-                if hit is not None:
-                    self.editor.push_undo(self.image)
-                    if hit == "body":
-                        self._layer_drag = ("body", pt, QRectF(self.editor.overlay.rect))
-                        self.setCursor(Qt.SizeAllCursor)
-                    else:
-                        self._layer_drag = (hit, QRectF(self.editor.overlay.rect))
+                from .photo_transform import TransformDrag, hit_test, hover_cursor
+                hit = hit_test(self.editor.overlay, pt, self._scale())
+                if hit:
+                    self._layer_drag = TransformDrag.begin(self.editor.overlay, pt, hit)
+                    hover_cursor(self, hit)
                 else:
                     self._drag = (e.position(), QPointF(self.center))
                     self.setCursor(Qt.ClosedHandCursor)
@@ -897,11 +982,17 @@ class PhotoView(QWidget):
 
     def mouseMoveEvent(self, e):
         self._hover_pos = e.position()
-        if (self.editor.tool in REGION_TOOLS and self._drag is None
-                and e.buttons() & Qt.LeftButton):
-            self.regions.move(self._to_image(e.position()))
+        if self.active_tool in REGION_TOOLS and self._drag is None:
+            pt = self._to_image(e.position())
+            if e.buttons() & Qt.LeftButton:
+                self.regions.move(pt, e.modifiers())
+            else:
+                self.regions.hover(pt)
             e.accept()
             return
+        if self.active_tool == "move" and self.editor.overlay and not e.buttons():
+            from .photo_transform import hit_test, hover_cursor
+            hover_cursor(self, hit_test(self.editor.overlay, self._to_image(e.position()), self._scale()))
         if self._crop_start is not None:
             pt = self._to_image(e.position())
             r = QRectF(self._crop_start, pt).normalized()
@@ -923,9 +1014,9 @@ class PhotoView(QWidget):
                 self.update()
             else:
                 pt = self._to_image(e.position())
-                if self.editor.tool == "brush":
+                if self.active_tool == "brush":
                     self.editor.brush_segment(self._erase_last, pt, self.image)
-                elif self.editor.tool == "restore" or bool(e.modifiers() & Qt.AltModifier):
+                elif self.active_tool == "restore" or bool(e.modifiers() & Qt.AltModifier):
                     self.editor.restore_segment(self._erase_last, pt, self.image)
                 else:
                     self.editor.erase_segment(self._erase_last, pt, self.image)
@@ -933,24 +1024,18 @@ class PhotoView(QWidget):
                 self.image = self.editor.current_base(self.image)
                 self.update()
         elif self._layer_drag is not None and self.editor.overlay is not None:
-            if not (e.buttons() & Qt.LeftButton):
-                self._layer_drag = None
-                self.unsetCursor()
-            else:
-                pt = self._to_image(e.position())
-                if self._layer_drag[0] == "body":
-                    _, start_pt, start_rect = self._layer_drag
-                    self.editor.overlay.rect = start_rect.translated(pt - start_pt)
-                else:
-                    corner, start_rect = self._layer_drag
-                    keep_aspect = not bool(e.modifiers() & Qt.ShiftModifier)
-                    self.editor.overlay.resize_from_corner(corner, start_rect, pt, keep_aspect=keep_aspect)
-                self.editor.dirty = True
+            if e.buttons() & Qt.LeftButton:
+                self._layer_drag.apply(self.editor.overlay, self._to_image(e.position()),
+                                       bool(e.modifiers() & Qt.ShiftModifier))
+                if self._layer_drag.handle == "rotate":
+                    self._show_hint(f"{self.editor.overlay.angle:.1f}°")
                 self.update()
+            else:
+                self._finish_transform()
         elif self._drag is not None:
             if not (e.buttons() & (Qt.LeftButton | Qt.MiddleButton)):
                 self._drag = None
-                if not self.cropping and self.editor.tool not in ("eraser", "brush"):
+                if not self.cropping and self.active_tool not in ("eraser", "brush"):
                     self.unsetCursor()
             else:
                 self._transfer_placement = None
@@ -960,14 +1045,14 @@ class PhotoView(QWidget):
                 self.center = QPointF(center.x() - d.x() / s, center.y() - d.y() / s)
                 self.fit = False
                 self._clamp()
-        elif self.editor.tool in ("eraser", "brush", "restore"):
+        elif self.active_tool in ("eraser", "brush", "restore"):
             self.update()
         e.accept()
 
     def mouseReleaseEvent(self, e):
-        if (e.button() == Qt.LeftButton and self.editor.tool in REGION_TOOLS
+        if (e.button() == Qt.LeftButton and self.active_tool in REGION_TOOLS
                 and self._drag is None):
-            self.regions.release(self._to_image(e.position()))
+            self.regions.release(self._to_image(e.position()), e.modifiers())
             e.accept()
             return
         if self._crop_start is not None:
@@ -980,39 +1065,74 @@ class PhotoView(QWidget):
         if e.button() == Qt.LeftButton and self._finish_stroke():
             self.changed.emit()
             self.update()
-        if self._layer_drag is not None:
-            self._layer_drag = None
-            self.unsetCursor()
-            self.changed.emit()
+        if self._layer_drag is not None and e.button() == Qt.LeftButton:
+            if self.editor.overlay:
+                self._layer_drag.apply(self.editor.overlay, self._to_image(e.position()),
+                                       bool(e.modifiers() & Qt.ShiftModifier))
+            self._finish_transform()
         if self._drag is not None:
             self._drag = None
-            if self.cropping or self.editor.tool in ("eyedropper", *REGION_TOOLS):
+            if self.cropping or self.active_tool in ("eyedropper", *REGION_TOOLS):
                 self.setCursor(Qt.CrossCursor)
-            elif self.editor.tool in ("eraser", "brush", "restore"):
+            elif self.active_tool in ("eraser", "brush", "restore"):
                 self.setCursor(Qt.BlankCursor)
             else:
                 self.unsetCursor()
         e.accept()
 
+    def _finish_transform(self, *, cancel=False):
+        drag, self._layer_drag = self._layer_drag, None
+        layer = self.editor.overlay
+        if drag and layer:
+            rect, angle = layer.rect, layer.angle
+            drag.restore(layer)
+            if not cancel and (rect != layer.rect or angle != layer.angle):
+                self.editor.push_undo(self.image)
+                layer.rect, layer.angle = rect, angle
+                self.editor.dirty = True
+        self.unsetCursor()
+        self.changed.emit()
+        self.update()
+
     def leaveEvent(self, e):
         self._hover_pos = None
-        if self.editor.tool in ("eraser", "brush", "restore"):
+        if self.active_tool in ("eraser", "brush", "restore"):
             self.update()
         super().leaveEvent(e)
 
     def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.LeftButton and self.active_tool == "polygon":
+            self.regions.finish_polygon()
+            e.accept()
+            return
         if (e.button() == Qt.LeftButton and not self.cropping
-                and self.editor.tool not in ("eraser", "brush", "restore", "eyedropper", "move", *REGION_TOOLS)):
+                and self.active_tool not in ("eraser", "brush", "restore", "eyedropper", "move", *REGION_TOOLS)):
             self.reset_interaction()
             self.toggle_fit(e.position())
 
     def reset_zoom(self):
         """Сбросить масштаб по клавише 0."""
-        if not self.fit:
+        if self.screen_fit:
+            self.screen_fit = "fit"
+            self.fit = True
+            self._fit()
+            self.changed.emit()
+        elif not self.fit:
             self.toggle_fit()
 
     def handle_key(self, name: str, *, is_repeat: bool = False) -> bool:
         """Клавиши просмотра (имена — как в keys.key_name). True — обработано."""
+        if self.editing and name == "Ctrl+a":
+            if self.active_tool not in REGION_TOOLS or self.active_tool in ("magic_erase", "heal"):
+                self.set_tool("rectangle")
+            self.regions.select_all()
+            return True
+        if self._layer_drag and name in ("ESC", "ENTER"):
+            self._finish_transform(cancel=name == "ESC")
+            return True
+        if self.active_tool == "move" and self.editor.overlay and name == "DEL":
+            self.remove_overlay()
+            return True
         if is_repeat and name in ("ENTER", "ESC"):
             return True
         if self.cropping:
@@ -1023,15 +1143,15 @@ class PhotoView(QWidget):
                 self.cancel_crop()
                 self._show_hint("Crop cancelled")
                 return True
-        if self.editor.tool in REGION_TOOLS and self.regions.handle_key(name):
+        if self.active_tool in REGION_TOOLS and self.regions.handle_key(name):
             return True
-        if name == "ENTER" and self.editor.open:
+        if name == "ENTER" and self.editing:
             return True
-        if name == "ESC" and self.editor.tool in ("eraser", "brush", "restore", "eyedropper", "move", *REGION_TOOLS):
+        if name == "ESC" and self.active_tool in ("eraser", "brush", "restore", "eyedropper", "move", *REGION_TOOLS):
             self.set_tool("view")
             self._show_hint("Pan mode")
             return True
-        if name == "SPACE" and self.editor.tool in ("eraser", "brush", "restore", *REGION_TOOLS):
+        if name == "SPACE" and self.active_tool in ("eraser", "brush", "restore", *REGION_TOOLS):
             self._space_pan = True
             self.setCursor(Qt.OpenHandCursor)
             return True
@@ -1050,13 +1170,15 @@ class PhotoView(QWidget):
             "0": self.reset_zoom, "1": lambda: self.zoom_at(1.0 / self.zoom),
             "r": lambda: self.rotate(90), "Shift+r": lambda: self.rotate(-90),
             "c": self.start_crop,
-            "d": lambda: self.set_tool("view" if self.editor.tool == "brush" else "brush"),
-            "b": lambda: self.set_tool("view" if self.editor.tool == "eraser" else "eraser"),
-            "u": lambda: self.set_tool("view" if self.editor.tool == "restore" else "restore"),
+            "d": lambda: self.set_tool("view" if self.active_tool == "brush" else "brush"),
+            "b": lambda: self.set_tool("view" if self.active_tool == "eraser" else "eraser"),
+            "u": lambda: self.set_tool("view" if self.active_tool == "restore" else "restore"),
             "i": lambda: self.set_tool("eyedropper"),
             "[": lambda: self.set_brush_size(self.editor.brush_size - 2),
             "]": lambda: self.set_brush_size(self.editor.brush_size + 2),
             "Ctrl+z": self.undo_edit,
+            "Ctrl+y": self.redo_edit, "Ctrl+Shift+z": self.redo_edit,
+            "Ctrl+c": self.copy_image, "Ctrl+x": lambda: self.copy_image(cut=True),
         }
         fn = fallback.get(name)
         if fn is None:
@@ -1078,9 +1200,9 @@ class PhotoView(QWidget):
             return
         self._space_pan = False
         self._drag = None
-        if self.editor.tool in ("eraser", "brush", "restore"):
+        if self.active_tool in ("eraser", "brush", "restore"):
             self.setCursor(Qt.BlankCursor)
-        elif self.editor.tool in REGION_TOOLS:
+        elif self.active_tool in REGION_TOOLS:
             self.setCursor(Qt.CrossCursor)
         else:
             self.unsetCursor()
@@ -1132,24 +1254,25 @@ class PhotoView(QWidget):
         p.setRenderHint(QPainter.SmoothPixmapTransform, self.zoom < 2.0)  # крупно — пиксели чёткие
         tl = self._to_screen(QPointF(0, 0))
         img_rect = QRectF(tl.x(), tl.y(), self.image.width() * s, self.image.height() * s)
-        region_image = self.regions.display_image
-        base_preview = self.editor.active_layer == "base" and not region_image.isNull()
+        region_image = self._regions.display_image if self._regions is not None else QImage()
+        base_preview = not region_image.isNull() and self.editor.active_layer == "base"
         base_img = region_image if base_preview else self._source_for(s)
-        if (self.editor.open and not pure and (base_preview or self.editor.base_image is not None)
+        if (self.editing and not pure and (base_preview or self.editor.base_image is not None)
                 and self._needs_checkerboard(base_img)):
             if self._checker_brush is None:
+                from .photo_editor import checkerboard_brush
                 self._checker_brush = checkerboard_brush()
             p.fillRect(img_rect, self._checker_brush)
         p.drawImage(img_rect, base_img)
-        if self.editor._stroke_buf is not None and self.editor._stroke_target == "base":
+        if self._editor is not None and self.editor._stroke_buf is not None and self.editor._stroke_target == "base":
             p.save()
             p.setOpacity(self.editor.brush_opacity)
             p.drawImage(img_rect, self.editor._stroke_buf)
             p.restore()
-        if not pure and self.editor.active_layer == "base":
+        if self._regions is not None and not pure and self.editor.active_layer == "base":
             self.regions.paint(p, img_rect)
 
-        ov = self.editor.overlay
+        ov = self._editor.overlay if self._editor is not None else None
         if ov is not None and not ov.image.isNull():
             ov_tl = self._to_screen(ov.rect.topLeft())
             ov_br = self._to_screen(ov.rect.bottomRight())
@@ -1174,7 +1297,7 @@ class PhotoView(QWidget):
             # Рамку и маркеры рисуем только когда активен слой 2 или инструмент Move,
             # чтобы на слое 1 рамка не мешала работать.
             show_frame = self.editor.open and (
-                self.editor.active_layer == "overlay" or self.editor.tool == "move"
+                self.editor.active_layer == "overlay" or self.active_tool == "move"
             )
             if not pure and (show_frame or self.editor.active_layer == "overlay"):
                 p.save()
@@ -1196,20 +1319,20 @@ class PhotoView(QWidget):
         if pure:
             self._last_drawn_rect = img_rect.toAlignedRect().adjusted(-2, -2, 2, 2)
 
-        if not pure and self.editor.tool in ("eraser", "brush", "restore") and self._hover_pos is not None:
+        if not pure and self.active_tool in ("eraser", "brush", "restore") and self._hover_pos is not None:
             diam = max(4.0, self.editor.brush_size * s)
             p.setRenderHint(QPainter.Antialiasing)
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(QColor(0, 0, 0, 170), 2.5))
             p.drawEllipse(self._hover_pos, diam * 0.5, diam * 0.5)
-            if self.editor.tool == "brush":
+            if self.active_tool == "brush":
                 ring_col = QColor(
                     self.editor.brush_color.red(),
                     self.editor.brush_color.green(),
                     self.editor.brush_color.blue(),
                     230,
                 )
-            elif self.editor.tool == "restore":
+            elif self.active_tool == "restore":
                 ring_col = QColor(48, 209, 88, 230)
             else:
                 ring_col = QColor(255, 255, 255, 220)
@@ -1249,6 +1372,54 @@ class PhotoView(QWidget):
 # ==========================================================================
 # Панель снизу: ⏮ ‹ 3 / 15 › ⏭ | ↻ ⌗ | ⌨ ⌂
 # ==========================================================================
+def _viewer_icon(name):
+    """Панель просмотра не зависит от шрифта системных значков и редактора."""
+    pix = QPixmap(36, 36)
+    pix.setDevicePixelRatio(2)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(QPen(QColor(theme.TEXT), 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    if name in ("prev_file", "next_file", "chev_left", "chev_right"):
+        if name in ("next_file", "chev_right"):
+            p.translate(18, 0)
+            p.scale(-1, 1)
+        p.drawLine(12, 4, 7, 9)
+        p.drawLine(7, 9, 12, 14)
+        if name.endswith("_file"):
+            p.drawLine(4, 4, 4, 14)
+    elif name == "fullscreen":
+        p.translate(9, 9)
+        for _ in range(4):
+            p.drawLine(-7, -7, -2, -7)
+            p.drawLine(-7, -7, -7, -2)
+            p.rotate(90)
+    elif name == "rotate":
+        p.drawArc(3, 3, 12, 12, 50 * 16, 290 * 16)
+        p.drawLine(13, 1, 13, 5)
+        p.drawLine(13, 5, 9, 5)
+    elif name == "edit":
+        p.translate(9, 9)
+        p.rotate(45)
+        p.drawRect(QRectF(-2, -8, 4, 13))
+        p.drawLine(-2, 5, 0, 8)
+        p.drawLine(2, 5, 0, 8)
+        p.drawLine(-2, -5, 2, -5)
+    elif name == "crop":
+        p.drawLine(5, 2, 5, 13)
+        p.drawLine(5, 13, 16, 13)
+        p.drawLine(2, 5, 13, 5)
+        p.drawLine(13, 5, 13, 16)
+    elif name == "keyboard":
+        p.drawRoundedRect(QRectF(1, 4, 16, 10), 1, 1)
+        for x in range(4, 15, 3):
+            p.drawPoint(x, 7)
+            p.drawPoint(x, 9)
+        p.drawLine(6, 12, 12, 12)
+    p.end()
+    return QIcon(pix)
+
+
 class PhotoToolbar(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1261,10 +1432,8 @@ class PhotoToolbar(QFrame):
 
         def tool(icon_name, tip):
             b = QToolButton()
-            f = theme.icon_font(11)
-            if f is not None:
-                b.setFont(f)
-            b.setText(theme.icon(icon_name))
+            b.setIcon(_viewer_icon(icon_name))
+            b.setAccessibleName(tip)
             b.setToolTip(tip)
             b.setFocusPolicy(Qt.NoFocus)
             b.setCursor(Qt.PointingHandCursor)
@@ -1293,6 +1462,7 @@ class PhotoToolbar(QFrame):
         self.edit = tool("edit", "Open or close the photo editor")
         self.edit.setCheckable(True)
         sep()
+        self.fullscreen = tool("fullscreen", "Full screen (F / F11)")
         self.keys = tool("keyboard", "Keyboard shortcuts for photos (F1)")
 
     def measure_for_width(self, available_width):
@@ -1481,6 +1651,10 @@ class PhotoWindow(QWidget):
         self._bar_offset = 0
         self._bar_anim: QVariantAnimation | None = None
         self._bar_opacity: QGraphicsOpacityEffect | None = None
+        self._cursor_timer = QTimer(self, singleShot=True, interval=1700)
+        self._cursor_timer.timeout.connect(self._hide_photo_cursor)
+        self._cursor_pos = None
+        self._cursor_hidden = False
         self._bar_poll = QTimer(self, interval=80)
         self._bar_poll.timeout.connect(self._poll_bar_cursor)
         self._bar_hide_timer = QTimer(self, singleShot=True, interval=1200)
@@ -1496,7 +1670,7 @@ class PhotoWindow(QWidget):
             min_size=(420, 300),
             init_attrs=True,
         )
-        glass_frame = TRANSLUCENT and (self.cfg.window_frame_mode == "native_1px")
+        glass_frame, highlight = window_frame_options(TRANSLUCENT, self.cfg.window_frame_mode)
         if glass_frame:
             apply_custom_frame_margins(self)
 
@@ -1513,32 +1687,14 @@ class PhotoWindow(QWidget):
         b.crop.clicked.connect(self.view.start_crop)
         b.edit.clicked.connect(lambda: self.view.toggle_editor())
         b.keys.clicked.connect(self.show_keys)
-        self.edit_bar = PhotoEditBar(self)
-        self.edit_bar.hide()
-        eb = self.edit_bar
-        eb.tool_selected.connect(self.view.set_tool)
-        eb.layer_selected.connect(self.view.set_active_layer)
-        eb.brush_changed.connect(self.view.set_brush_size)
-        eb.tolerance_changed.connect(self.view.regions.set_tolerance)
-        eb.apply_preview_clicked.connect(self.view.regions.accept_preview)
-        eb.delete_selection_clicked.connect(self.view.regions.delete_selection)
-        eb.erase_outside_clicked.connect(lambda: self.view.regions.delete_selection(outside=True))
-        eb.deselect_clicked.connect(lambda: self.view.regions.handle_key("ESC"))
-        eb.brush_color_changed.connect(self.view.set_brush_color)
-        eb.brush_opacity_changed.connect(self.view.set_brush_opacity)
-        eb.angle_started.connect(self.view.begin_angle_edit)
-        eb.angle_changed.connect(self.view.set_active_angle)
-        eb.add_layer_clicked.connect(self.choose_overlay_file)
-        eb.remove_layer_clicked.connect(self.view.remove_overlay)
-        eb.undo_clicked.connect(self.view.undo_edit)
-        eb.save_clicked.connect(lambda: self.save_copy(None))
-        eb.close_clicked.connect(lambda: self.view.toggle_editor(False))
-        eb.layout_changed.connect(self._place_bar)
+        self._edit_bar = None
+        self._screen_restore = None
+        b.fullscreen.clicked.connect(self.toggle_fullscreen)
         self._titlebar = WindowTitleController(
             self,
             mode="compact",
             glass_frame=glass_frame,
-            highlight_active=(self.cfg.window_frame_mode == "legacy"),
+            highlight_active=highlight,
             animations=lambda: self.cfg.animations,
             on_pin=self.toggle_on_top,
             on_settings=self.open_settings,
@@ -1555,6 +1711,40 @@ class PhotoWindow(QWidget):
         self._photo_bindings = shortcuts.load(mode="photo")
         self._photo_shortcuts = self._build_photo_shortcuts()
 
+    @property
+    def edit_bar(self):
+        if self._edit_bar is None:
+            self._create_edit_bar()
+        return self._edit_bar
+
+    def _create_edit_bar(self):
+        from .photo_editor import PhotoEditBar
+        self._edit_bar = PhotoEditBar(self)
+        self._edit_bar.hide()
+        eb = self._edit_bar
+        eb.tool_selected.connect(self.view.set_tool)
+        eb.layer_selected.connect(self.view.set_active_layer)
+        eb.brush_changed.connect(self.view.set_brush_size)
+        eb.tolerance_changed.connect(self.view.regions.set_tolerance)
+        eb.apply_preview_clicked.connect(self.view.regions.accept_preview)
+        eb.delete_selection_clicked.connect(self.view.regions.delete_selection)
+        eb.erase_outside_clicked.connect(lambda: self.view.regions.delete_selection(outside=True))
+        eb.deselect_clicked.connect(lambda: self.view.regions.handle_key("ESC"))
+        eb.brush_color_changed.connect(self.view.set_brush_color)
+        eb.brush_opacity_changed.connect(self.view.set_brush_opacity)
+        eb.angle_started.connect(self.view.begin_angle_edit)
+        eb.angle_changed.connect(self.view.set_active_angle)
+        eb.add_layer_clicked.connect(self.choose_overlay_file)
+        eb.remove_layer_clicked.connect(self.view.remove_overlay)
+        eb.undo_clicked.connect(self.view.undo_edit)
+        eb.redo_clicked.connect(self.view.redo_edit)
+        eb.copy_clicked.connect(self.view.copy_image)
+        eb.cut_clicked.connect(lambda: self.view.copy_image(cut=True))
+        eb.contiguous_changed.connect(self.view.regions.set_contiguous)
+        eb.save_clicked.connect(lambda: self.save_copy(None))
+        eb.close_clicked.connect(lambda: self.view.toggle_editor(False))
+        eb.layout_changed.connect(self._place_bar)
+
     def is_pure_mode(self) -> bool:
         return self._pure_win is not None
 
@@ -1565,7 +1755,9 @@ class PhotoWindow(QWidget):
         dlg = SettingsDialog(self.cfg, self.display_window(), mode="photo")
         if keys and hasattr(dlg, "tab_group"):
             dlg.tab_group.button(1).click()
-        if dlg.exec():
+        accepted = dlg.exec()
+        dlg.deleteLater()
+        if accepted:
             bindings = shortcuts.load(mode="photo")
             windows = self.viewer.windows if self in self.viewer.windows else [self, *self.viewer.windows]
             for window in windows:
@@ -1665,7 +1857,7 @@ class PhotoWindow(QWidget):
         if self._bar_anim is not None:
             self._bar_anim.stop()
         self.view._prefetch.shutdown()
-        self.view.regions.clear()
+        self.view._clear_regions()
         geo_snapshot = self.saved_geometry()
         pure = self._pure_win
         if pure is not None:
@@ -1719,9 +1911,10 @@ class PhotoWindow(QWidget):
     def _refresh(self):
         v = self.view
         self._refresh_navigation()
-        self.bar.edit.setChecked(v.editor.open)
-        self.edit_bar.setVisible(v.editor.open and not self.is_pure_mode())
-        if v.editor.open:
+        self.bar.edit.setChecked(v.editing)
+        if self._edit_bar is not None or v.editing:
+            self.edit_bar.setVisible(v.editing and not self.is_pure_mode())
+        if v.editing:
             self.edit_bar.sync(
                 v.editor, has_image=not v.image.isNull(), tolerance=v.regions.tolerance,
                 has_preview=not v.regions.preview.isNull(), has_selection=not v.regions.selection.isEmpty(),
@@ -1729,7 +1922,7 @@ class PhotoWindow(QWidget):
         fit_key = (v.path, v.image.width(), v.image.height())
         if (
             self.cfg.photo_fit_window
-            and not v.editor.open
+            and not v.editing
             and v.path is not None
             and not v.image.isNull()
             and v._error != "Loading…"
@@ -1739,7 +1932,8 @@ class PhotoWindow(QWidget):
             self._fit_to_image()
         self._update_title()
         self._place_bar()
-        if self.cfg.photo_autohide_bar and self._bar_keep_open():
+        if self._auto_bar() and self._bar_keep_open():
+            self._wake_photo_cursor()
             self._show_bar_animated()
 
     def _refresh_navigation(self):
@@ -1761,19 +1955,31 @@ class PhotoWindow(QWidget):
             w, h = size.width(), size.height()
             base_y = self.height() - h - 16
             self.bar.setGeometry((self.width() - w) // 2, base_y + self._bar_offset, w, h)
-            self.bar.raise_()
-            if self.edit_bar.isVisible():
+            if self._edit_bar is not None and self.edit_bar.isVisible():
                 size = self.edit_bar.measure_for_width(available)
                 ew, eh = size.width(), size.height()
                 self.edit_bar.setGeometry((self.width() - ew) // 2, base_y - eh - 8, ew, eh)
-                self.edit_bar.raise_()
         finally:
             self._placing_bar = False
 
+    def _auto_bar(self):
+        return self.cfg.photo_autohide_bar or self.isFullScreen()
+
+    def _hide_photo_cursor(self):
+        if self.isFullScreen() and self.view.underMouse() and not self._bar_keep_open() and not self.view._drag:
+            self.view.setCursor(Qt.BlankCursor)
+            self._cursor_hidden = True
+
+    def _wake_photo_cursor(self):
+        self._cursor_timer.stop()
+        if self._cursor_hidden:
+            self._cursor_hidden = False
+            if self.view.active_tool == "view":
+                self.view.unsetCursor()
+
     def _bar_keep_open(self) -> bool:
         return (
-            self.edit_bar.isVisible()
-            or self.view.editor.open
+            self.view.editing
             or self.view.cropping
             or QApplication.activePopupWidget() is not None
         )
@@ -1796,9 +2002,10 @@ class PhotoWindow(QWidget):
             if self._bar_anim is not None:
                 self._bar_anim.stop()
             self.bar.hide()
-            self.edit_bar.hide()
+            if self._edit_bar is not None:
+                self._edit_bar.hide()
             return
-        want = bool(self.cfg.photo_autohide_bar) and not self.is_pure_mode() and not self._closing
+        want = self._auto_bar() and not self.is_pure_mode() and not self._closing
         if not want:
             self._bar_poll.stop()
             self._bar_hide_timer.stop()
@@ -1825,7 +2032,7 @@ class PhotoWindow(QWidget):
             self.bar.hide()
 
     def _show_bar_animated(self) -> None:
-        if not self.cfg.photo_autohide_bar or self.is_pure_mode() or self._closing:
+        if not self._auto_bar() or self.is_pure_mode() or self._closing:
             return
         if self._bar_opacity is None:
             self._bar_opacity = QGraphicsOpacityEffect(self.bar)
@@ -1887,7 +2094,14 @@ class PhotoWindow(QWidget):
         self._place_bar()
 
     def _poll_bar_cursor(self) -> None:
-        if not self.cfg.photo_autohide_bar or self.is_pure_mode() or self._closing:
+        if self.isFullScreen() and not self.is_pure_mode():
+            point = QCursor.pos()
+            if point != self._cursor_pos or self._bar_keep_open():
+                self._cursor_pos = point
+                self._wake_photo_cursor()
+                if not self._bar_keep_open():
+                    self._cursor_timer.start()
+        if not self._auto_bar() or self.is_pure_mode() or self._closing:
             self._bar_poll.stop()
             return
         if not self.isVisible() or self.isMinimized() or QApplication.activeModalWidget() is not None:
@@ -1898,7 +2112,7 @@ class PhotoWindow(QWidget):
             self._show_bar_animated()
 
     def _autohide_bar(self) -> None:
-        if not self.cfg.photo_autohide_bar or self.is_pure_mode() or self._closing:
+        if not self._auto_bar() or self.is_pure_mode() or self._closing:
             return
         if self._bar_keep_open() or self._bar_wanted():
             self._bar_hide_timer.start()
@@ -1928,7 +2142,9 @@ class PhotoWindow(QWidget):
     def nativeEvent(self, event_type, message):
         tb = getattr(self, "_titlebar", None)
         if tb is not None:
-            handled, res = tb.handle_native_event(event_type, message)
+            handled, res = tb.handle_native_event(
+                event_type, message, restoring_maximized=getattr(self, "_restoring_photo_maximized", False),
+            )
             if handled:
                 return True, res
         return super().nativeEvent(event_type, message)
@@ -1961,15 +2177,19 @@ class PhotoWindow(QWidget):
             "rotate_cw": lambda: v.rotate(90),
             "rotate_ccw": lambda: v.rotate(-90),
             "crop": lambda: (self.exit_pure_mode(), v.start_crop()),
-            "brush": lambda: (self.exit_pure_mode(), v.set_tool("view" if v.editor.tool == "brush" else "brush")),
-            "eraser": lambda: (self.exit_pure_mode(), v.set_tool("view" if v.editor.tool == "eraser" else "eraser")),
-            "restore": lambda: (self.exit_pure_mode(), v.set_tool("view" if v.editor.tool == "restore" else "restore")),
+            "brush": lambda: (self.exit_pure_mode(), v.set_tool("view" if v.active_tool == "brush" else "brush")),
+            "eraser": lambda: (self.exit_pure_mode(), v.set_tool("view" if v.active_tool == "eraser" else "eraser")),
+            "restore": lambda: (self.exit_pure_mode(), v.set_tool("view" if v.active_tool == "restore" else "restore")),
             "eyedropper": lambda: (self.exit_pure_mode(), v.set_tool("eyedropper")),
             "brush_smaller": lambda: v.set_brush_size(v.editor.brush_size - 2),
             "brush_larger": lambda: v.set_brush_size(v.editor.brush_size + 2),
             "overlay_file": lambda: (self.exit_pure_mode(), self.choose_overlay_file()),
             "paste_layer": lambda: (self.exit_pure_mode(), self.paste_overlay()),
             "undo": v.undo_edit,
+            "redo": v.redo_edit,
+            "copy_image": v.copy_image,
+            "copy_merged": lambda: v.copy_image(merged=True),
+            "cut_selection": lambda: v.copy_image(cut=True),
             "save_copy": lambda: self.save_copy(None),
             "pure_mode": self.toggle_pure_mode,
             "fullscreen": self.toggle_fullscreen,
@@ -2021,12 +2241,46 @@ class PhotoWindow(QWidget):
         if self.isFullScreen():
             return
         self._was_maximized = self.isMaximized()
+        v = self.view
+        self._screen_restore = ((v.path, v.image.size()), v.fit, v.zoom, QPointF(v.center))
+        v.screen_fit = "fit"
+        v.fit = True
         self.showFullScreen()
+        self._cursor_pos = None
+        self._sync_bar_autohide(initial=True)
+        v._fit()
+        self._refresh()
+
+    def set_screen_fit(self, mode):
+        self.enter_fullscreen()
+        self.view.screen_fit = mode
+        self.view.fit = True
+        self.view._fit()
+        self._refresh()
 
     def exit_fullscreen(self):
         if not self.isFullScreen():
             return
-        self.showMaximized() if self._was_maximized else self.showNormal()
+        v = self.view
+        v.screen_fit = None
+        self._wake_photo_cursor()
+        self._restoring_photo_maximized = self._was_maximized
+        try:
+            self.showMaximized() if self._was_maximized else self.showNormal()
+        finally:
+            self._restoring_photo_maximized = False
+        if self._screen_restore and self._screen_restore[0] == (v.path, v.image.size()):
+            _, v.fit, v.zoom, v.center = self._screen_restore
+        else:
+            v.fit = True
+        self._screen_restore = None
+        self._sync_bar_autohide(initial=True)
+        if v.fit:
+            v._fit()
+        else:
+            v._clamp()
+            v.update()
+        self._refresh()
 
     def toggle_pure_mode(self):
         """Переключить режим «только картинка» без фона, панели и кнопок окна."""
@@ -2038,7 +2292,7 @@ class PhotoWindow(QWidget):
         return screen_geo.adjusted(0, 0, 0, -1) if screen_geo.height() > 2 else QRect(screen_geo)
 
     def enter_pure_mode(self):
-        if self._pure_win is not None or self.view.editor.open:
+        if self._pure_win is not None or self.view.editing:
             return
         if self.isFullScreen():
             self._pure_restore_state = "fullscreen"
@@ -2047,6 +2301,7 @@ class PhotoWindow(QWidget):
         else:
             self._pure_restore_state = "normal"
 
+        self._wake_photo_cursor()
         self._pure_scaled = bool(self.cfg.photo_pure_fullscreen)
         placement = None if self._pure_scaled else self.view._screen_placement()
         self.view._transfer_placement = placement
@@ -2094,6 +2349,8 @@ class PhotoWindow(QWidget):
 
         state = self._pure_restore_state
         if placement is not None:
+            self.view.screen_fit = None
+            self._screen_restore = None
             self.setWindowState(Qt.WindowNoState)
             if target.isValid():
                 self.setGeometry(target)
@@ -2177,9 +2434,12 @@ class PhotoWindow(QWidget):
         pure_act = m.addAction(self._action_label("Picture-only Mode", "pure_mode"), self.toggle_pure_mode)
         pure_act.setCheckable(True)
         pure_act.setChecked(self.is_pure_mode())
-        pure_act.setEnabled(self.is_pure_mode() or not v.editor.open)
+        pure_act.setEnabled(self.is_pure_mode() or not v.editing)
         fs_lbl = "Exit Full Screen" if self.isFullScreen() else "Full Screen"
         m.addAction(self._action_label(fs_lbl, "fullscreen"), self.toggle_fullscreen)
+        m.addAction("Fit to Screen", lambda: self.set_screen_fit("fit"))
+        m.addAction("Fill Screen", lambda: self.set_screen_fit("fill"))
+        m.addAction(self._action_label("Actual Size", "zoom_100"), lambda: v.zoom_at(1 / v.zoom))
         m.addAction("Fit to Window / 100%\tDouble-click", v.toggle_fit)
         m.addSeparator()
 
@@ -2188,7 +2448,7 @@ class PhotoWindow(QWidget):
             lambda: (self.exit_pure_mode(), v.toggle_editor()),
         )
         edit_act.setCheckable(True)
-        edit_act.setChecked(v.editor.open)
+        edit_act.setChecked(v.editing)
 
         sub = self._photo_menu(parent=m)
         sub.setTitle("Edit && Layers")
@@ -2200,10 +2460,10 @@ class PhotoWindow(QWidget):
         ):
             t_act = sub.addAction(
                 self._action_label(title, action_id),
-                lambda tid=tool_id: (self.exit_pure_mode(), v.set_tool("view" if v.editor.tool == tid else tid)),
+                lambda tid=tool_id: (self.exit_pure_mode(), v.set_tool("view" if v.active_tool == tid else tid)),
             )
             t_act.setCheckable(True)
-            t_act.setChecked(v.editor.tool == tool_id)
+            t_act.setChecked(v.active_tool == tool_id)
         sub.addSeparator()
         sub.addAction(self._action_label("Crop…", "crop"), lambda: (self.exit_pure_mode(), v.start_crop()))
         sub.addAction(self._action_label("Rotate Right 90°", "rotate_cw"), lambda: v.rotate(90))
@@ -2218,14 +2478,24 @@ class PhotoWindow(QWidget):
             lambda: (self.exit_pure_mode(), self.paste_overlay()),
         )
         rem_layer = sub.addAction("Remove Layer 2", lambda: (self.exit_pure_mode(), v.remove_overlay()))
-        rem_layer.setEnabled(v.editor.overlay is not None)
+        rem_layer.setEnabled(v._editor is not None and v.editor.overlay is not None)
         sub.addSeparator()
         undo_act = sub.addAction(self._action_label("Undo", "undo"), v.undo_edit)
-        undo_act.setEnabled(v.editor.can_undo())
+        undo_act.setEnabled(v._editor is not None and v.editor.can_undo())
+        sub.addAction(self._action_label("Redo", "redo"), v.redo_edit).setEnabled(v._editor is not None and v.editor.can_redo())
         m.addMenu(sub)
 
+        m.addAction(self._action_label("Copy Image or Selection", "copy_image"), v.copy_image)
+        if v.path:
+            path = str(v.path)
+            def copy_file():
+                data = QMimeData()
+                data.setUrls([QUrl.fromLocalFile(path)])
+                QApplication.clipboard().setMimeData(data)
+            m.addAction("Copy File", copy_file)
+            m.addAction("Copy File Path", lambda: QApplication.clipboard().setText(path))
         save = m.addAction(self._action_label("Save a Copy", "save_copy"), lambda: self.save_copy(None))
-        save.setEnabled(bool(v.rotation or v.editor.dirty or v.editor.overlay is not None))
+        save.setEnabled(bool(v.rotation or v.has_edits))
         m.addSeparator()
 
         m.addAction(self._action_label("Open…", "open"), lambda: self.viewer.open_dialog(self))
@@ -2302,7 +2572,7 @@ class PhotoWindow(QWidget):
         if self._leave_prompt_open:
             return False
         v = self.view
-        if not (v.rotation or v.editor.dirty or v.editor.overlay is not None):
+        if not (v.rotation or v.has_edits):
             return True
         self._leave_prompt_open = True
         try:
@@ -2322,7 +2592,7 @@ class PhotoWindow(QWidget):
         v = self.view
         if v.image.isNull() or v.path is None:
             return False
-        edited = bool(v.editor.dirty or v.editor.overlay is not None)
+        edited = bool(v.has_edits)
         if rect is None and not v.rotation and not edited:
             v._show_hint("Nothing to save — rotate, edit or crop first")
             return False

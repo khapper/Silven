@@ -74,6 +74,7 @@ def open_insert_look_dialog(
 ) -> tuple[str, float, str, str | None] | None:
     """Показать диалог оформления вставки и вернуть выбранные значения либо None при отмене."""
     dlg = InsertLookDialog(parent, title, note, transition, trans_dur, fill, audio)
-    if not dlg.exec():
-        return None
-    return dlg.result_values()
+    try:
+        return dlg.result_values() if dlg.exec() else None
+    finally:
+        dlg.deleteLater()

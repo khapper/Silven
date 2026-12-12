@@ -5,10 +5,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QPoint, QTimer
-from PySide6.QtWidgets import QMenu
+from PySide6.QtWidgets import QInputDialog, QMenu
 
 from ..export import VOICE_CLEAN
-from ..media import SUB_EXTS
+from ..media import AUDIO_EXTS, SUB_EXTS
 from ..sound import video_filter
 from ..widgets import RoundMenu
 from .common import pick_open_file, timer_ctx_of
@@ -44,6 +44,20 @@ class AudioMixerController:
 
     audio_tracks = _audio_tracks
 
+    def _all_audio_tracks(self) -> list[dict[str, Any]]:
+        """Все звуковые дорожки в mpv, включая подключённые внешние."""
+        h = self.host
+        return [
+            t for t in (h.player.get("track-list", []) or [])
+            if isinstance(t, dict) and t.get("type") == "audio"
+        ]
+
+    @staticmethod
+    def _external_audio_label(t: dict[str, Any]) -> str:
+        raw = t.get("external-filename") or t.get("title") or "External audio"
+        name = Path(str(raw)).name or str(raw)
+        return f"External  —  {name}"
+
     @property
     def has_preview_filter(self) -> bool:
         return bool(self._lavfi)
@@ -63,10 +77,12 @@ class AudioMixerController:
     audio_label = _audio_label
 
     def _update_audio_tracks(self) -> None:
-        """Кнопка ♪ и выбор дорожек в монтаже — только когда дорожек больше одной."""
+        """Кнопка ♪ активна, когда дорожек > 1 (или подключена внешняя); выбор в монтаже — по встроенным."""
         h = self.host
         tracks = self.host._audio_tracks()
-        h.bar.set_audio_tracks(len(tracks) > 1)
+        all_tracks = self._all_audio_tracks()
+        has_ext = any(t.get("external") for t in all_tracks)
+        h.bar.set_audio_tracks(len(all_tracks) > 1 or has_ext)
         if len(self.audio_mix) != len(tracks):  # другой файл — микшер с чистого листа
             self.audio_mix = [(True, 1.0)] * len(tracks)
             self.audio_clean = [False] * len(tracks)
@@ -275,16 +291,102 @@ class AudioMixerController:
     _restore_audio_mix = restore_audio_mix
 
     def reset_file_specific(self) -> None:
-        """Сбросить очистку голоса и задержку субтитров при смене файла."""
+        """Сбросить очистку голоса и задержки аудио/субтитров при смене файла."""
         h = self.host
         if any(self.audio_clean):
             self.audio_clean = [False] * len(self.audio_clean)
             self._push_mix()
-        if h.player.get("sub-delay", 0.0):
-            h.player.set("sub-delay", 0.0)
+        for prop in ("sub-delay", "audio-delay"):
+            if h.player.get(prop, 0.0):
+                h.player.set(prop, 0.0)
+
+    @staticmethod
+    def _format_delay(delay: float) -> str:
+        rounded = round(float(delay), 2)
+        if abs(rounded * 10 - round(rounded * 10)) < 1e-6:
+            return f"{rounded:+.1f} s"
+        return f"{rounded:+.2f} s"
+
+    def set_delay(self, prop: str, value: float, osd_label: str) -> None:
+        h = self.host
+        delay = round(float(value), 2)
+        if abs(delay) < 1e-6:
+            delay = 0.0
+        h.player.set(prop, delay)
+        h.player.osd(f"{osd_label} {self._format_delay(delay)}")
+
+    def shift_delay(self, prop: str, delta: float, osd_label: str, *, active: bool = True) -> None:
+        h = self.host
+        if h.idle or not active:
+            return
+        cur = float(h.player.get(prop, 0.0) or 0.0)
+        self.set_delay(prop, cur + delta, osd_label)
+
+    def delay_dialog(self, prop: str, title: str, osd_label: str) -> None:
+        h = self.host
+        if h.idle:
+            return
+        cur = round(float(h.player.get(prop, 0.0) or 0.0), 2)
+        val, ok = QInputDialog.getDouble(
+            h,
+            title,
+            "Delay in seconds (+ later, − earlier):",
+            cur,
+            -3600.0,
+            3600.0,
+            2,
+        )
+        if ok:
+            self.set_delay(prop, val, osd_label)
+
+    def _add_delay_actions(
+        self,
+        menu: QMenu,
+        prop: str,
+        title: str,
+        osd_label: str,
+        *,
+        earlier_text: str,
+        later_text: str,
+    ) -> None:
+        h = self.host
+        delay = float(h.player.get(prop, 0.0) or 0.0)
+        fmt = self._format_delay(delay)
+        menu.addAction(earlier_text, lambda: self.shift_delay(prop, -0.1, osd_label))
+        menu.addAction(later_text, lambda: self.shift_delay(prop, +0.1, osd_label))
+        ctx = timer_ctx_of(h)
+        if ctx is not None:
+            menu.addAction(
+                f"Set Delay ({fmt})…",
+                lambda: QTimer.singleShot(0, ctx, lambda: self.delay_dialog(prop, title, osd_label)),
+            )
+        else:
+            menu.addAction(
+                f"Set Delay ({fmt})…",
+                lambda: QTimer.singleShot(0, lambda: self.delay_dialog(prop, title, osd_label)),
+            )
+        reset = menu.addAction(f"Reset Delay ({fmt})", lambda: self.set_delay(prop, 0.0, osd_label))
+        reset.setEnabled(abs(delay) > 1e-6)
 
     def set_audio_track(self, aid: Any) -> None:
         h = self.host
+        all_tracks = self._all_audio_tracks()
+        has_external = any(t.get("external") for t in all_tracks)
+        prev_aid = h.player.get("aid")
+        ext = next((t for t in all_tracks if t.get("id") == aid and t.get("external")), None)
+        if ext is not None:
+            if h.cfg.export_audio == "mix" or self.audio_solo is not None or self._lavfi:
+                self.audio_solo = None
+                if self._lavfi:
+                    self._lavfi = ""
+                    h.player.set("lavfi-complex", "")
+                self._aid_before_mix = None
+                h._set_audio_mode("one")
+            h.player.set("aid", aid)
+            raw = ext.get("external-filename") or ext.get("title") or "external"
+            h.player.osd(f"Audio: {Path(str(raw)).name}")
+            self._resync_audio_after_switch(has_external and prev_aid != aid)
+            return
         if h.cfg.export_audio == "mix" or self.audio_solo is not None:
             # выбрали дорожку в ♪ — слушаем (и сохраняем) её, а не смесь
             self.audio_solo = None
@@ -293,16 +395,33 @@ class AudioMixerController:
             h._set_audio_mode("one")
         self.select_audio_for_preview(aid)
         self._apply_audio_preview()  # на новой дорожке может быть очистка голоса (или нет)
+        self._resync_audio_after_switch(has_external and prev_aid != aid)
         h._update_summary()  # «audio track N» в сводке монтажа
         track = next((i for i, t in enumerate(self.host._audio_tracks(), 1) if t.get("id") == aid), None)
         if track is not None:
             h.player.osd(f"Audio: track {track}")
 
+    def _resync_audio_after_switch(self, needed: bool) -> None:
+        """Пересинхронизировать демуксер mpv на текущей секунде при переключении с внешним аудио."""
+        if not needed:
+            return
+        h = self.host
+        if h.idle or not getattr(h, "duration", 0.0):
+            return
+        pos = h.now()
+        if pos < 0.0 or pos >= max(h.duration - 0.15, 0.0):
+            return
+        ctx = timer_ctx_of(h)
+        if ctx is not None:
+            QTimer.singleShot(20, ctx, lambda: h.player.seek_to(pos))
+        else:
+            QTimer.singleShot(20, lambda: h.player.seek_to(pos))
+
     def cycle_audio(self) -> None:
         h = self.host
         if h.idle:
             return
-        tracks = self.host._audio_tracks()
+        tracks = self._all_audio_tracks()
         if len(tracks) < 2:
             h.player.osd("This file has only one audio track", 1500)
             return
@@ -311,16 +430,69 @@ class AudioMixerController:
         nxt = ids[(ids.index(aid) + 1) % len(ids)] if aid in ids else ids[0]
         self.set_audio_track(nxt)
 
+    def load_audio_dialog(self) -> None:
+        h = self.host
+        if h.idle:
+            return
+        start = Path(h.current_path).parent if h.current_path else None
+        exts = AUDIO_EXTS | {"mka", "ac3", "dts", "eac3", "thd"}
+        patterns = " ".join(f"*.{e}" for e in sorted(exts))
+        path = pick_open_file(
+            h,
+            "Load Audio Track",
+            start,
+            f"Audio ({patterns});;All files (*)",
+        )
+        if path:
+            self.add_audio_track(path)
+
+    def add_audio_track(self, path: str) -> None:
+        h = self.host
+        if h.cfg.export_audio == "mix" or self.audio_solo is not None or self._lavfi:
+            self.audio_solo = None
+            if self._lavfi:
+                self._lavfi = ""
+                h.player.set("lavfi-complex", "")
+            self._aid_before_mix = None
+            h._set_audio_mode("one")
+        if h.player.cmd("audio-add", path, "select"):
+            h.player.osd(f"Audio loaded: {Path(path).name}")
+            self._update_audio_tracks()
+        else:
+            h.player.osd("Couldn’t load audio track")
+
     def audio_menu(self, parent: QWidget | None) -> QMenu:
         h = self.host
         m = RoundMenu("Audio Track", parent)
         tracks = self.host._audio_tracks()
+        ext_tracks = [t for t in self._all_audio_tracks() if t.get("external")]
         aid = self._chosen_aid()
         mixed = h.cfg.export_audio == "mix" and self.audio_solo is None
         for n, t in enumerate(tracks, 1):
             a = m.addAction(self._audio_label(n, t), lambda i=t.get("id"): self.set_audio_track(i))
             a.setCheckable(True)
             a.setChecked(not mixed and t.get("id") == aid)
+        for t in ext_tracks:
+            a = m.addAction(self._external_audio_label(t), lambda i=t.get("id"): self.set_audio_track(i))
+            a.setCheckable(True)
+            a.setChecked(not mixed and t.get("id") == aid)
+        if tracks or ext_tracks:
+            m.addSeparator()
+        ctx = timer_ctx_of(self.host)
+        if ctx is not None:
+            m.addAction("Load Audio Track…", lambda: QTimer.singleShot(0, ctx, self.load_audio_dialog))
+        else:
+            m.addAction("Load Audio Track…", lambda: QTimer.singleShot(0, self.load_audio_dialog))
+        if tracks or ext_tracks:
+            m.addSeparator()
+            self._add_delay_actions(
+                m,
+                "audio-delay",
+                "Audio Delay",
+                "Audio delay",
+                earlier_text="Earlier (−0.1 s)",
+                later_text="Later (+0.1 s)",
+            )
         if len(tracks) > 1:
             m.addSeparator()
             mix = m.addAction(
@@ -428,12 +600,7 @@ class AudioMixerController:
             h.player.osd("Couldn’t load subtitles")
 
     def shift_subtitles(self, delta: float) -> None:
-        h = self.host
-        if h.idle or not self._sub_tracks():
-            return
-        delay = round(float(h.player.get("sub-delay", 0.0) or 0.0) + delta, 2)
-        h.player.set("sub-delay", delay)
-        h.player.osd(f"Subtitle delay {delay:+.1f} s")
+        self.shift_delay("sub-delay", delta, "Subtitle delay", active=bool(self._sub_tracks()))
 
     def subtitles_menu(self, parent: QWidget | None) -> QMenu:
         h = self.host
@@ -456,11 +623,14 @@ class AudioMixerController:
             m.addAction("Load Subtitle File…", lambda: QTimer.singleShot(0, self.load_subtitles_dialog))
         if tracks:
             m.addSeparator()
-            delay = float(h.player.get("sub-delay", 0.0) or 0.0)
-            m.addAction("Show Earlier (−0.1 s)", lambda: self.shift_subtitles(-0.1))
-            m.addAction("Show Later (+0.1 s)", lambda: self.shift_subtitles(+0.1))
-            reset = m.addAction(f"Reset Delay ({delay:+.1f} s)", lambda: self.shift_subtitles(-delay))
-            reset.setEnabled(abs(delay) > 1e-6)
+            self._add_delay_actions(
+                m,
+                "sub-delay",
+                "Subtitle Delay",
+                "Subtitle delay",
+                earlier_text="Show Earlier (−0.1 s)",
+                later_text="Show Later (+0.1 s)",
+            )
         m.setEnabled(not h.idle)
         return m
 

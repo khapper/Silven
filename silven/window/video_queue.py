@@ -24,8 +24,8 @@ from PySide6.QtWidgets import (
 
 from .. import theme
 from ..media import VIDEO_ONLY_EXTS
-from ..widgets import set_prop
-from .queue_store import VideoQueueStore
+from ..widgets import fmt_time, set_prop
+from .queue_store import VideoQueueStore, _same_path
 
 
 class _BranchItemDelegate(QStyledItemDelegate):
@@ -101,6 +101,7 @@ class _VideoItemDelegate(QStyledItemDelegate):
     ROLE_INDEX = Qt.UserRole + 1
     ROLE_CURRENT = Qt.UserRole + 2
     ROLE_MISSING = Qt.UserRole + 3
+    ROLE_BADGE = Qt.UserRole + 4
 
     def sizeHint(self, option, index) -> QSize:
         return QSize(240, 36)
@@ -136,8 +137,9 @@ class _VideoItemDelegate(QStyledItemDelegate):
         num_rect = QRect(rect.left() + 8, rect.top(), 26, rect.height())
         painter.drawText(num_rect, Qt.AlignCenter, "▶" if is_current else num_str)
 
-        # Метка состояния справа (Now / Missing)
-        tag = "Missing" if is_missing else ("Resume" if is_current else "")
+        # Метка состояния справа (Missing / Now / Resume · время)
+        badge_text = str(index.data(self.ROLE_BADGE) or "")
+        tag = "Missing" if is_missing else (badge_text or ("Resume" if is_current else ""))
         tag_w = 0
         if tag:
             tf = QFont(option.font)
@@ -190,6 +192,9 @@ class VideoQueueDialog(QDialog):
         self.branch_index_map: list[int] = []
         self.selected_branch_id: str | None = None
         self.left_queue: bool = False
+        self.resume_without_reload: bool = False
+        self.resume_position: float = 0.0
+        self.active_items_modified: bool = False
         self._reorder_pending = False
 
         root = QVBoxLayout(self)
@@ -298,7 +303,7 @@ class VideoQueueDialog(QDialog):
         self.item_list.setDragDropMode(QAbstractItemView.InternalMove)
         self.item_list.setDefaultDropAction(Qt.MoveAction)
         self.item_list.model().rowsMoved.connect(self._schedule_reorder)
-        self.item_list.itemDoubleClicked.connect(lambda _item: self._play_selected())
+        self.item_list.itemDoubleClicked.connect(lambda _item: self._activate_row(self.item_list.currentRow()))
         self.item_list.currentRowChanged.connect(lambda _r: self._sync_controls())
         right.addWidget(self.item_list, 1)
 
@@ -306,15 +311,12 @@ class VideoQueueDialog(QDialog):
         right_foot.setSpacing(8)
         self.remove_item_btn = QPushButton("Remove")
         set_prop(self.remove_item_btn, "danger", "true")
-        self.play_sel_btn = QPushButton("Play selected")
-        self.continue_btn = QPushButton("Continue")
+        self.continue_btn = QPushButton("Resume")
         set_prop(self.continue_btn, "primary", "true")
         self.remove_item_btn.clicked.connect(self._remove_item)
-        self.play_sel_btn.clicked.connect(self._play_selected)
-        self.continue_btn.clicked.connect(self._continue_branch)
+        self.continue_btn.clicked.connect(self._primary_action)
         right_foot.addWidget(self.remove_item_btn)
         right_foot.addStretch(1)
-        right_foot.addWidget(self.play_sel_btn)
         right_foot.addWidget(self.continue_btn)
         right.addLayout(right_foot)
 
@@ -365,6 +367,16 @@ class VideoQueueDialog(QDialog):
             self._status_lbl.setText("Standalone playback  ·  no active branch")
             self.leave_btn.setEnabled(False)
 
+    def _row_is_playing(self, branch: dict | None, row: int) -> bool:
+        if branch is None or branch["id"] != self.store.active_id():
+            return False
+        if bool(getattr(self.host, "idle", True)):
+            return False
+        host_cur = getattr(self.host, "current_path", None)
+        if not host_cur or not (0 <= row < len(branch["items"])):
+            return False
+        return _same_path(branch["items"][row], host_cur)
+
     def _on_branch_selected(self, _row: int) -> None:
         self.item_list.clear()
         b = self._current_branch()
@@ -375,6 +387,8 @@ class VideoQueueDialog(QDialog):
         total = len(b["items"])
         self._items_title.setText(f"{b['name']}  ({total})")
         cur_idx = b["current_index"]
+        resume_on = getattr(getattr(self.host, "cfg", None), "video_resume_playback", True)
+        pos = float(b.get("position", 0.0) or 0.0) if resume_on else 0.0
         for i, path in enumerate(b["items"]):
             p = Path(path)
             item = QListWidgetItem(p.name)
@@ -385,6 +399,12 @@ class VideoQueueDialog(QDialog):
             item.setData(_VideoItemDelegate.ROLE_INDEX, str(i + 1))
             item.setData(_VideoItemDelegate.ROLE_CURRENT, i == cur_idx)
             item.setData(_VideoItemDelegate.ROLE_MISSING, not p.is_file())
+            badge = ""
+            if self._row_is_playing(b, i):
+                badge = f"Now · {fmt_time(pos)}" if pos > 0 else "Now"
+            elif i == cur_idx:
+                badge = f"Resume · {fmt_time(pos)}" if pos > 0 else "Resume"
+            item.setData(_VideoItemDelegate.ROLE_BADGE, badge)
             item.setToolTip(path)
             self.item_list.addItem(item)
         if self.item_list.count():
@@ -403,13 +423,23 @@ class VideoQueueDialog(QDialog):
         self.add_files_btn.setEnabled(True)
         self.add_current_btn.setEnabled(can_add_cur)
         self.remove_item_btn.setEnabled(has_branch and row >= 0)
-        self.play_sel_btn.setEnabled(has_branch and row >= 0)
         self.continue_btn.setEnabled(has_items)
-        if has_items:
-            idx = b["current_index"] + 1
-            self.continue_btn.setText(f"Continue #{idx}" if len(b["items"]) > 1 else "Play")
+        if not has_items:
+            self.continue_btn.setText("Resume")
+            return
+        if self._row_is_playing(b, row):
+            self.continue_btn.setText("Back to video")
+            return
+        if 0 <= row < len(b["items"]) and row != b["current_index"]:
+            self.continue_btn.setText(f"Play #{row + 1}")
+            return
+        idx = b["current_index"] + 1
+        resume_on = getattr(getattr(self.host, "cfg", None), "video_resume_playback", True)
+        pos = float(b.get("position", 0.0) or 0.0) if resume_on else 0.0
+        if pos > 0:
+            self.continue_btn.setText(f"Resume #{idx} · {fmt_time(pos)}" if len(b["items"]) > 1 else f"Resume · {fmt_time(pos)}")
         else:
-            self.continue_btn.setText("Continue")
+            self.continue_btn.setText(f"Resume #{idx}" if len(b["items"]) > 1 else "Play")
 
     def _new_branch(self) -> None:
         name, ok = QInputDialog.getText(self, "New branch", "Branch name (e.g. series or collection):")
@@ -454,6 +484,8 @@ class VideoQueueDialog(QDialog):
         if b is None:
             return
         self.store.add_items(b["id"], [cur])
+        if b["id"] == self.store.active_id():
+            self.active_items_modified = True
         self._reload_branches(select_id=b["id"])
         self.item_list.setCurrentRow(self.item_list.count() - 1)
 
@@ -471,6 +503,8 @@ class VideoQueueDialog(QDialog):
         if b is None:
             return
         self.store.add_items(b["id"], paths)
+        if b["id"] == self.store.active_id():
+            self.active_items_modified = True
         self._reload_branches(select_id=b["id"])
 
     def _schedule_reorder(self, *_args) -> None:
@@ -499,6 +533,8 @@ class VideoQueueDialog(QDialog):
         if new_idx is None:
             new_idx = new_paths.index(old_cur_path) if old_cur_path and old_cur_path in new_paths else 0
         self.store.set_items(b["id"], new_paths, current_index=new_idx)
+        if b["id"] == self.store.active_id():
+            self.active_items_modified = True
         if hasattr(self.host, "remap_queue_branch"):
             self.host.remap_queue_branch(b["id"], new_indices)
         self._reload_branches(select_id=b["id"])
@@ -516,6 +552,8 @@ class VideoQueueDialog(QDialog):
         elif cur >= len(items):
             cur = max(0, len(items) - 1)
         self.store.set_items(b["id"], items, current_index=cur)
+        if b["id"] == self.store.active_id():
+            self.active_items_modified = True
         if hasattr(self.host, "remap_queue_branch"):
             new_indices = {i: i - int(i > row) for i in range(len(items) + 1) if i != row}
             self.host.remap_queue_branch(b["id"], new_indices)
@@ -528,7 +566,7 @@ class VideoQueueDialog(QDialog):
                 self.host.leave_video_queue()
             self._reload_branches(select_id=(self._current_branch() or {}).get("id"))
 
-    def _start_branch(self, start_index: int) -> None:
+    def _start_branch(self, start_index: int, *, use_saved_pos: bool = False) -> None:
         b = self._current_branch()
         if b is None or not b["items"]:
             return
@@ -549,15 +587,37 @@ class VideoQueueDialog(QDialog):
         self.branch_index_map = [orig_idx for orig_idx, _ in available]
         self.start_index = resolved_idx
         self.branch_index = branch_idx
+        if self._row_is_playing(b, target_idx):
+            self.resume_without_reload = True
+            self.resume_position = 0.0
+        else:
+            self.resume_without_reload = False
+            resume_on = getattr(getattr(self.host, "cfg", None), "video_resume_playback", True)
+            self.resume_position = (
+                float(b.get("position", 0.0) or 0.0)
+                if (resume_on and use_saved_pos and target_idx == b["current_index"])
+                else 0.0
+            )
         self.accept()
+
+    def _activate_row(self, row: int) -> None:
+        b = self._current_branch()
+        if b is None or row < 0 or row >= len(b["items"]):
+            return
+        self._start_branch(row, use_saved_pos=(row == b["current_index"]))
+
+    def _primary_action(self) -> None:
+        row = self.item_list.currentRow()
+        if row >= 0:
+            self._activate_row(row)
+        else:
+            self._continue_branch()
 
     def _continue_branch(self) -> None:
         b = self._current_branch()
         if b is None:
             return
-        self._start_branch(b["current_index"])
+        self._start_branch(b["current_index"], use_saved_pos=True)
 
     def _play_selected(self) -> None:
-        row = self.item_list.currentRow()
-        if row >= 0:
-            self._start_branch(row)
+        self._activate_row(self.item_list.currentRow())

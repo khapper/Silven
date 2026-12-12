@@ -377,10 +377,7 @@ class MiniPlayerBar(QWidget):
         self.play_btn.setText(theme.icon("play"))
         self.play_btn.setFixedSize(30, 30)
         self.play_btn.setFocusPolicy(Qt.NoFocus)
-        self.play_btn.setStyleSheet(
-            f"QToolButton {{ background: {theme.ACCENT}; border: none; border-radius: 15px; color: #ffffff; }}"
-            f"QToolButton:hover {{ background: {theme.ACCENT_HI}; }}"
-        )
+        self.play_btn.setStyleSheet(theme.playback_button_style(30))
         self.play_btn.clicked.connect(self.play_clicked)
 
         self.next_btn = self._icon_btn("next_file", 11.5, 26)
@@ -482,8 +479,8 @@ class MiniPlayerBar(QWidget):
         self.vol.blockSignals(False)
         self.mute_btn.setText(theme.icon("mute" if muted or vol == 0 else "volume"))
 
-    def set_nav_enabled(self, multi: bool):
-        self.prev_btn.setEnabled(multi)
+    def set_nav_enabled(self, multi: bool, *, has_track=False):
+        self.prev_btn.setEnabled(multi or has_track)
         self.next_btn.setEnabled(multi)
 
     def cancel_scrub(self):

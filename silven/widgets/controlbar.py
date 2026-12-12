@@ -16,7 +16,6 @@ from .common import (
     SIDE_MARGIN,
     ClickLabel,
     RoundMenu,
-    fmt_percent,
     fmt_time,
     set_prop,
 )
@@ -29,6 +28,7 @@ from .sliders import AppleSlider, SeekSlider, SpeedSlider, add_slider
 class ControlBar(QWidget):
     """Панель управления. Только отображает состояние и шлёт сигналы."""
 
+    skip_clicked = Signal(int)
     play_clicked = Signal()
     frame_back_clicked = Signal()
     frame_fwd_clicked = Signal()
@@ -55,6 +55,7 @@ class ControlBar(QWidget):
         self._duration = 0.0
         self._position = 0.0
         self._mini = False
+        self._inline_seek = False
         self._audio_available = self._subs_available = self._file_nav_shown = False
         self._paused = True
         self._show_remaining = True
@@ -72,6 +73,14 @@ class ControlBar(QWidget):
 
         self.frame_back = self._text_btn("‹ Frame", "Back exactly one frame ( , )", self.frame_back_clicked)
         self.play = self._icon_btn("play", "Play / pause (Space)", self.play_clicked, 17)
+        self.skip_back = self._icon_btn("rewind", "Seek back", lambda: self.skip_clicked.emit(-1), 12)
+        self.skip_fwd = self._icon_btn("fast_forward", "Seek forward", lambda: self.skip_clicked.emit(1), 12)
+        for button in (self.skip_back, self.skip_fwd):
+            button.setObjectName("SkipButton")
+            button.setAutoRepeat(True)
+            button.setAutoRepeatDelay(400)
+            button.setAutoRepeatInterval(120)
+        self.play.setFixedSize(40, 40)
         self.play.setObjectName("PlayButton")
         self.frame_fwd = self._text_btn("Frame ›", "Forward exactly one frame ( . )", self.frame_fwd_clicked)
 
@@ -123,11 +132,13 @@ class ControlBar(QWidget):
         # Сетка 3×2: боковые колонки одной ширины, поэтому
         #   ✕ стоит ровно над текущим временем, ⛶ — над оставшимся,
         #   а громкость и инструменты начинаются/заканчиваются вместе с полосой.
-        center = QHBoxLayout()
+        center = self._center = QHBoxLayout()
         center.setSpacing(6)
         center.addWidget(self.prev_file)
         center.addWidget(self.frame_back)
+        center.addWidget(self.skip_back)
         center.addWidget(self.play)
+        center.addWidget(self.skip_fwd)
         center.addWidget(self.frame_fwd)
         center.addWidget(self.next_file)
 
@@ -141,18 +152,20 @@ class ControlBar(QWidget):
         top.addStretch(1)
         for w in (self.audio, self.subs, self.ab, self.speed, self.edit, self.shot):
             top.addWidget(w)
-        self._mini_spacer = QWidget()
-        self._mini_spacer.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self._mini_spacer.hide()
-        top.addWidget(self._mini_spacer)
-
+        self._mini_row = QGridLayout()
+        self._mini_row.setColumnStretch(0, 1)
+        self._mini_row.setColumnStretch(2, 1)
+        self._mini_sound = QHBoxLayout()
+        self._mini_sound.setSpacing(2)
+        self._mini_row.addLayout(self._mini_sound, 0, 0)
         self._track_row = QWidget()
         self._track_layout = QHBoxLayout(self._track_row)
         self._track_layout.setContentsMargins(0, 0, 0, 0)
         self._track_layout.setAlignment(Qt.AlignRight)
         self._track_row.hide()
 
-        self.seek = SeekSlider()
+        self.seek = SeekSlider(precise=True)
+        self.seek.setToolTip("Drag up while seeking for finer control")
         self.seek.sliderPressed.connect(self._on_seek_pressed)
         self.seek.sliderMoved.connect(self._on_seek_moved)
         self.seek.sliderReleased.connect(self._on_seek_released)
@@ -188,35 +201,68 @@ class ControlBar(QWidget):
 
         grid.addWidget(self._track_row, 2, 0, 1, 3)
 
+        self.edit.toggled.connect(lambda: self._update_responsive())
         self.set_speed(1.0)
+        self._update_responsive()
         self._update_time()
 
     def _show_hover_time(self, x: float, seconds: float):
         if x < 0 or self._duration <= 0:
             self.hover_time.hide()
             return
-        self.hover_time.setText(fmt_time(seconds))
+        suffix = f" · {self.seek.factor:.0%}" if self.seek.factor < 1 else ""
+        self.hover_time.setText(fmt_time(seconds, bool(suffix)) + suffix)
         self.hover_time.adjustSize()
         pt = self.seek.mapTo(self, QPoint(int(x), 0))
         w, h = self.hover_time.width(), self.hover_time.height()
         left = min(max(pt.x() - w // 2, 0), self.width() - w)
-        self.hover_time.move(left, pt.y() - h + 2)
+        self.hover_time.move(left, max(0, pt.y() - h + 2))
         self.hover_time.show()
         self.hover_time.raise_()
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(230 if self._mini else 480, 46 if self._mini else 60)
+        return QSize(220 if self._mini else 480, 38 if self._inline_seek else (46 if self._mini else 60))
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self._update_responsive(self.width())
+
+    @property
+    def mini_inline(self) -> bool:
+        return self._inline_seek
+
+    @staticmethod
+    def needs_inline_seek(width: int, height: int) -> bool:
+        return width < 340 or height < 220
+
+    def fit_mini(self, width: int, height: int):
+        if not self._mini:
+            return
+        inline = self.needs_inline_seek(width, height)
+        self._set_inline_seek(inline)
+        self._update_responsive(width)
+
+    def _set_inline_seek(self, inline: bool):
+        if inline == self._inline_seek:
+            return
+        self._inline_seek = inline
+        self.hover_time.hide()
+        if inline:
+            self.grid.removeWidget(self.seek)
+            self._center.addWidget(self.seek, 1)
+        else:
+            self._center.removeWidget(self.seek)
+            self.grid.addWidget(self.seek, 1, 1)
+        for column in (0, 2):
+            self._mini_row.setColumnStretch(column, 0 if inline else 1)
+        self._mini_row.setColumnStretch(1, int(inline))
 
     def _update_responsive(self, w: int | None = None):
         if w is None:
             w = self.width()
 
         extra = int(self._audio_available) + int(self._subs_available)
-        separate_tracks = w < 700 and extra > 0 and not self._mini
+        separate_tracks = w < 810 and extra > 0 and not self._mini
         if separate_tracks != (self._track_layout.count() > 0):
             for index, button in enumerate((self.audio, self.subs)):
                 if separate_tracks:
@@ -227,35 +273,38 @@ class ControlBar(QWidget):
         self.audio.setVisible(self._audio_available and not self._mini)
         self.subs.setVisible(self._subs_available and not self._mini)
         for button in (self.prev_file, self.next_file):
-            button.setVisible(self._file_nav_shown)
+            button.setVisible(self._file_nav_shown and not self._inline_seek and (not self._mini or w >= 390))
         for button in (self.close_btn, self.speed, self.edit, self.shot):
             button.setVisible(not self._mini)
         self.fullscreen.setVisible(True)
-        self.volume.setVisible(self._mini or w >= 640)
-        self.frame_back.setVisible(w >= 620 and not self._mini)
-        self.frame_fwd.setVisible(w >= 620 and not self._mini)
+        self.volume.setVisible(not self._inline_seek and w >= (360 if self._mini else 700))
+        editing = self.edit.isChecked() and not self._mini
+        for button in (self.frame_back, self.frame_fwd):
+            button.setVisible(editing and w >= 620)
+        for button in (self.skip_back, self.skip_fwd):
+            button.setVisible(not self._inline_seek and not editing and w >= (300 if self._mini else 560))
+        for label in (self.time, self.time_right):
+            label.setVisible(not self._mini or (not self._inline_seek and w >= 290))
         if separate_tracks:
             extra = 0
         ab_active = self.ab.property("state") not in (None, "none")
 
         if self._mini:
-            vol_w = 50 if w >= 330 else 40
-            self.volume.setFixedWidth(vol_w)
-            self._mini_spacer.setFixedWidth(vol_w + 2)
-            self._mini_spacer.show()
-            self.grid.setColumnMinimumWidth(0, 36)
-            self.grid.setColumnMinimumWidth(2, 36)
-            self.grid.setHorizontalSpacing(6)
-            self.grid.setVerticalSpacing(2)
-            self.grid.setContentsMargins(12, 5, 12, 5)
+            self.volume.setFixedWidth(min(86, max(44, (w - 290) // 2)))
+            col_w = 36 if not self._inline_seek and w >= 290 else 0
+            h_sp, mx, my = 4, 8, 4
+            self.grid.setColumnMinimumWidth(0, col_w)
+            self.grid.setColumnMinimumWidth(2, col_w)
+            self.grid.setHorizontalSpacing(h_sp)
+            self.grid.setVerticalSpacing(0)
+            self.grid.setContentsMargins(mx, 3, mx, 3 if self._inline_seek else my)
             self.ab.hide()
             return
 
-        self._mini_spacer.hide()
         self.grid.setHorizontalSpacing(8)
         self.grid.setVerticalSpacing(2)
-        compact = w < (660 + extra * 36)
-        very_compact = w < (580 + extra * 36)
+        compact = w < (740 + extra * 36)
+        very_compact = w < (610 + extra * 36)
 
         if compact:
             if self.frame_back.text() != "‹":
@@ -410,9 +459,15 @@ class ControlBar(QWidget):
         self.volume.update()
         self.mute.setText(theme.icon("mute" if muted else "volume"))
 
+    def set_seek_step(self, seconds: float):
+        for button, direction in ((self.skip_back, "Back"), (self.skip_fwd, "Forward")):
+            tip = f"{direction} {seconds:g} s"
+            button.setToolTip(tip)
+            button.setAccessibleName(tip)
+
     def set_speed(self, s: float | None):
         s = s or 1.0
-        self.speed.setText(fmt_percent(s))
+        self.speed.setText(f"{s:g}×" if s % 1 else f"{s:.1f}×")
         set_prop(self.speed, "changed", "true" if abs(s - 1.0) > 1e-6 else "false")
         self.speed_slider.set_value(s)
 
@@ -439,7 +494,7 @@ class ControlBar(QWidget):
         self._file_nav_shown = shown
         for b, name, label, key in ((self.prev_file, prev_name, "Previous", "P"),
                                     (self.next_file, next_name, "Next", "N")):
-            b.setVisible(shown)
+            b.setVisible(shown and not self._inline_seek and (not self._mini or self.width() >= 390))
             b.setEnabled(name is not None)
             b.setToolTip(f"{label}: {name}  ({key})" if name else f"No {label.lower()} file")
 
@@ -460,18 +515,29 @@ class ControlBar(QWidget):
         set_prop(self, "mini", "true" if on else "false")
         self.style().unpolish(self)
         self.style().polish(self)
+        for button in (self.skip_back, self.skip_fwd):
+            button.style().unpolish(button)
+            button.style().polish(button)
         if on:
+            self.seek.setFixedHeight(16)
             self.grid.removeWidget(self.close_btn)
             self.grid.removeWidget(self.fullscreen)
             self.grid.removeItem(self._top)
-            self._top.addWidget(self.fullscreen)
-            self.grid.addLayout(self._top, 0, 0, 1, 3)
+            self._top.removeItem(self._center)
+            for button in (self.mute, self.volume):
+                self._top.removeWidget(button)
+                self._mini_sound.addWidget(button)
+            self._mini_sound.setAlignment(Qt.AlignLeft)
+            self._center.setSpacing(2)
+            self._mini_row.addLayout(self._center, 0, 1)
+            self._mini_row.addWidget(self.fullscreen, 0, 2, Qt.AlignRight)
+            self.grid.addLayout(self._mini_row, 0, 0, 1, 3)
             for b, sz, bw, bh in (
                 (self.mute, 10.0, 24, 22),
                 (self.prev_file, 9.5, 24, 22),
                 (self.next_file, 9.5, 24, 22),
                 (self.fullscreen, 10.0, 24, 22),
-                (self.play, 12.0, 28, 24),
+                (self.play, 12.0, 32, 32),
             ):
                 f = theme.icon_font(sz)
                 if f is not None:
@@ -484,8 +550,16 @@ class ControlBar(QWidget):
             self.seek.pad = 0
             self.seek.update()
         else:
-            self._top.removeWidget(self.fullscreen)
-            self.grid.removeItem(self._top)
+            self._set_inline_seek(False)
+            self.seek.setFixedHeight(26)
+            self.grid.removeItem(self._mini_row)
+            self._mini_row.removeWidget(self.fullscreen)
+            self._mini_row.removeItem(self._center)
+            self._center.setSpacing(6)
+            for i, button in enumerate((self.mute, self.volume)):
+                self._mini_sound.removeWidget(button)
+                self._top.insertWidget(i, button)
+            self._top.insertLayout(3, self._center)
             self.grid.addWidget(self.close_btn, 0, 0, Qt.AlignLeft | Qt.AlignVCenter)
             self.grid.addLayout(self._top, 0, 1)
             self.grid.addWidget(self.fullscreen, 0, 2, Qt.AlignRight | Qt.AlignVCenter)
@@ -503,6 +577,7 @@ class ControlBar(QWidget):
                 b.setMaximumSize(16777215, 16777215)
                 b.style().unpolish(b)
                 b.style().polish(b)
+            self.play.setFixedSize(40, 40)
             self.align_to_glyphs()
         self._update_responsive()
         self._update_time()

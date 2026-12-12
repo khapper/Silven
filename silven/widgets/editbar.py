@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLayout,
     QProgressBar,
     QPushButton,
+    QStackedLayout,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -209,6 +210,7 @@ class Notice(QFrame):
 
     stop = Signal()
     reveal = Signal()
+    active = Signal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -228,20 +230,17 @@ class Notice(QFrame):
             b.setCursor(Qt.PointingHandCursor)
         self.stop_btn.clicked.connect(self.stop)
         self.reveal_btn.clicked.connect(self.reveal)
-        self.close_btn.clicked.connect(self.hide)
+        self.close_btn.clicked.connect(self.dismiss)
         self.close_btn.setToolTip("Dismiss")
 
-        texts = QVBoxLayout()
-        texts.setSpacing(1)
-        texts.addWidget(self.title)
-        texts.addWidget(self.detail)
-        texts.addSpacing(3)
-        texts.addWidget(self.bar)
         h = QHBoxLayout(self)
-        h.setContentsMargins(12, 8, 10, 8)
-        h.setSpacing(12)
-        h.addWidget(self.icon, 0, Qt.AlignVCenter)
-        h.addLayout(texts, 1)
+        h.setContentsMargins(8, 2, 6, 2)
+        h.setSpacing(8)
+        h.addWidget(self.icon)
+        h.addWidget(self.title, 2)
+        h.addWidget(self.detail, 3)
+        self.bar.setFixedWidth(64)
+        h.addWidget(self.bar)
         h.addWidget(self.stop_btn, 0, Qt.AlignVCenter)
         h.addWidget(self.reveal_btn, 0, Qt.AlignVCenter)
         h.addWidget(self.close_btn, 0, Qt.AlignVCenter)
@@ -251,8 +250,11 @@ class Notice(QFrame):
         self._clock = QElapsedTimer()
         self._passes = 1
         self._hide_timer = QTimer(self, singleShot=True)
-        self._hide_timer.timeout.connect(self.hide)
-        self.hide()
+        self._hide_timer.timeout.connect(self.dismiss)
+
+    def dismiss(self):
+        self._hide_timer.stop()
+        self.active.emit(False)
 
     def busy(self, title: str, passes: int = 1, indeterminate: bool = False):
         self._hide_timer.stop()
@@ -267,7 +269,7 @@ class Notice(QFrame):
         self.stop_btn.setVisible(not indeterminate)
         self.reveal_btn.hide()
         self.close_btn.hide()
-        self.show()
+        self.active.emit(True)
 
     def progress(self, f: float):
         f = min(max(f, 0.0), 1.0)
@@ -284,6 +286,7 @@ class Notice(QFrame):
 
     def finish(self, kind: str, title: str, detail: str = "", can_reveal: bool = False,
                auto_hide_ms: int = 0):
+        self._hide_timer.stop()
         self.icon.set_kind(kind)
         self.title.setText(title)
         self.detail.setText(detail)
@@ -293,7 +296,7 @@ class Notice(QFrame):
         self.reveal_btn.setVisible(can_reveal)
         self.close_btn.show()
         set_prop(self, "kind", kind)
-        self.show()
+        self.active.emit(True)
         if auto_hide_ms:
             self._hide_timer.start(auto_hide_ms)
 
@@ -382,7 +385,7 @@ class EditBar(QWidget):
         header.addWidget(self.undo_btn)
         header.addWidget(self.revert_btn)
 
-        # ===== Уведомление о работе (под карточками) ===========================
+        # ===== Уведомление о работе (вместо шапки) ===========================
         self.notice = Notice()
         self.notice.stop.connect(self.cancel_export)
         self.notice.reveal.connect(self.reveal_last)
@@ -396,9 +399,15 @@ class EditBar(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(SIDE_MARGIN, 10, SIDE_MARGIN, 6)
         lay.setSpacing(8)
-        lay.addLayout(header)
+        heading = QWidget()
+        heading.setLayout(header)
+        pages = QStackedLayout()
+        pages.addWidget(heading)
+        pages.addWidget(self.notice)
+        self.notice.setFixedHeight(36)
+        self.notice.active.connect(lambda active: pages.setCurrentIndex(int(active)))
+        lay.addLayout(pages)
         lay.addLayout(cards)
-        lay.addWidget(self.notice)
 
         self.set_trim(None, None, 0)
         self.set_cuts([], False)
@@ -580,4 +589,4 @@ class EditBar(QWidget):
         self.notice.finish("info", title, detail, auto_hide_ms=6000)
 
     def hide_status(self):
-        self.notice.hide()
+        self.notice.dismiss()

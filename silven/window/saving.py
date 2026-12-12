@@ -209,7 +209,9 @@ class SaveController:
         h = self.host
         if h.idle and not allow_idle:
             return
-        ExportDialog(h).exec()
+        dialog = ExportDialog(h)
+        dialog.exec()
+        dialog.deleteLater()
 
     def apply_custom(self, values: dict, fmt: str, audio_mode: str, mute: bool) -> None:
         """Параметры из окна Custom действуют поверх настроек до «Reset to settings»."""

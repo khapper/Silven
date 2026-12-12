@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QWidget
 
 from . import theme
 
-MARQUEE_INTERVAL_MS = 16
+MARQUEE_INTERVAL_MS = 33
 MARQUEE_SPEED_PX_S = 22.0
 MARQUEE_CUR_PAUSE_S = 1.4
 MARQUEE_HOVER_PAUSE_S = 0.45
@@ -29,7 +29,7 @@ def draw_marquee_text(
     pause_s: float,
     align_when_fit: Qt.AlignmentFlag = Qt.AlignLeft,
 ):
-    """Отрисовать строку: статично, если влезает, либо плавной бегущей строкой (60 FPS)."""
+    """Отрисовать строку: статично, если влезает, либо плавной бегущей строкой."""
     rf = QRectF(rect)
     if not text or rf.width() <= 4.0:
         return
@@ -98,7 +98,7 @@ class MarqueeLabel(QWidget):
 
         self._timer = QTimer(self, interval=MARQUEE_INTERVAL_MS)
         self._timer.setTimerType(Qt.PreciseTimer)
-        self._timer.timeout.connect(self.update)
+        self._timer.timeout.connect(self._tick)
         self.setFixedHeight(max(math.ceil(QFontMetricsF(f).height()) + 2, 18))
 
     def text(self) -> str:
@@ -147,8 +147,14 @@ class MarqueeLabel(QWidget):
         self._sync_timer()
         self.update()
 
+    def _tick(self):
+        if self.window().isMinimized() or not self.isVisible():
+            self._timer.stop()
+        elif time.monotonic() - self._t0 >= self._pause_s:
+            self.update()
+
     def _sync_timer(self):
-        if self.isVisible() and self._marquee_enabled and self._has_overflow():
+        if self.isVisible() and not self.window().isMinimized() and self._marquee_enabled and self._has_overflow():
             if not self._timer.isActive():
                 self._timer.start()
         else:
@@ -157,6 +163,9 @@ class MarqueeLabel(QWidget):
     def showEvent(self, e):
         super().showEvent(e)
         self._sync_timer()
+        # При восстановлении Qt может показать дочерний виджет до снятия WindowMinimized.
+        if self.window().isMinimized():
+            QTimer.singleShot(0, self, self._sync_timer)
 
     def hideEvent(self, e):
         super().hideEvent(e)

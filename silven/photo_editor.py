@@ -57,7 +57,30 @@ def _make_tool_icon(kind: str, color: str = theme.TEXT) -> QIcon:
     p.setPen(pen)
     p.setBrush(Qt.NoBrush)
 
-    if kind == "pan":
+    if kind in ("undo", "redo"):
+        if kind == "redo":
+            p.translate(16, 0)
+            p.scale(-1, 1)
+        p.drawLine(2, 6, 6, 2)
+        p.drawLine(2, 6, 6, 10)
+        path = QPainterPath(QPointF(2, 6))
+        path.lineTo(9, 6)
+        path.quadTo(14, 6, 14, 11)
+        path.lineTo(14, 13)
+        p.drawPath(path)
+    elif kind == "crop":
+        p.drawLine(4, 1, 4, 12)
+        p.drawLine(4, 12, 15, 12)
+        p.drawLine(1, 4, 12, 4)
+        p.drawLine(12, 4, 12, 15)
+    elif kind == "close":
+        p.drawLine(3, 3, 13, 13)
+        p.drawLine(3, 13, 13, 3)
+    elif kind == "save":
+        p.drawRoundedRect(QRectF(2, 2, 12, 12), 1.5, 1.5)
+        p.drawRect(QRectF(5, 2, 6, 4))
+        p.drawRect(QRectF(5, 9, 6, 5))
+    elif kind == "pan":
         # Стильная ладошка / рука для панорамирования холста
         path = QPainterPath()
         path.moveTo(4.0, 9.5)
@@ -417,6 +440,7 @@ class _EditorSnapshot:
     active_layer: str
     dirty: bool
     base_dirty: bool = False
+    dirty_before_angle: bool | None = None
     base_pristine_unrotated: QImage | None = None
 
 
@@ -544,6 +568,7 @@ class PhotoEditor:
         self.dirty: bool = False
         self.base_dirty: bool = False
         self._undo: list[_EditorSnapshot] = []
+        self._redo: list[_EditorSnapshot] = []
         # Временный буфер одного мазка кисти (чтобы полупрозрачность не наслаивалась бусами)
         self._stroke_buf: QImage | None = None
         self._stroke_target: str = "base"
@@ -563,6 +588,7 @@ class PhotoEditor:
         self.base_dirty = False
         self._stroke_buf = None
         self._undo.clear()
+        self._redo.clear()
 
     def set_default_brush_for(self, img: QImage) -> None:
         if img.isNull():
@@ -592,13 +618,22 @@ class PhotoEditor:
     def can_undo(self) -> bool:
         return bool(self._undo)
 
+    def can_redo(self):
+        return bool(self._redo)
+
     def push_undo(self, fallback: QImage) -> None:
+        self._redo.clear()
+        self._undo.append(self._snapshot(fallback))
+        self._trim_undo()
+
+    def _snapshot(self, fallback: QImage):
         base_snap = (
             QImage(self.base_image)
             if self.base_image is not None
             else fallback.convertToFormat(QImage.Format_ARGB32_Premultiplied)
         )
-        snap = _EditorSnapshot(
+        return _EditorSnapshot(
+            dirty_before_angle=self._base_dirty_before_angle,
             base_image=base_snap,
             base_pristine=QImage(self.base_pristine) if self.base_pristine is not None else None,
             base_unrotated=QImage(self._base_unrotated) if self._base_unrotated is not None else None,
@@ -613,13 +648,11 @@ class PhotoEditor:
                 else None
             ),
         )
-        self._undo.append(snap)
-        self._trim_undo()
 
     def _undo_bytes(self) -> int:
         seen: set[int] = set()
         total = 0
-        for snap in self._undo:
+        for snap in (*self._undo, *self._redo):
             imgs = (
                 snap.base_image,
                 snap.base_pristine,
@@ -644,19 +677,30 @@ class PhotoEditor:
             self._undo.pop(0)
 
     def undo(self) -> bool:
-        if not self._undo:
+        return self._travel(self._undo, self._redo)
+
+    def redo(self):
+        return self._travel(self._redo, self._undo)
+
+    def _travel(self, source, destination):
+        if not source:
             return False
-        snap = self._undo.pop()
+        snap = source.pop()
+        destination.append(self._snapshot(snap.base_image))
+        while len(destination) > self.MIN_UNDO and self._undo_bytes() > self.MAX_UNDO_BYTES:
+            destination.pop(0)
         self.base_image = snap.base_image
         self.base_pristine = snap.base_pristine
         self._base_unrotated = snap.base_unrotated
         self._base_pristine_unrotated = snap.base_pristine_unrotated
-        self._base_dirty_before_angle = None
+        self._base_dirty_before_angle = snap.dirty_before_angle
         self.base_angle = snap.base_angle
         self.overlay = snap.overlay
         self.active_layer = snap.active_layer if (snap.overlay is not None or snap.active_layer == "base") else "base"
         if self.overlay is None and self.tool == "move":
             self.tool = "view"
+        elif self.open and self.active_layer == "overlay" and self.tool == "view":
+            self.tool = "move"
         self.dirty = snap.dirty
         self.base_dirty = snap.base_dirty
         self._stroke_buf = None
@@ -1212,6 +1256,10 @@ class PhotoEditBar(QFrame):
     add_layer_clicked = Signal()
     remove_layer_clicked = Signal()
     undo_clicked = Signal()
+    redo_clicked = Signal()
+    copy_clicked = Signal()
+    cut_clicked = Signal()
+    contiguous_changed = Signal(bool)
     save_clicked = Signal()
     close_clicked = Signal()
     layout_changed = Signal()
@@ -1222,7 +1270,7 @@ class PhotoEditBar(QFrame):
         self.setAttribute(Qt.WA_StyledBackground)
         self._color_mode = False
         self._rows = QBoxLayout(QBoxLayout.LeftToRight, self)
-        self._rows.setContentsMargins(10, 5, 10, 5)
+        self._rows.setContentsMargins(8, 5, 8, 5)
         self._rows.setSpacing(7)
         self._tools = QHBoxLayout()
         self._details = QBoxLayout(QBoxLayout.LeftToRight)
@@ -1293,13 +1341,14 @@ class PhotoEditBar(QFrame):
 
         lay = self._tools
         self.pan_btn = icon_btn("pan", "Pan / view mode (Esc)", checkable=True, vector=True)
-        self.move_btn = icon_btn("move", "Move or resize Layer 2", checkable=True, vector=True)
+        self.move_btn = icon_btn("move", "Move object • Drag a corner to resize • Drag just outside to rotate", checkable=True, vector=True)
         sep()
         self.brush_btn = icon_btn("brush", "Brush tool (D)", checkable=True, vector=True)
         self.swatch_btn = _ColorSwatchButton(self)
         self.swatch_btn.clicked.connect(self._toggle_palette)
         lay.addWidget(self.swatch_btn)
         self.eyedropper_btn = icon_btn("eyedropper", "Eyedropper: pick color (I)", checkable=True, vector=True)
+        self.eyedropper_btn.clicked.connect(lambda: self.tool_selected.emit("eyedropper"))
         sep()
         self.region_buttons = {}
 
@@ -1308,9 +1357,30 @@ class PhotoEditBar(QFrame):
             button.clicked.connect(lambda: self.tool_selected.emit(name))
             self.region_buttons[name] = button
 
-        region_btn("lasso", "Lasso — trace a loop, then drag inside to move")
-        region_btn("magnetic_lasso", "Magnetic lasso — trace near an edge to snap to it")
-        self.crop_btn = icon_btn("crop", "Crop active layer or canvas (C)", checkable=True)
+        def label_btn(text, tip):
+            button = badge_btn(text, tip)
+            button.setObjectName("PhotoEditLabel")
+            button.setAccessibleName(tip)
+            return button
+
+        self.select_btn = label_btn("Select", "Selection tools")
+        self.select_btn.setCheckable(False)
+        self.select_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.select_btn.setIcon(_make_tool_icon("lasso"))
+        self.select_btn.setIconSize(QSize(14, 14))
+        self.selection_names = {
+            "rectangle": "Rectangle", "ellipse": "Ellipse", "lasso": "Lasso",
+            "polygon": "Polygon", "magnetic_lasso": "Magnetic",
+        }
+        self.select_btn.clicked.connect(self._selection_menu)
+        # Сохраняем действия для вызова с клавиатуры и из меню.
+        from PySide6.QtGui import QAction
+        for key, title in self.selection_names.items():
+            action = QAction(title, self)
+            action.setCheckable(True)
+            action.triggered.connect(lambda checked=False, name=key: self.tool_selected.emit(name))
+            self.region_buttons[key] = action
+        self.crop_btn = icon_btn("crop", "Crop active layer or canvas (C)", checkable=True, vector=True)
 
         self.palette_popup = BrushPalettePopup(self)
         self.palette_popup.color_picked.connect(self._on_palette_color)
@@ -1320,12 +1390,10 @@ class PhotoEditBar(QFrame):
         self.pan_btn.clicked.connect(lambda: self.tool_selected.emit("view"))
         self.move_btn.clicked.connect(lambda: self.tool_selected.emit("move"))
         self.brush_btn.clicked.connect(lambda: self.tool_selected.emit("brush"))
-        self.eyedropper_btn.clicked.connect(lambda: self.tool_selected.emit("eyedropper"))
         self.crop_btn.clicked.connect(lambda: self.tool_selected.emit("crop"))
-        sep()
 
-        self.base_layer_btn = badge_btn("1", "Target Base layer (Layer 1)")
-        self.top_layer_btn = badge_btn("2", "Target overlaid image (Layer 2)")
+        self.base_layer_btn = label_btn("Base", "Edit the background")
+        self.top_layer_btn = label_btn("Object", "Edit the inserted object")
         self.base_layer_btn.clicked.connect(lambda: self.layer_selected.emit("base"))
         self.top_layer_btn.clicked.connect(lambda: self.layer_selected.emit("overlay"))
 
@@ -1336,6 +1404,11 @@ class PhotoEditBar(QFrame):
         self.restore_btn.clicked.connect(lambda: self.tool_selected.emit("restore"))
         region_btn("magic_erase", "Magic eraser — click a color, then apply (Enter)")
         region_btn("heal", "Healing brush — paint over a blemish to fill it")
+        self.connected_btn = label_btn("Local", "Erase matching pixels touching the clicked area")
+        self.connected_btn.setChecked(True)
+        self.connected_btn.setFixedWidth(max(self.connected_btn.sizeHint().width(), 64))
+        self.connected_btn.toggled.connect(self._change_scope)
+        self._change_scope(True)
         self._options_divider = divider()
         lay.addWidget(self._options_divider)
         self.dial = AngleDial(self)
@@ -1350,7 +1423,7 @@ class PhotoEditBar(QFrame):
         self.size_slider = QSlider(Qt.Horizontal)
         self.size_slider.setRange(1, 180)
         self.size_slider.setValue(24)
-        self.size_slider.setFixedWidth(68)
+        self.size_slider.setFixedWidth(60)
         self.size_slider.setFocusPolicy(Qt.NoFocus)
         self.size_slider.setToolTip("Brush / eraser width in px ([ / ])")
         self.size_lbl = QLabel("24 px", objectName="PhotoCounter")
@@ -1362,6 +1435,12 @@ class PhotoEditBar(QFrame):
 
         lay = self._actions
         self._apply_preview = icon_btn("confirm", "Apply color erase (Enter)", vector=True)
+        self.copy_btn = label_btn("Copy", "Copy selection (Ctrl+C)")
+        self.cut_btn = label_btn("Cut", "Cut selection (Ctrl+X)")
+        self.copy_btn.setCheckable(False)
+        self.cut_btn.setCheckable(False)
+        self.copy_btn.clicked.connect(self.copy_clicked)
+        self.cut_btn.clicked.connect(self.cut_clicked)
         self._delete_selection = icon_btn("delete_selection", "Erase selected pixels (Delete)", vector=True)
         self._erase_outside = icon_btn("erase_outside", "Erase everything outside selection (Shift+Delete)", vector=True)
         self._deselect = icon_btn("deselect", "Cancel preview or clear selection (Esc)", vector=True)
@@ -1372,9 +1451,12 @@ class PhotoEditBar(QFrame):
         self.add_btn = icon_btn("add", "Overlay another image on top")
         self.del_layer_btn = icon_btn("trash", "Remove Layer 2", vector=True)
         sep()
-        self.undo_btn = icon_btn("undo", "Undo (Ctrl+Z)")
-        self.save_btn = icon_btn("save", "Save composite copy (Ctrl+S)")
-        self.close_btn = icon_btn("close", "Hide edit bar")
+        self.undo_btn = icon_btn("undo", "Undo (Ctrl+Z)", vector=True)
+        self.redo_btn = icon_btn("redo", "Redo (Ctrl+Y)", vector=True)
+        self.redo_btn.setCheckable(False)
+        self.redo_btn.clicked.connect(self.redo_clicked)
+        self.save_btn = icon_btn("save", "Save composite copy (Ctrl+S)", vector=True)
+        self.close_btn = icon_btn("close", "Hide edit bar", vector=True)
 
         self.add_btn.clicked.connect(self.add_layer_clicked)
         self.del_layer_btn.clicked.connect(self.remove_layer_clicked)
@@ -1383,8 +1465,12 @@ class PhotoEditBar(QFrame):
         self.close_btn.clicked.connect(self.close_clicked)
 
     def measure_for_width(self, available_width: int) -> QSize:
-        for group in (self._adjustments, self._actions, self._details, self._tools, self._rows):
-            group.invalidate()
+        compact = available_width < 450 and not self.swatch_btn.isHidden()
+        style = Qt.ToolButtonIconOnly if compact else Qt.ToolButtonTextBesideIcon
+        if self.select_btn.toolButtonStyle() != style:
+            self.select_btn.setToolButtonStyle(style)
+        # LayoutRequest сам обновляет размеры. invalidate() здесь запускает новый
+        # LayoutRequest через layout_changed даже при неподвижной панели.
         margins = self._rows.contentsMargins()
         frame = self.contentsMargins()
         inner_width = available_width - margins.left() - margins.right() - frame.left() - frame.right()
@@ -1399,8 +1485,7 @@ class PhotoEditBar(QFrame):
         self._details.setDirection(QBoxLayout.TopToBottom if wrap_actions else QBoxLayout.LeftToRight)
         self._tool_divider.setVisible(not wrap_tools)
         self._action_divider.setVisible(not wrap_actions)
-        for group in (self._adjustments, self._actions, self._details, self._tools, self._rows):
-            group.activate()
+        self._rows.activate()
         return self.sizeHint()
 
     def event(self, e) -> bool:
@@ -1408,6 +1493,15 @@ class PhotoEditBar(QFrame):
         if e.type() == QEvent.LayoutRequest and self.isVisible():
             self.layout_changed.emit()
         return handled
+
+    def _selection_menu(self):
+        menu = self.window()._photo_menu(parent=self)
+        for key in self.selection_names:
+            menu.addAction(self.region_buttons[key])
+        pos = self.select_btn.mapToGlobal(self.select_btn.rect().topLeft())
+        pos.setY(pos.y() - menu.sizeHint().height() - 6)
+        menu.exec(pos)
+        menu.deleteLater()
 
     def _toggle_palette(self) -> None:
         if self.palette_popup.isVisible():
@@ -1422,9 +1516,17 @@ class PhotoEditBar(QFrame):
         self.brush_color_changed.emit(color)
         self.tool_selected.emit("brush")
 
+    def _change_scope(self, local: bool):
+        self.connected_btn.setText("Local" if local else "All")
+        tip = ("Erase only the connected area. Click to match the entire layer."
+               if local else "Erase matching colors across the layer. Click to limit to one area.")
+        self.connected_btn.setToolTip(tip)
+        self.connected_btn.setAccessibleName(tip)
+        self.contiguous_changed.emit(local)
+
     def _on_size(self, val: int) -> None:
         if self._color_mode:
-            self.size_lbl.setText(f"Tolerance {val}")
+            self.size_lbl.setText(f"Tol. {val}")
             self.tolerance_changed.emit(val)
             return
         self.size_lbl.setText(f"{val} px")
@@ -1456,6 +1558,25 @@ class PhotoEditBar(QFrame):
         for name, button in self.region_buttons.items():
             button.setChecked(editor.tool == name)
             button.setEnabled(has_image)
+        self.select_btn.setText(self.selection_names.get(editor.tool, "Select"))
+        self.select_btn.setToolTip("Choose rectangle, ellipse, free, polygonal or magnetic lasso")
+        self.swatch_btn.setVisible(editor.tool in ("brush", "eyedropper"))
+        self.eyedropper_btn.setVisible(editor.tool in ("brush", "eyedropper"))
+        self.add_btn.setVisible(not has_selection)
+        self.select_btn.setEnabled(has_image)
+        self.copy_btn.setVisible(has_selection)
+        self.cut_btn.setVisible(has_selection)
+        self.base_layer_btn.setVisible(has_overlay)
+        self.top_layer_btn.setVisible(has_overlay)
+        self.move_btn.setVisible(has_overlay)
+        self.del_layer_btn.setVisible(has_overlay and not has_selection)
+        self.connected_btn.setVisible(editor.tool == "magic_erase")
+        # Резервируем место, чтобы ползунок не смещался при пересчёте превью.
+        for button in (self._apply_preview, self._deselect):
+            policy = button.sizePolicy()
+            if policy.retainSizeWhenHidden() != (editor.tool == "magic_erase"):
+                policy.setRetainSizeWhenHidden(editor.tool == "magic_erase")
+                button.setSizePolicy(policy)
         self._apply_preview.setVisible(has_preview)
         self._delete_selection.setVisible(has_selection)
         self._erase_outside.setVisible(has_selection)
@@ -1483,19 +1604,19 @@ class PhotoEditBar(QFrame):
         self.size_slider.setVisible(sizing)
         self.size_lbl.setVisible(sizing)
         if self._color_mode:
-            self.size_lbl.setFixedWidth(self.size_lbl.fontMetrics().horizontalAdvance("Tolerance 100") + 4)
+            self.size_lbl.setFixedWidth(self.size_lbl.fontMetrics().horizontalAdvance("Tol. 100") + 4)
         else:
             self.size_lbl.setFixedWidth(40)
         self.size_slider.blockSignals(True)
-        self.size_slider.setTracking(not self._color_mode)
         minimum, maximum = (0, 100) if self._color_mode else (1, 180)
         self.size_slider.setRange(minimum, maximum)
         self.size_slider.setValue(tolerance if self._color_mode else editor.brush_size)
         self.size_slider.blockSignals(False)
-        self.size_slider.setToolTip("Color tolerance" if self._color_mode else "Brush / eraser width in px ([ / ])")
-        self.size_lbl.setText(f"Tolerance {tolerance}" if self._color_mode else f"{editor.brush_size} px")
+        self.size_slider.setToolTip("Tolerance: 0 matches exactly, 100 matches every color" if self._color_mode else "Brush / eraser width in px ([ / ])")
+        self.size_lbl.setText(f"Tol. {tolerance}" if self._color_mode else f"{editor.brush_size} px")
 
         self.add_btn.setEnabled(has_image)
         self.del_layer_btn.setEnabled(has_overlay)
         self.undo_btn.setEnabled(editor.can_undo())
+        self.redo_btn.setEnabled(editor.can_redo())
         self.save_btn.setEnabled(has_image and (editor.dirty or has_overlay))

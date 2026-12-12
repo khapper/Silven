@@ -285,7 +285,7 @@ class MediaControls(QObject):
         token = controls.add_button_pressed(pressed)
         self._hwnd, self._controls, self._binding, self._token = hwnd, controls, binding, token
 
-    def publish(self, track, title="", artist="", album="", *, paused=True, can_skip=False, cover=None):
+    def publish(self, track, title="", artist="", album="", *, paused=True, can_skip=False, can_prev=None, cover=None):
         controls = self._controls
         if controls is None:
             return
@@ -312,11 +312,13 @@ class MediaControls(QObject):
             updater.update()
             self._metadata = metadata
         first_update = self._playback is None
-        if self._playback != (paused, can_skip):
+        can_prev = can_skip if can_prev is None else can_prev
+        if self._playback != (paused, can_skip, can_prev):
             controls.is_play_enabled = controls.is_pause_enabled = True
-            controls.is_next_enabled = controls.is_previous_enabled = can_skip
+            controls.is_next_enabled = can_skip
+            controls.is_previous_enabled = can_prev
             controls.playback_status = self._status.PAUSED if paused else self._status.PLAYING
-            self._playback = (paused, can_skip)
+            self._playback = (paused, can_skip, can_prev)
         if first_update:
             controls.is_enabled = True
         if art_changed and cover_key[1] is not None:
@@ -385,7 +387,9 @@ class MediaControls(QObject):
     @Slot(object, str)
     def _dispatch(self, binding, command):
         if binding is self._binding and self._metadata is not None:
-            if command in ("next", "previous") and not self._playback[1]:
+            if command == "next" and not self._playback[1]:
+                return
+            if command == "previous" and not self._playback[2]:
                 return
             self.command.emit(command)
 
