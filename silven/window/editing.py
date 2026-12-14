@@ -176,11 +176,15 @@ class EditController:
         else:
             h._stop_edit_anim()
             self.edit.setVisible(show)
+            def _after_non_anim():
+                h._fit_min_height()
+                h._sync_locked_aspect()
+
             ctx = timer_ctx_of(self.host)
             if ctx is not None:
-                QTimer.singleShot(0, ctx, h._fit_min_height)
+                QTimer.singleShot(0, ctx, _after_non_anim)
             else:
-                QTimer.singleShot(0, h._fit_min_height)
+                QTimer.singleShot(0, _after_non_anim)
             if h.isFullScreen():
                 if h._hud_shown():
                     h._show_bar_temporarily()
@@ -254,6 +258,7 @@ class EditController:
         self._edit.setGraphicsEffect(None)
         self._edit_effect = None
         self._layout_edit()
+        self.host._sync_locked_aspect()
         self.host._overlay_timer.start()
 
     def _show_edit(self) -> None:

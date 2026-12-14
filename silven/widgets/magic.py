@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import math
 import random
+from typing import Callable
 
-from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QElapsedTimer, QEvent, QObject, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 
 TAU = math.tau
@@ -341,7 +342,7 @@ def render(f: _Figure, R: float, color: QColor, ratio: float) -> QPixmap:
 # --------------------------------------------------------------------------
 # Фон стартового экрана
 # --------------------------------------------------------------------------
-class MagicBackdrop:
+class MagicBackdrop(QObject):
     """Несколько кругов: большой бледный за содержимым и пара ярче по краям.
     owner — виджет, которому нужно перерисовываться (вращение)."""
 
@@ -355,26 +356,77 @@ class MagicBackdrop:
         (0.88, 0.88, 0.12, 0.32, -3.4),
     ]
 
-    def __init__(self, owner, seed: int | None = None):
+    def __init__(
+        self,
+        owner,
+        seed: int | None = None,
+        animations: Callable[[], bool] | None = None,
+    ):
+        super().__init__(owner)
         self.owner = owner
         self.seed = random.randrange(1 << 30) if seed is None else seed
+        self._animations = animations
+        self._want_running = False
+        self._watched_win = None
         self._cache: tuple | None = None   # (ratio, цвет) -> картинки
         self._pixmaps: list[QPixmap] = []
         self._clock = QElapsedTimer()
         self._clock.start()
         self._timer = QTimer(owner, interval=33, timerType=Qt.CoarseTimer)  # ~30 к/с
         self._timer.timeout.connect(self._tick)
+        owner.installEventFilter(self)
+
+    def _attach_window(self) -> None:
+        win = self.owner.window() if hasattr(self.owner, "window") else None
+        if win is not None and win is not self.owner and win is not self._watched_win:
+            if self._watched_win is not None:
+                try:
+                    self._watched_win.removeEventFilter(self)
+                except RuntimeError:
+                    pass
+            self._watched_win = win
+            win.installEventFilter(self)
+
+    def _animations_enabled(self) -> bool:
+        return True if self._animations is None else bool(self._animations())
+
+    def _can_animate(self) -> bool:
+        if not self._animations_enabled() or not self.owner.isVisible():
+            return False
+        win = self.owner.window() if hasattr(self.owner, "window") else None
+        if win is not None and (not win.isVisible() or win.isMinimized()):
+            return False
+        return True
+
+    def sync(self) -> None:
+        if self._want_running and self._can_animate():
+            if not self._timer.isActive():
+                self._timer.start()
+        elif self._timer.isActive():
+            self._timer.stop()
 
     def start(self):
-        self._timer.start()
+        self._want_running = True
+        self._attach_window()
+        self.sync()
 
     def stop(self):
+        self._want_running = False
         self._timer.stop()
 
+    def eventFilter(self, obj, event):
+        t = event.type()
+        if t in (QEvent.Show, QEvent.Hide, QEvent.WindowStateChange):
+            if obj is self.owner and t == QEvent.Show:
+                self._attach_window()
+            self.sync()
+        return False
+
     def _tick(self):
-        win = self.owner.window()
-        if self.owner.isVisible() and (win is None or not win.isMinimized()):
+        if self._can_animate():
             self.owner.update()
+        else:
+            self._timer.stop()
 
     def _ensure(self, w: int, h: int, ratio: float, color: QColor):
         key = (round(ratio * 100), color.rgba())
@@ -392,7 +444,7 @@ class MagicBackdrop:
         if w < 10 or h < 10:
             return
         self._ensure(w, h, ratio, color)
-        t = self._clock.elapsed() / 1000
+        t = (self._clock.elapsed() / 1000) if self._animations_enabled() else 0.0
         scale = min(w, h) / self.BASE_SIZE
         p.save()
         p.setRenderHint(QPainter.SmoothPixmapTransform)

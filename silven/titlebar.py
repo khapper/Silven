@@ -183,6 +183,95 @@ def refresh_window_frame(window: QWidget, frameless: bool) -> None:
         pass
 
 
+def set_dwm_transitions_disabled(window: QWidget, disabled: bool) -> None:
+    """Временно отключить или вернуть DWM-анимации переходов (DWMWA_TRANSITIONS_FORCEDISABLED)."""
+    if sys.platform != "win32" or QApplication.platformName() != "windows":
+        return
+    if not window.testAttribute(Qt.WA_WState_Created):
+        return
+    try:
+        hwnd = int(window.winId())
+        if not hwnd:
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        val = ctypes.c_int(1 if disabled else 0)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            wintypes.HWND(hwnd), 3, ctypes.byref(val), ctypes.sizeof(val),
+        )
+    except Exception:
+        pass
+
+
+def set_win32_normal_rect(window: QWidget, target: QRect) -> None:
+    """Обновить rcNormalPosition перед showNormal(), чтобы не было кадра по старому normalGeometry."""
+    if sys.platform != "win32" or QApplication.platformName() != "windows":
+        return
+    if not window.testAttribute(Qt.WA_WState_Created):
+        return
+    try:
+        hwnd = int(window.winId())
+        if not hwnd:
+            return
+    except Exception:
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    class _WINDOWPLACEMENT(ctypes.Structure):
+        _fields_ = [
+            ("length", wintypes.UINT),
+            ("flags", wintypes.UINT),
+            ("showCmd", wintypes.UINT),
+            ("ptMinPosition", wintypes.POINT),
+            ("ptMaxPosition", wintypes.POINT),
+            ("rcNormalPosition", wintypes.RECT),
+        ]
+
+    try:
+        user32 = ctypes.windll.user32
+        hwnd_w = wintypes.HWND(hwnd)
+        wp = _WINDOWPLACEMENT()
+        wp.length = ctypes.sizeof(_WINDOWPLACEMENT)
+        if not user32.GetWindowPlacement(hwnd_w, ctypes.byref(wp)):
+            return
+        scr = QApplication.screenAt(target.center()) or window.screen() or QApplication.primaryScreen()
+        if scr is None:
+            return
+        scr_geo = scr.geometry()
+        mon = user32.MonitorFromWindow(hwnd_w, 2)  # MONITOR_DEFAULTTONEAREST
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        if mon and user32.GetMonitorInfoW(mon, ctypes.byref(mi)):
+            mw = max(1, mi.rcMonitor.right - mi.rcMonitor.left)
+            mh = max(1, mi.rcMonitor.bottom - mi.rcMonitor.top)
+            sx = mw / max(1, scr_geo.width())
+            sy = mh / max(1, scr_geo.height())
+            left = mi.rcMonitor.left + round((target.x() - scr_geo.x()) * sx) - (mi.rcWork.left - mi.rcMonitor.left)
+            top = mi.rcMonitor.top + round((target.y() - scr_geo.y()) * sy) - (mi.rcWork.top - mi.rcMonitor.top)
+            right = left + max(1, round(target.width() * sx))
+            bottom = top + max(1, round(target.height() * sy))
+        else:
+            dpr = max(float(scr.devicePixelRatio() or 1.0), 1.0)
+            left = round(target.x() * dpr)
+            top = round(target.y() * dpr)
+            right = left + max(1, round(target.width() * dpr))
+            bottom = top + max(1, round(target.height() * dpr))
+        wp.rcNormalPosition = wintypes.RECT(left, top, right, bottom)
+        user32.SetWindowPlacement(hwnd_w, ctypes.byref(wp))
+    except Exception:
+        pass
+
+
 def handle_frameless_nc_message(msg, *, allow_maximized_adjust: bool = True) -> tuple[bool, int] | None:
     """Обработать неклиентские сообщения Win32, чтобы при переключении окон не вылезали рамка и ─ □ ×."""
     m = msg.message
@@ -593,6 +682,257 @@ def fit_window_to_content(
     return screen
 
 
+def calc_aspect_window_size(
+    width: int,
+    height: int,
+    aspect: float,
+    *,
+    min_w: int,
+    min_h: int,
+    max_w: int,
+    max_h: int,
+    extra_w: int = 0,
+    extra_h: int = 0,
+    by_height: bool = False,
+    extra_h_for_width: Callable[[int], int] | None = None,
+) -> tuple[int, int]:
+    """Подогнать размер окна под aspect области медиа с учётом рамок и панелей."""
+    asp = aspect if aspect and aspect > 0.05 else 16.0 / 9.0
+    max_w = max(min_w, max_w)
+    max_h = max(min_h, max_h)
+
+    def _eh(win_w: int) -> int:
+        if extra_h_for_width is not None:
+            return extra_h_for_width(max(win_w - extra_w, 1))
+        return extra_h
+
+    if by_height:
+        h = max(min_h, min(max_h, round(height)))
+        w = max(min_w, min(max_w, round(max(h - _eh(round(width)), 1) * asp) + extra_w))
+        for _ in range(3 if extra_h_for_width is not None else 1):
+            eh = _eh(w)
+            w_next = max(min_w, min(max_w, round(max(h - eh, 1) * asp) + extra_w))
+            if w_next == w:
+                break
+            w = w_next
+        eh = _eh(w)
+        if w != round(max(h - eh, 1) * asp) + extra_w:
+            h = max(min_h, min(max_h, max(eh + 1, round(max(w - extra_w, 1) / asp) + eh)))
+    else:
+        w = max(min_w, min(max_w, round(width)))
+        eh = _eh(w)
+        h_raw = round(max(w - extra_w, 1) / asp) + eh
+        h = max(min_h, min(max_h, max(eh + 1, h_raw)))
+        if h != h_raw:
+            for _ in range(3 if extra_h_for_width is not None else 1):
+                w_next = max(min_w, min(max_w, round(max(h - _eh(w), 1) * asp) + extra_w))
+                eh_next = _eh(w_next)
+                h_next = max(min_h, min(max_h, max(eh_next + 1, round(max(w_next - extra_w, 1) / asp) + eh_next)))
+                if (w_next, h_next) == (w, h):
+                    break
+                w, h = w_next, h_next
+    return w, h
+
+
+def snap_aspect_sizing_rect(
+    rect: tuple[int, int, int, int],
+    edge: int,
+    aspect: float,
+    *,
+    min_w: int,
+    min_h: int,
+    max_w: int,
+    max_h: int,
+    extra_w: int = 0,
+    extra_h: int = 0,
+    extra_h_for_width: Callable[[int], int] | None = None,
+) -> tuple[int, int, int, int]:
+    """Удержать пропорции медиа при перетаскивании края или угла окна (WM_SIZING)."""
+    left, top, right, bottom = rect
+    by_height = edge in (3, 6)  # WMSZ_TOP / WMSZ_BOTTOM
+    w, h = calc_aspect_window_size(
+        right - left,
+        bottom - top,
+        aspect,
+        min_w=min_w,
+        min_h=min_h,
+        max_w=max_w,
+        max_h=max_h,
+        extra_w=extra_w,
+        extra_h=extra_h,
+        by_height=by_height,
+        extra_h_for_width=extra_h_for_width,
+    )
+    if edge in (1, 4, 7):
+        left = right - w
+    else:
+        right = left + w
+    if edge in (3, 4, 5):
+        top = bottom - h
+    else:
+        bottom = top + h
+    return left, top, right, bottom
+
+
+def _window_nc_overhead(hwnd, window: QWidget, dpr: float) -> tuple[int, int]:
+    """Толщина неклиентской рамки окна в физических пикселях (работает во всех режимах рамки)."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    wr = wintypes.RECT()
+    cr = wintypes.RECT()
+    if user32.GetWindowRect(hwnd, ctypes.byref(wr)) and user32.GetClientRect(hwnd, ctypes.byref(cr)):
+        return (
+            max(0, (wr.right - wr.left) - (cr.right - cr.left)),
+            max(0, (wr.bottom - wr.top) - (cr.bottom - cr.top)),
+        )
+    fg = window.frameGeometry()
+    return (
+        max(0, round((fg.width() - window.width()) * dpr)),
+        max(0, round((fg.height() - window.height()) * dpr)),
+    )
+
+
+def _monitor_work_size_px(hwnd, window: QWidget, dpr: float) -> tuple[int, int]:
+    """Размер рабочей области монитора в физических пикселях."""
+    import ctypes
+    from ctypes import wintypes
+
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    user32 = ctypes.windll.user32
+    mon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+    if mon:
+        mi = _MONITORINFO(cbSize=ctypes.sizeof(_MONITORINFO))
+        if user32.GetMonitorInfoW(mon, ctypes.byref(mi)):
+            return (
+                max(1, mi.rcWork.right - mi.rcWork.left),
+                max(1, mi.rcWork.bottom - mi.rcWork.top),
+            )
+    scr = window.screen()
+    if scr is not None:
+        avail = scr.availableGeometry()
+        return max(1, round(avail.width() * dpr)), max(1, round(avail.height() * dpr))
+    return 16777215, 16777215
+
+
+def apply_media_aspect_sizing_msg(
+    window: QWidget,
+    message: int,
+    aspect: float | None,
+    *,
+    chrome_h: int = 0,
+    chrome_h_for_width: Callable[[int], int] | None = None,
+) -> bool:
+    """Поджать прямоугольник WM_SIZING под пропорции медиа. Возвращает True, если обработано."""
+    if sys.platform != "win32" or not aspect or aspect <= 0.05:
+        return False
+    if window.isFullScreen() or window.isMaximized() or getattr(window, "video_mini_active", False):
+        return False
+
+    import ctypes
+    from ctypes import wintypes
+
+    msg = wintypes.MSG.from_address(int(message))
+    if msg.message != _WM_SIZING or not msg.lParam:
+        return False
+
+    hwnd = wintypes.HWND(msg.hWnd)
+    user32 = ctypes.windll.user32
+    get_dpi = getattr(user32, "GetDpiForWindow", None)
+    win_dpi = int(get_dpi(hwnd)) if get_dpi is not None else 0
+    dpr = (win_dpi / 96.0) if win_dpi > 0 else max(float(window.devicePixelRatioF()), 1.0)
+
+    nc_w, nc_h = _window_nc_overhead(hwnd, window, dpr)
+    scr_w, scr_h = _monitor_work_size_px(hwnd, window, dpr)
+    chrome_px = max(0, round(chrome_h * dpr))
+    min_w = nc_w + round(window.minimumWidth() * dpr)
+    min_h = nc_h + round(window.minimumHeight() * dpr)
+    if chrome_h_for_width is None:
+        min_h = max(min_h, nc_h + chrome_px + 1)
+    max_w = max(min_w, min(round(window.maximumWidth() * dpr), scr_w))
+    max_h = max(min_h, min(round(window.maximumHeight() * dpr), scr_h))
+
+    extra_h_fn = None
+    if chrome_h_for_width is not None:
+        def extra_h_fn(client_w_px: int) -> int:
+            return nc_h + max(0, round(chrome_h_for_width(max(1, round(client_w_px / dpr))) * dpr))
+
+    rect = wintypes.RECT.from_address(int(msg.lParam))
+    nl, nt, nr, nb = snap_aspect_sizing_rect(
+        (rect.left, rect.top, rect.right, rect.bottom),
+        int(msg.wParam),
+        aspect,
+        min_w=min_w,
+        min_h=min_h,
+        max_w=max_w,
+        max_h=max_h,
+        extra_w=nc_w,
+        extra_h=nc_h + chrome_px,
+        extra_h_for_width=extra_h_fn,
+    )
+    rect.left, rect.top, rect.right, rect.bottom = nl, nt, nr, nb
+    return True
+
+
+def fit_window_aspect_preserving_size(
+    window: QWidget,
+    aspect: float | None,
+    *,
+    chrome_h: int = 0,
+    chrome_h_for_width: Callable[[int], int] | None = None,
+) -> bool:
+    """Подстроить высоту/ширину окна под пропорции медиа, сохраняя текущий размер в пределах экрана."""
+    if not aspect or aspect <= 0.05:
+        return False
+    if window.isFullScreen() or window.isMaximized() or getattr(window, "video_mini_active", False):
+        return False
+    scr = window.screen()
+    if scr is None:
+        return False
+    screen = scr.availableGeometry()
+    frame = window.frameGeometry()
+    extra_w = max(0, frame.width() - window.width())
+    extra_h = max(0, frame.height() - window.height())
+    avail_w = max(window.minimumWidth(), screen.width() - extra_w)
+    avail_h = max(window.minimumHeight(), screen.height() - extra_h)
+    cur_w = max(window.minimumWidth(), window.width())
+    eh = chrome_h_for_width(cur_w) if chrome_h_for_width is not None else chrome_h
+    new_w, new_h = calc_aspect_window_size(
+        cur_w,
+        round(max(cur_w, 1) / aspect) + eh,
+        aspect,
+        min_w=window.minimumWidth(),
+        min_h=window.minimumHeight(),
+        max_w=min(window.maximumWidth(), avail_w),
+        max_h=min(window.maximumHeight(), avail_h),
+        extra_w=0,
+        extra_h=chrome_h,
+        by_height=False,
+        extra_h_for_width=chrome_h_for_width,
+    )
+    if (new_w, new_h) == (window.width(), window.height()):
+        return False
+    had_flag = hasattr(window, "_programmatic_move")
+    prev_flag = getattr(window, "_programmatic_move", False)
+    if had_flag:
+        setattr(window, "_programmatic_move", True)
+    try:
+        window.resize(new_w, new_h)
+        clamp_window_to_screen(window, screen)
+    finally:
+        if had_flag:
+            setattr(window, "_programmatic_move", prev_flag)
+    return True
+
+
 # ==========================================================================
 # Общий каркас окна (иконка, заголовок, translucent, backdrop, on_top)
 # ==========================================================================
@@ -778,6 +1118,8 @@ class TitleBarContent(QFrame):
         super().__init__(parent)
         self._target = target
         self._floating = floating
+        self._actions_only = False
+        self._inline_actions = False
         self._tooltips = tooltips
         self._highlight_active = highlight_active
         self._highlighted = False
@@ -871,6 +1213,42 @@ class TitleBarContent(QFrame):
         b.setCursor(Qt.ArrowCursor)
         return b
 
+    def use_actions(self, *, inline=False):
+        """Reuse only app actions inside the client area of a native Windows frame."""
+        self._actions_only = True
+        self._inline_actions = inline
+        for widget in (self.icon_lbl, self.title_lbl, self.min_btn, self.max_btn, self.close_btn):
+            widget.hide()
+        if self._floating:
+            self.queue_btn.hide()
+            self.settings_btn.hide()
+            self.mini_btn.setText(theme.icon("back"))
+            self.mini_btn.setCheckable(False)
+            self.mini_btn.setToolTip("Return to player")
+            self.mini_btn.setAccessibleName("Return to player")
+        self.pin_btn.setAccessibleName("Always on top")
+        self._lay.setSpacing(2)
+        pad = 0 if inline else 4
+        self._lay.setContentsMargins(pad, 0, pad, 0)
+        count = 0
+        for button in (self.queue_btn, self.settings_btn, self.mini_btn, self.pin_btn):
+            if not button.isHidden():
+                count += 1
+                button.setFixedSize(28, 26)
+                button.setCursor(Qt.PointingHandCursor)
+                if not button.toolTip():
+                    button.setToolTip(button.accessibleName())
+        self.setFixedSize(2 * pad + max(0, count * 30 - 2), 28 if inline else TITLEBAR_HEIGHT)
+        self.setAttribute(Qt.WA_NoMousePropagation)
+        self.setCursor(Qt.ArrowCursor)
+        self.restyle()
+
+    def place_actions(self):
+        parent = self.parentWidget()
+        if self._actions_only and not self._inline_actions and not self._floating and parent:
+            self.move(max(0, parent.width() - self.width() - 12), 12)
+            self.raise_()
+
     def restyle(self) -> None:
         from .settings import Settings
 
@@ -882,13 +1260,18 @@ class TitleBarContent(QFrame):
             "QToolButton:hover { background: %s; color: %s; }"
             "QToolButton:pressed { background: rgba(255, 255, 255, 42); }"
         )
-        if self._floating:
+        if self._floating or self._actions_only:
             base_btn = base_btn.replace("border-radius: 0", "border-radius: 7px")
+        if self._actions_only:
+            color = theme.TEXT
+            base_btn += "QToolButton { padding: 0; min-width: 0; } QToolButton:disabled { color: rgba(255,255,255,75); }"
         normal = base_btn % (color, "rgba(255, 255, 255, 22)", color if self._highlighted else theme.TEXT)
         danger = base_btn % (color, "#c42b1c", "#ffffff")
         for b in (self.queue_btn, self.settings_btn, self.min_btn, self.max_btn):
             b.setStyleSheet(normal)
         checked = f"color: {theme.ACCENT};"
+        if self._actions_only:
+            checked = f"background: {theme._rgba(theme.ACCENT, .22)}; color: {theme.ACCENT_HI};"
         pin_style = (
             normal
             + f"QToolButton:checked {{ {checked} }}"
@@ -925,9 +1308,9 @@ class TitleBarContent(QFrame):
         self.max_btn.setText(theme.icon("win_restore" if is_max else "win_max"))
         if self._tooltips:
             self.max_btn.setToolTip("Restore" if is_max else "Maximize")
-        if self.pin_btn.isVisible():
+        if self._actions_only or self.pin_btn.isVisible():
             self.pin_btn.setChecked(bool(getattr(self._target, "on_top", False)))
-        if self.mini_btn.isVisible():
+        if self._actions_only or self.mini_btn.isVisible():
             is_mini = bool(getattr(self._target, "video_mini_active", False) or getattr(self._target, "_mini_mode", False))
             self.mini_btn.setChecked(is_mini and not self._floating)
             if hasattr(self._target, "idle"):
@@ -949,7 +1332,7 @@ class TitleBarContent(QFrame):
 
     def _adapt_floating_layout(self, width: int) -> None:
         """Поджимает кнопки и отступы плавающей шапки под узкий мини-плеер."""
-        if not self._floating:
+        if self._actions_only or not self._floating:
             return
         w = max(int(width), 1)
         compact = w < 360
@@ -995,7 +1378,10 @@ class TitleBarContent(QFrame):
         bg = QColor(theme.PANEL)
         alpha = theme.PANEL_ALPHA if self._floating else (max(theme.PANEL_ALPHA, 0.92) if getattr(self._target, "backdrop", False) else 1.0)
         bg.setAlphaF(min(max(alpha, 0.72), 1.0))
-        if self._floating and getattr(self._target, "video_mini_active", False):
+        if self._inline_actions:
+            p.end()
+            return
+        if self._actions_only or (self._floating and getattr(self._target, "video_mini_active", False)):
             p.setRenderHint(QPainter.Antialiasing)
             p.setBrush(QColor(18, 19, 24, 219))
             p.setPen(QColor(255, 255, 255, 41))
@@ -1008,14 +1394,14 @@ class TitleBarContent(QFrame):
         p.end()
 
     def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton and self._on_drag is not None:
+        if not self._actions_only and e.button() == Qt.LeftButton and self._on_drag is not None:
             self._on_drag()
             e.accept()
             return
         super().mousePressEvent(e)
 
     def mouseDoubleClickEvent(self, e):
-        if e.button() == Qt.LeftButton:
+        if not self._actions_only and e.button() == Qt.LeftButton:
             self._handle_toggle_max()
             e.accept()
             return
@@ -1116,10 +1502,7 @@ class WindowTitleController(QObject):
         )
         self._has_actions = any((on_pin, on_queue, on_mini, on_settings))
         if system_frame:
-            bar = self.compact_bar
-            for widget in (bar.icon_lbl, bar.title_lbl, bar.min_btn, bar.max_btn, bar.close_btn):
-                widget.hide()
-            bar._lay.insertStretch(0, 1)
+            self.compact_bar.use_actions()
         self.compact_bar.hide()
 
         self._overlay: TitleOverlay | None = None
@@ -1146,7 +1529,7 @@ class WindowTitleController(QObject):
             self._resize_frame_pending = False
 
     def compact_height(self) -> int:
-        if self._system_frame and not self._has_actions:
+        if self._system_frame:
             return 0
         if not self._suppressed and self.mode == MODE_COMPACT and not self.win.isFullScreen():
             return TITLEBAR_HEIGHT
@@ -1185,10 +1568,14 @@ class WindowTitleController(QObject):
         if self._overlay is not None:
             self._overlay.bar.sync_from_target()
 
+    def compact_actions_wanted(self) -> bool:
+        return self.mode == MODE_COMPACT and not self.win.isFullScreen() and not self._suppressed
+
     def sync_layout(self) -> None:
         """Обновить видимость постоянной шапки или всплывающей шапки PiP."""
         in_fs = self.win.isFullScreen()
-        want_compact = (self.mode == MODE_COMPACT) and not in_fs and not self._suppressed
+        want_compact = self.compact_actions_wanted()
+        self.compact_bar.place_actions()
         self.compact_bar.setVisible(want_compact and (not self._system_frame or self._has_actions))
         self.sync_title()
 
@@ -1232,6 +1619,7 @@ class WindowTitleController(QObject):
                 if self._overlay is not None:
                     self._overlay.bar.sync_highlight()
             elif t == QEvent.Resize:
+                self.compact_bar.place_actions()
                 sync_maximized_margins(self.win)
                 if self.overlay_shown():
                     self._position_overlay()
@@ -1347,6 +1735,8 @@ class WindowTitleController(QObject):
             self._overlay = TitleOverlay(self.win, tooltips=self._tooltips, on_pin=self._on_pin,
                                          on_queue=self._on_queue, on_mini=self._on_mini,
                                          on_settings=self._on_settings, highlight_active=self._highlight_active)
+            if self._system_frame:
+                self._overlay.bar.use_actions()
             self._overlay.bar.sync_from_target()
         return self._overlay
 
@@ -1362,10 +1752,16 @@ class WindowTitleController(QObject):
         inset = 8 if getattr(self.win, "video_mini_active", False) else 0
         ov.setMinimumSize(1, TITLEBAR_HEIGHT)
         ov.setMaximumSize(16777215, TITLEBAR_HEIGHT)
-        ov.bar.setMinimumWidth(1)
-        ov.bar.setMaximumWidth(16777215)
+        if self._system_frame:
+            width = ov.bar.width()
+            x = w - width - inset
+        else:
+            ov.bar.setMinimumWidth(1)
+            ov.bar.setMaximumWidth(16777215)
+            width = w - 2 * inset
+            x = inset
         _, resized = place_tool_overlay(
-            self.win, ov, inset, inset if inset else self._overlay_offset, w - 2 * inset, TITLEBAR_HEIGHT
+            self.win, ov, x, inset if inset else self._overlay_offset, width, TITLEBAR_HEIGHT
         )
         ov.bar._adapt_floating_layout(ov.width())
         if resized and ov.isVisible():

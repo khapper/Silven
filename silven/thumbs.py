@@ -29,8 +29,11 @@ class Thumbnailer(QObject):
         self._proc: subprocess.Popen | None = None  # ffmpeg, который сейчас достаёт кадр
         self._latest_key: dict[str, tuple] = {}
         self._generation = 0
+        self._active_gen: int | None = None
         self._stop = False
         self._event = threading.Event()
+        self._idle_event = threading.Event()
+        self._idle_event.set()
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
 
@@ -49,8 +52,10 @@ class Thumbnailer(QObject):
 
     def cancel_running(self):
         """Забыть очередь и остановить ffmpeg, который сейчас достаёт кадр: он держит
-        видеофайл открытым (мешает замене оригинала). Возвращается, когда ffmpeg завершился."""
+        видеофайл открытым (мешает замене оригинала). Возвращается, когда воркер
+        освободил текущий файл."""
         with self._lock:
+            self._generation += 1
             self._pending.clear()
             proc = self._proc
         if proc is not None and proc.poll() is None:
@@ -59,6 +64,7 @@ class Thumbnailer(QObject):
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
+        self._idle_event.wait(timeout=2.0)
 
     def clear(self):
         with self._lock:
@@ -86,7 +92,18 @@ class Thumbnailer(QObject):
                 slot, key = self._pending.popitem()
                 generation = self._generation
                 cached = self._cache.get(key)
-            img = cached if cached is not None else self._extract(*key)
+                if cached is None:
+                    self._active_gen = generation
+                    self._idle_event.clear()
+            if cached is None:
+                try:
+                    img = self._extract(*key)
+                finally:
+                    with self._lock:
+                        self._active_gen = None
+                    self._idle_event.set()
+            else:
+                img = cached
             if img is None or self._stop:
                 continue
             with self._lock:
@@ -107,6 +124,10 @@ class Thumbnailer(QObject):
     def _extract(self, path: str, seconds: float) -> QImage | None:
         if not self.ffmpeg:
             return None
+        with self._lock:
+            expected_gen = self._active_gen
+            if self._stop or (expected_gen is not None and self._generation != expected_gen):
+                return None
         cmd = [self.ffmpeg, "-v", "error", "-nostdin", "-ss", f"{seconds:.3f}", "-i", path,
                "-frames:v", "1", "-vf", f"scale={THUMB_WIDTH}:-2", "-f", "image2pipe",
                "-c:v", "png", "-"]
@@ -116,8 +137,20 @@ class Thumbnailer(QObject):
                                     stdin=subprocess.DEVNULL, creationflags=flags)
         except OSError:
             return None
+        canceled = False
         with self._lock:
-            self._proc = proc  # чтобы cancel_running() мог его остановить
+            if self._stop or (expected_gen is not None and self._generation != expected_gen):
+                canceled = True
+            else:
+                self._proc = proc  # чтобы cancel_running() мог его остановить
+        if canceled:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.communicate(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            return None
         try:
             out, _ = proc.communicate(timeout=20)
         except subprocess.TimeoutExpired:

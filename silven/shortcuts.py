@@ -119,9 +119,12 @@ PHOTO_ACTIONS = [
     Action("rotate_ccw", "Rotate left 90°", "Editing & layers", ("Shift+r",)),
     Action("crop", "Crop", "Editing & layers", ("c",)),
     Action("brush", "Brush tool", "Editing & layers", ("d",)),
+    Action("shapes", "Shapes tool", "Editing & layers", ()),
+    Action("text_tool", "Text tool", "Editing & layers", ()),
     Action("eraser", "Eraser tool", "Editing & layers", ("b",)),
     Action("restore", "Restore erased tool", "Editing & layers", ("u",)),
     Action("eyedropper", "Eyedropper", "Editing & layers", ("i",)),
+    Action("magnetic_lasso_straight", "Magnetic lasso: straight line (hold)", "Editing & layers", ("ALT",)),
     Action("brush_smaller", "Smaller brush / eraser", "Editing & layers", ("[",), True),
     Action("brush_larger", "Larger brush / eraser", "Editing & layers", ("]",), True),
     Action("overlay_file", "Overlay image (Layer 2)…", "Editing & layers", ()),
@@ -181,7 +184,10 @@ _NAMES = {
     "SPACE": "Space", "LEFT": "←", "RIGHT": "→", "UP": "↑", "DOWN": "↓", "ENTER": "Enter",
     "ESC": "Esc", "BS": "Backspace", "DEL": "Delete", "PGUP": "Page Up", "PGDWN": "Page Down",
     "HOME": "Home", "END": "End", "WHEEL_UP": "Wheel Up", "WHEEL_DOWN": "Wheel Down",
+    "ALT": "Alt", "CTRL": "Ctrl", "SHIFT": "Shift",
 }
+
+HOLD_ACTIONS = {"magnetic_lasso_straight"}
 
 
 def display(key: str) -> str:

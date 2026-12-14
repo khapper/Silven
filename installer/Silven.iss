@@ -3,7 +3,7 @@
 
 #define MyAppName "Silven"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.5"
+  #define MyAppVersion "1.2.6"
 #endif
 #define MyAppPublisher "khapper"
 #define MyAppURL "https://github.com/khapper/Silven"
@@ -29,7 +29,7 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=yes
+CloseApplications=no
 RestartApplications=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -39,6 +39,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [CustomMessages]
+english.CloseSilven=Save your work, exit Silven (including the tray app), then retry. If Silven is closed, check write access to the installation folder.
+russian.CloseSilven=Сохраните работу, закройте Silven, включая значок в трее, и повторите установку. Если Silven уже закрыт, проверьте права на запись в папку установки.
 english.WinIntegration=Windows integration:
 russian.WinIntegration=Интеграция с Windows:
 english.RegisterAppsTask=Register Silven in Windows Default Apps (lets you assign MP4, MKV, MP3, JPG… to Silven)
@@ -70,9 +72,18 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--unregister"; RunOnceId: "Silve
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  ResultCode: Integer;
+  ExePath: String;
+  Probe: TFileStream;
 begin
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName} /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(250);
   Result := '';
+  ExePath := ExpandConstant('{app}\{#MyAppExeName}');
+  if FileExists(ExePath) then
+  begin
+    try
+      Probe := TFileStream.Create(ExePath, fmOpenReadWrite or fmShareExclusive);
+      Probe.Free;
+    except
+      Result := CustomMessage('CloseSilven');
+    end;
+  end;
 end;

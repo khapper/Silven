@@ -71,6 +71,7 @@ from .common import (
     ROLE_INDEX,
     TRANSLUCENT,
     AudioVectorButton,
+    QueueEdgeButton,
     MarqueeLabel,
     decode_cover_image,
     dropped_image_path,
@@ -374,7 +375,8 @@ class AudioWindow(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-        outer.addWidget(self._titlebar.compact_bar)
+        if not self._system_frame:
+            outer.addWidget(self._titlebar.compact_bar)
         self._build_splitter(outer)
         self._build_mini_bar(outer)
 
@@ -446,6 +448,10 @@ class AudioWindow(QWidget):
 
         # Обложка (клик строго по ней — показать играющий трек в очереди; мимо/перетаскивание — двигать окно)
         self.cover = CoverArtCard(self)
+        if self._system_frame:
+            self.cover_queue = QueueEdgeButton(self.cover, lambda: self.cfg.animations)
+            self.cover_queue.setChecked(self._queue_open)
+            self.cover_queue.clicked.connect(self.toggle_queue)
         self.cover.image_dropped.connect(lambda p: self.open_tag_editor(staged_image=p))
         self.cover.locate_requested.connect(self.locate_current_track)
         root.addWidget(self.cover, 1)
@@ -461,9 +467,6 @@ class AudioWindow(QWidget):
         # Верхняя строка плеера: открыть файл слева | тех-инфо по центру | кнопка плейлиста справа
         top = QHBoxLayout()
         top.setSpacing(6)
-        self.open_btn = self._tool_btn("open", 11, 28)
-        self.open_btn.setAccessibleName("Open Audio or Playlist")
-        self.open_btn.clicked.connect(self.open_files_requested.emit)
         self.tech_lbl = QLabel("")
         self.tech_lbl.setAlignment(Qt.AlignCenter)
         self.tech_lbl.setStyleSheet(f"color: {theme.TERTIARY}; font-size: 10.5px;")
@@ -471,13 +474,49 @@ class AudioWindow(QWidget):
         self.tech_lbl.setMouseTracking(True)
         self.queue_btn = AudioVectorButton("queue_toggle", fixed=(32, 28), parent=self)
         self.queue_btn.setAccessibleName("Show or Hide Playlist")
+        if self._system_frame:
+            self.open_btn = AudioVectorButton("more", fixed=(30, 28), parent=self)
+            self.open_btn.setAccessibleName("Open file, settings and always on top")
+            self.open_btn.setToolTip("Open file, settings and always on top")
+            self.open_btn.clicked.connect(self._show_file_menu)
+            actions = self._titlebar.compact_bar
+            actions.settings_btn.hide()
+            actions.pin_btn.hide()
+            actions.use_actions(inline=True)
+            self._menu_slot = QWidget()
+            left = QHBoxLayout(self._menu_slot)
+            left.setContentsMargins(0, 0, 0, 0)
+            left.addWidget(self.open_btn, 0, Qt.AlignLeft)
+            top.addWidget(self._menu_slot)
+            top.addWidget(self.tech_lbl, 1)
+            top.addWidget(actions)
+            top.addWidget(self.queue_btn)
+        else:
+            self.open_btn = self._tool_btn("open", 11, 28)
+            self.open_btn.setAccessibleName("Open Audio or Playlist")
+            self.open_btn.clicked.connect(self.open_files_requested.emit)
+            top.addWidget(self.open_btn)
+            top.addWidget(self.tech_lbl, 1)
+            top.addWidget(self.queue_btn)
         self.queue_btn.setCheckable(True)
         self.queue_btn.setChecked(self._queue_open)
         self.queue_btn.clicked.connect(self.toggle_queue)
-        top.addWidget(self.open_btn)
-        top.addWidget(self.tech_lbl, 1)
-        top.addWidget(self.queue_btn)
         root.addLayout(top)
+
+    def _show_file_menu(self):
+        menu = self._audio_menu()
+        menu.addAction(self._action_label("Open Audio / Playlist…", "open"), self.open_files_requested.emit)
+        menu.addAction(self._action_label("Settings…", "settings"), self.open_settings)
+        pin = menu.addAction(self._action_label("Always on Top", "on_top"), self.toggle_on_top)
+        pin.setCheckable(True)
+        pin.setChecked(self.on_top)
+        menu.exec(self.open_btn.mapToGlobal(QPoint(0, self.open_btn.height() + 4)))
+        menu.deleteLater()
+
+    def _place_queue_handle(self):
+        art = self.cover.cover_rect()
+        height = min(58, round(art.height() * .42))
+        self.cover_queue.setGeometry(round(art.right()) - 31, round(art.center().y() - height / 2), 25, height)
 
     def _build_metadata_area(self, root: QVBoxLayout):
         # Метаданные трека (+ малозаметный карандаш редактирования тегов рядом с названием)
@@ -754,7 +793,7 @@ class AudioWindow(QWidget):
 
     def _build_mini_bar(self, outer: QVBoxLayout):
         # Минималистичная компактная полоса (при сворачивании с Always on Top)
-        self.mini_pane = MiniPlayerBar(self)
+        self.mini_pane = MiniPlayerBar(self, single_row=self._system_frame)
         self.mini_pane.hide()
         self.mini_pane.minimize_clicked.connect(self.minimize_from_mini)
         self.mini_pane.restore_clicked.connect(self.exit_mini_mode)
@@ -811,6 +850,8 @@ class AudioWindow(QWidget):
         self._settings.sync()
         if hasattr(self, "queue_btn"):
             self.queue_btn.setChecked(opened)
+            if self._system_frame:
+                self.cover_queue.setChecked(opened)
         if not hasattr(self, "splitter") or not hasattr(self, "queue_panel"):
             return
 
@@ -1206,6 +1247,13 @@ class AudioWindow(QWidget):
             old_key = "audio_geometry" if previous else "audio_coverless_geometry"
             self._settings.setValue(old_key, self.compact_geometry())
         self.cover.setVisible(show)
+        if self._system_frame:
+            self.queue_btn.setVisible(not show)
+            right = self._titlebar.compact_bar.width()
+            if not show:
+                right += self.queue_btn.width() + 6
+            self._menu_slot.setFixedWidth(max(self.open_btn.width(), right))
+            self._place_queue_handle()
         space_policy = QSizePolicy.Fixed if show else QSizePolicy.Expanding
         self._coverless_top_space.changeSize(0, 0, QSizePolicy.Minimum, space_policy)
         self._coverless_space.changeSize(0, 0, QSizePolicy.Minimum, space_policy)
@@ -1286,14 +1334,20 @@ class AudioWindow(QWidget):
         self.mini_pane.show()
         self._sync_mini_from_current()
 
-        hint = self.mini_pane.sizeHint()
-        mw = max(self.mini_pane.MINI_SIZE[0], hint.width())
-        mh = max(self.mini_pane.MINI_SIZE[1], hint.height())
+        if self._system_frame:
+            mw = max(240, min(520, int(self._settings.value("audio_mini_width", 350, type=int))))
+            mh = 66
+            self.setMinimumSize(240, mh)
+            self.setMaximumSize(520, mh)
+        else:
+            hint = self.mini_pane.sizeHint()
+            mw = max(self.mini_pane.MINI_SIZE[0], hint.width())
+            mh = max(self.mini_pane.MINI_SIZE[1], hint.height())
+            self.setFixedSize(mw, mh)
         scr = self.screen() or QApplication.primaryScreen()
         avail = scr.availableGeometry()
         nx = max(avail.left(), min(self._mini_saved_geometry.x(), avail.right() + 1 - mw))
         ny = max(avail.top(), min(self._mini_saved_geometry.y(), avail.bottom() + 1 - mh))
-        self.setFixedSize(mw, mh)
         self.setGeometry(nx, ny, mw, mh)
         self._set_mini_caption(False)
         if self.on_top:
@@ -1307,6 +1361,9 @@ class AudioWindow(QWidget):
         was_max = self._mini_was_maximized
         self._scrubbing = False
         self._mini_mode = False
+        if self._system_frame:
+            self._settings.setValue("audio_mini_width", self.width())
+            self.mini_pane.cancel_scrub()
 
         self.mini_pane.hide()
         self.splitter.show()
@@ -1561,6 +1618,11 @@ class AudioWindow(QWidget):
             self._layout_refresh_timer.start()
 
     def eventFilter(self, watched, e):
+        if self._system_frame and e.type() == QEvent.Resize:
+            if watched is self.cover:
+                self._place_queue_handle()
+            elif watched is self.tech_lbl:
+                self._fit_tech_label()
         if (e.type() == QEvent.MouseButtonPress and e.button() == Qt.LeftButton
                 and isinstance(watched, QWidget) and watched.window() is self
                 and not self._closing and self.queue_panel.list.isVisible()):
@@ -1723,6 +1785,8 @@ class AudioWindow(QWidget):
             e.ignore()
             return
         self._closing = True
+        if self._system_frame and self._mini_mode:
+            self._settings.setValue("audio_mini_width", self.width())
         QApplication.instance().removeEventFilter(self)
         self._cancel_volume_gesture(immediate=True)
         self._close_system_media()
@@ -1737,7 +1801,9 @@ class AudioWindow(QWidget):
         if self._playlists_pane is not None:
             self._playlists_pane.shutdown()
         self.queue_panel.shutdown_thumbs()
-        if self.current_path is not None and getattr(self.cfg, "audio_resume_playback", False):
+        if (self.current_path is not None and getattr(self.cfg, "audio_resume_playback", False)
+                and self._pending_track_load is None
+                and self._same_track_path(self.engine.get("path", None), self.current_path)):
             from ..window.queue_store import save_last_position
 
             cur_pos = self.engine.get("time-pos", None)
@@ -2104,6 +2170,7 @@ class AudioWindow(QWidget):
         self.next_btn.setEnabled(bool(self.queue))
         self.title_lbl.setText("No audio loaded")
         self.artist_lbl.setText("")
+        self.tech_lbl.setToolTip("")
         self.tech_lbl.setText("")
         self._system_media_cover_path = None
         self._set_cover_accent(self.cover.set_cover(None))
@@ -2225,7 +2292,7 @@ class AudioWindow(QWidget):
         self._scrubbing = False
         self._pending_restore = None
         if hasattr(self, "mini_pane") and hasattr(self.mini_pane, "cover"):
-            self.mini_pane.cover.cancel_scrub()
+            self.mini_pane.cancel_scrub()
         self.duration = 0.0
         self.seek.setRange(0, 0)
         self.time_l.setText("0:00")
@@ -2377,6 +2444,7 @@ class AudioWindow(QWidget):
 
     def _refresh_tech_label(self):
         if self.current_path is None:
+            self.tech_lbl.setToolTip("")
             self.tech_lbl.setText("")
             return
         parts = [self.current_path.suffix.lstrip(".").upper()]
@@ -2389,7 +2457,15 @@ class AudioWindow(QWidget):
         ap = self.engine.get("audio-params")
         if isinstance(ap, dict) and ap.get("samplerate"):
             parts.append(f"{ap['samplerate'] / 1000:g} kHz")
-        self.tech_lbl.setText("  ·  ".join(parts))
+        if self._system_frame:
+            self.tech_lbl.setToolTip(" · ".join(parts))
+            self._fit_tech_label()
+        else:
+            self.tech_lbl.setText("  ·  ".join(parts))
+
+    def _fit_tech_label(self):
+        full = self.tech_lbl.toolTip()
+        self.tech_lbl.setText(self._elide(self.tech_lbl, full, self.tech_lbl.width()))
 
     # --- события mpv --------------------------------------------------------
     def _on_prop(self, name: str, value):
@@ -2795,6 +2871,8 @@ class AudioWindow(QWidget):
             ql.setChecked(self.is_queue_open())
         if self._mini_mode:
             m.addAction("Expand Player", self.exit_mini_mode)
+            if self._system_frame:
+                m.addAction(self._action_label("Cycle Repeat", "repeat"), self._cycle_repeat)
         m.addSeparator()
         edit_act = m.addAction(self._action_label("Edit Tags && Cover…", "edit_tags"), lambda: self.open_tag_editor())
         edit_act.setEnabled(self.current_path is not None)

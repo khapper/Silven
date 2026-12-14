@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -661,6 +662,7 @@ class SettingsDialog(QDialog):
         self.seek.setFixedWidth(CONTROL_WIDTH)
         self.video_resume_playback = Switch(settings.video_resume_playback)
         self.video_fit_window = Switch(settings.video_fit_window)
+        self.video_lock_aspect = Switch(settings.video_lock_aspect)
         self.video_autohide_bar = Switch(settings.video_autohide_bar)
         self.show_osd = Switch(settings.show_osd)
 
@@ -677,6 +679,11 @@ class SettingsDialog(QDialog):
             "Resize window to video",
             self.video_fit_window,
             "Scale the window to fit each opened video (up to screen size)",
+        )
+        card.add_row(
+            "Lock window aspect ratio",
+            self.video_lock_aspect,
+            "Keep the window proportional to the video so resizing adds no black bars",
         )
         card.add_row(
             "Auto-hide bottom bar",
@@ -885,6 +892,7 @@ class SettingsDialog(QDialog):
         self.photo_pure_fullscreen = Switch(settings.photo_pure_fullscreen)
         self.photo_drop_as_layer = Switch(settings.photo_drop_as_layer)
         self.photo_fit_window = Switch(settings.photo_fit_window)
+        self.photo_lock_aspect = Switch(settings.photo_lock_aspect)
         self.photo_autohide_bar = Switch(settings.photo_autohide_bar)
         card.add_row(
             "Loop folder navigation",
@@ -896,6 +904,11 @@ class SettingsDialog(QDialog):
             "Resize window to image",
             self.photo_fit_window,
             "Scale the window to fit each opened photo (up to screen size)",
+        )
+        card.add_row(
+            "Lock window aspect ratio",
+            self.photo_lock_aspect,
+            "Keep the window proportional to the photo while resizing",
         )
         card.add_row(
             "Auto-hide bottom bar",
@@ -921,7 +934,7 @@ class SettingsDialog(QDialog):
             if self.mode == "video"
             else "Blurred desktop behind the window. Takes effect immediately."
         )
-        card.add_row("Translucent window", self.glass, glass_hint)
+        self._glass_row = card.add_row("Translucent window", self.glass, glass_hint)
         self.window_frame_mode = _combo(
             [
                 ("Classic borderless (0px)", "legacy"),
@@ -982,6 +995,7 @@ class SettingsDialog(QDialog):
             w.changed.connect(self._schedule_preview)
         for w in (self.tint_alpha, self.panel_alpha):
             w.changed.connect(self._schedule_preview)
+        self.window_frame_mode.currentIndexChanged.connect(self._update_alpha_rows)
         self.glass.toggled.connect(self._update_alpha_rows)
         self._update_alpha_rows()
         # Предпросмотр на лету; при перетаскивании ползунка — не чаще ~15 раз в секунду
@@ -1183,17 +1197,25 @@ class SettingsDialog(QDialog):
 
     def _update_alpha_rows(self, *_):
         # прозрачность имеет смысл только у «стеклянного» окна (Windows)
-        on = self.glass.isChecked() and wi.IS_WIN
-        for row in self._alpha_rows:
-            row.setEnabled(on)
+        system = self.window_frame_mode.currentData() == "system"
+        for row in [self._glass_row, *self._alpha_rows]:
+            enabled = not system and (row is self._glass_row or (wi.IS_WIN and self.glass.isChecked()))
+            row.setEnabled(enabled)
+            if system and row.graphicsEffect() is None:
+                dim = QGraphicsOpacityEffect(row)
+                dim.setOpacity(.48)
+                row.setGraphicsEffect(dim)
+            elif not system and row.graphicsEffect() is not None:
+                row.setGraphicsEffect(None)
 
     def _reset_look(self):
         d = theme.DEFAULT_LOOK
         self.accent.set_color(d["accent"])
-        self.tint.set_color(d["tint"])
         self.panel.set_color(d["panel"])
-        self.tint_alpha.set_value(d["tint_alpha"])
-        self.panel_alpha.set_value(d["panel_alpha"])
+        if self.window_frame_mode.currentData() != "system":
+            self.tint.set_color(d["tint"])
+            self.tint_alpha.set_value(d["tint_alpha"])
+            self.panel_alpha.set_value(d["panel_alpha"])
         self._preview()
 
     def reject(self):
@@ -1219,6 +1241,7 @@ class SettingsDialog(QDialog):
             s.set("show_osd", self.show_osd.isChecked())
             s.set("video_resume_playback", self.video_resume_playback.isChecked())
             s.set("video_fit_window", self.video_fit_window.isChecked())
+            s.set("video_lock_aspect", self.video_lock_aspect.isChecked())
             s.set("video_autohide_bar", self.video_autohide_bar.isChecked())
             s.set("clips_dir", self.clips.path)
             s.set("auto_number", self.auto_number.isChecked())
@@ -1255,6 +1278,7 @@ class SettingsDialog(QDialog):
         elif self.mode == "photo":
             s.set("photo_loop", self.photo_loop.isChecked())
             s.set("photo_fit_window", self.photo_fit_window.isChecked())
+            s.set("photo_lock_aspect", self.photo_lock_aspect.isChecked())
             s.set("photo_autohide_bar", self.photo_autohide_bar.isChecked())
             s.set("photo_sort", self.photo_sort.currentData())
             s.set("photo_jpeg_quality", round(self.photo_jpeg_quality.value() * 100))
@@ -1316,12 +1340,15 @@ class KeyChip(QPushButton):
     captured = Signal(str)   # новая клавиша
     removed = Signal()
 
-    def __init__(self, key: str | None, parent=None, *, allow_wheel: bool = False):
+    def __init__(self, key: str | None, parent=None, *, allow_wheel: bool = False,
+                 allow_modifier: bool = False):
         super().__init__(parent)
         self.setObjectName("KeyChip")
         self.key = key
         self.capturing = False
         self._allow_wheel = bool(allow_wheel)
+        self._allow_modifier = bool(allow_modifier)
+        self._pending_mod: str | None = None
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.ClickFocus)
         empty_tip = "Click and press a key or scroll wheel" if self._allow_wheel else "Click and press a key"
@@ -1346,12 +1373,14 @@ class KeyChip(QPushButton):
 
     def _start(self):
         self.capturing = True
+        self._pending_mod = None
         self._refresh()
         self.setFocus()
         self.grabKeyboard()
 
     def _stop(self):
         self.capturing = False
+        self._pending_mod = None
         self.releaseKeyboard()
         self._refresh()
 
@@ -1359,6 +1388,9 @@ class KeyChip(QPushButton):
         # Tab/Enter (и колесо мыши в фоторежиме) тоже должны назначаться, а не уводить фокус.
         if self.capturing and e.type() == QEvent.KeyPress:
             self.keyPressEvent(e)
+            return True
+        if self.capturing and e.type() == QEvent.KeyRelease:
+            self.keyReleaseEvent(e)
             return True
         if self.capturing and self._allow_wheel and e.type() == QEvent.Wheel:
             from .keys import wheel_name
@@ -1373,15 +1405,29 @@ class KeyChip(QPushButton):
     def keyPressEvent(self, e):
         if not self.capturing:
             return super().keyPressEvent(e)
-        from .keys import key_name
+        from .keys import key_name, modifier_name
 
         name = key_name(e)
-        if name is None:  # нажат только Ctrl/Shift/Alt — ждём саму клавишу
+        if name is None:  # нажат только Ctrl/Shift/Alt — ждём саму клавишу (или отпускание для hold)
+            if self._allow_modifier and not e.isAutoRepeat():
+                self._pending_mod = modifier_name(e)
             return
+        self._pending_mod = None
         self._stop()
         if name == "ESC":  # Esc — отмена
             return
         self.captured.emit(name)
+
+    def keyReleaseEvent(self, e):
+        if self.capturing and self._allow_modifier and self._pending_mod and not e.isAutoRepeat():
+            from .keys import modifier_name
+
+            if modifier_name(e) == self._pending_mod:
+                mod = self._pending_mod
+                self._stop()
+                self.captured.emit(mod)
+                return
+        super().keyReleaseEvent(e)
 
     def focusOutEvent(self, e):
         if self.capturing:
@@ -1478,13 +1524,14 @@ class ShortcutsPage(QWidget):
                 kh.setContentsMargins(0, 0, 0, 0)
                 kh.setSpacing(6)
                 current = self.bindings.get(a.id, [])
+                allow_mod = a.id in shortcuts.HOLD_ACTIONS
                 for i, key in enumerate(current):
-                    chip = KeyChip(key, allow_wheel=allow_wheel)
+                    chip = KeyChip(key, allow_wheel=allow_wheel, allow_modifier=allow_mod)
                     chip.captured.connect(lambda k, aid=a.id, i=i: self._assign(aid, i, k))
                     chip.removed.connect(lambda aid=a.id, i=i: self._remove(aid, i))
                     kh.addWidget(chip)
                 if len(current) < self.max_keys:
-                    add = KeyChip(None, allow_wheel=allow_wheel)
+                    add = KeyChip(None, allow_wheel=allow_wheel, allow_modifier=allow_mod)
                     add.captured.connect(lambda k, aid=a.id: self._assign(aid, None, k))
                     kh.addWidget(add)
                 row = card.add_row(a.title, keys)

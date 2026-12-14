@@ -23,7 +23,7 @@ Windows video, audio & photo player with quick editing (PySide6 + libmpv + FFmpe
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="media/audio-playlists.jpg" alt="Audio Player — Playlists" />
+      <img src="media/audio-playlists.png" alt="Audio Player — Playlists" />
       <br /><sub>Audio — Saved Playlists, search, M3U export</sub>
     </td>
     <td width="50%" align="center">

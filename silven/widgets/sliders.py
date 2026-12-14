@@ -38,11 +38,13 @@ class AppleSlider(QSlider):
         self._fill = QColor(fill)
         self._hover = False
         self.pad = 7  # отступ дорожки от краёв (подгоняется под значки панели)
+        self.pad_right: int | None = None
 
     # геометрия ----------------------------------------------------------------
     def _rail(self) -> QRectF:
         pad = self.pad
-        return QRectF(pad, self.height() / 2, max(self.width() - 2 * pad, 1), 0)
+        pad_r = pad if self.pad_right is None else self.pad_right
+        return QRectF(pad, self.height() / 2, max(self.width() - pad - pad_r, 1), 0)
 
     def _value_at(self, x: float) -> int:
         r = self._rail()

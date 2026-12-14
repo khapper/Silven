@@ -39,6 +39,17 @@ _QT = {
     **{_v(Qt.Key_F1) + i: f"F{i + 1}" for i in range(12)},
 }
 
+_MOD_KEY = {
+    _v(Qt.Key_Alt): "ALT",
+    _v(Qt.Key_Control): "CTRL",
+    _v(Qt.Key_Shift): "SHIFT",
+}
+
+
+def modifier_name(event: QKeyEvent) -> str | None:
+    """Имя одиночной клавиши-модификатора (ALT / CTRL / SHIFT), если нажата она."""
+    return _MOD_KEY.get(_v(event.key()))
+
 
 def key_name(event: QKeyEvent) -> str | None:
     base = None

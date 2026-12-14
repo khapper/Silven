@@ -186,12 +186,13 @@ class HubWindow(QWidget):
             is_busy=lambda: QApplication.activePopupWidget() is not None,
         )
 
-        self._magic = MagicBackdrop(self)
+        self._magic = MagicBackdrop(self, animations=lambda: self.cfg.animations)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-        outer.addWidget(self._titlebar.compact_bar)
+        if not self._system_frame:
+            outer.addWidget(self._titlebar.compact_bar)
 
         content = QWidget(self)
         content.setAttribute(Qt.WA_TranslucentBackground)
@@ -380,6 +381,7 @@ class HubWindow(QWidget):
         dlg.deleteLater()
         if accepted:
             self._titlebar.restyle()
+            self._magic.sync()
             self.update()
 
     # --- Drag & Drop ---

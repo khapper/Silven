@@ -574,19 +574,16 @@ class VideoQueueDialog(QDialog):
         if not available:
             QMessageBox.information(self, "Video Queue", "No available video files in this branch.")
             return
-        target_idx = max(0, min(start_index, len(b["items"]) - 1))
-        resolved_idx = 0
-        branch_idx = available[0][0]
-        for pos, (orig_idx, _p) in enumerate(available):
-            if orig_idx == target_idx:
-                resolved_idx = pos
-                branch_idx = orig_idx
-                break
+        target_idx = start_index
+        indices = [i for i, _ in available]
+        if target_idx not in indices:
+            QMessageBox.information(self, "Video Queue", "The selected video is unavailable. Choose another video.")
+            return
         self.selected_branch_id = b["id"]
         self.selection = [p for _, p in available]
-        self.branch_index_map = [orig_idx for orig_idx, _ in available]
-        self.start_index = resolved_idx
-        self.branch_index = branch_idx
+        self.branch_index_map = indices
+        self.start_index = indices.index(target_idx)
+        self.branch_index = target_idx
         if self._row_is_playing(b, target_idx):
             self.resume_without_reload = True
             self.resume_position = 0.0

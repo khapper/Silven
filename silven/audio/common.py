@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QBuffer, QIODevice, QMimeData, QPointF, QRectF, QSize, QStandardPaths, Qt
+from PySide6.QtCore import QBuffer, QEasingCurve, QVariantAnimation, QIODevice, QMimeData, QPointF, QRectF, QSize, QStandardPaths, Qt
 from PySide6.QtGui import QColor, QImage, QImageReader, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QFileDialog, QMessageBox, QToolButton, QWidget
 
@@ -629,3 +629,61 @@ from ..marquee import (  # noqa: F401 — re-exported for audio submodules
     MarqueeLabel,
     draw_marquee_text,
 )
+
+
+class QueueEdgeButton(QToolButton):
+    """Slim queue handle. Its hit area stays fixed throughout the hover animation."""
+
+    def __init__(self, parent, animations):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setCheckable(True)
+        self._animations = animations
+        self._hover = QVariantAnimation(self)
+        self._hover.setDuration(155)
+        self._hover.setEasingCurve(QEasingCurve.OutCubic)
+        self._hover.valueChanged.connect(lambda _: self.update())
+        self.toggled.connect(self._sync_label)
+        self._sync_label(False)
+
+    def _sync_label(self, opened):
+        label = "Hide queue" if opened else "Show queue"
+        self.setAccessibleName(label)
+        self.setToolTip(label)
+
+    def _fade(self, target):
+        start = self._hover.currentValue() or 0.0
+        self._hover.stop()
+        self._hover.setDuration(155 if self._animations() else 0)
+        self._hover.setStartValue(start)
+        self._hover.setEndValue(target)
+        self._hover.start()
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self._fade(1.0)
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self._fade(0.0)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        hover = self._hover.currentValue() or 0.0
+        active = self.isChecked()
+        box = QRectF(self.rect()).adjusted(3 - 2 * hover, 2 - hover, -.5, -2 + hover)
+        tint = QColor(16, 17, 24, 145 + round(52 * hover) + 22 * self.isDown())
+        p.setBrush(tint)
+        p.setPen(QColor(255, 255, 255, 46 + round(36 * hover)))
+        p.drawRoundedRect(box, 10, 10)
+        p.translate(box.center())
+        pen = QPen(QColor(theme.ACCENT_HI if active else "#ffffff"), 1.7)
+        pen.setCapStyle(Qt.RoundCap)
+        p.setPen(pen)
+        p.setOpacity(.84 + .16 * hover)
+        dx = 2 if active else -2
+        p.drawLine(QPointF(dx, -4), QPointF(-dx, 0))
+        p.drawLine(QPointF(-dx, 0), QPointF(dx, 4))
+        p.end()

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
@@ -144,8 +144,14 @@ class _MiniCoverThumb(QWidget):
     seek_fraction = Signal(float)
     repeat_clicked = Signal()
 
-    def __init__(self, size: int = 58, parent=None):
+    expand_requested = Signal()
+
+    def __init__(self, size: int = 58, parent=None, *, expand_only=False):
         super().__init__(parent)
+        self.expand_only = expand_only
+        if expand_only:
+            self.setToolTip("Double-click to expand player")
+            self.setCursor(Qt.PointingHandCursor)
         self.setFixedSize(size, size)
         self.setMouseTracking(True)
         self._pixmap = QPixmap()
@@ -211,8 +217,18 @@ class _MiniCoverThumb(QWidget):
         self.update()
         self.seek_fraction.emit(frac)
 
+    def mouseDoubleClickEvent(self, e):
+        if self.expand_only and e.button() == Qt.LeftButton:
+            e.accept()
+            self.expand_requested.emit()
+            return
+        super().mouseDoubleClickEvent(e)
+
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
+            if self.expand_only:
+                e.accept()
+                return
             box, radius = self._track_box()
             frac, dist = _perimeter_locate(box, radius, e.position())
             if dist <= self.BORDER_HIT_PX:
@@ -304,11 +320,40 @@ class _MiniCoverThumb(QWidget):
         p.setPen(QPen(QColor(255, 255, 255, 64), 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         p.drawRoundedRect(box, radius, radius)
 
-        if self._progress > 0.0:
+        if not self.expand_only and self._progress > 0.0:
             prog_path = _rounded_perimeter_path(box, radius, self._progress)
             pen = QPen(QColor(theme.ACCENT_HI), 2.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
             p.setPen(pen)
             p.drawPath(prog_path)
+        p.end()
+
+
+class _ExpandPlayerButton(QToolButton):
+    """A small window expanding into a larger one, independent of system icon fonts."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setFixedSize(28, 28)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAccessibleName("Return to full player")
+        self.setToolTip("Return to full player")
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, 40 if self.isDown() else 26 if self.underMouse() else 12))
+        p.drawRoundedRect(QRectF(self.rect()), 8, 8)
+        p.setBrush(Qt.NoBrush)
+        pen = QPen(QColor(theme.TEXT), 1.4)
+        pen.setCapStyle(Qt.RoundCap)
+        p.setPen(pen)
+        p.drawRoundedRect(QRectF(5.5, 6.5, 17, 15), 2, 2)
+        p.drawLine(QPointF(9, 10), QPointF(13, 10))
+        p.drawLine(QPointF(9, 10), QPointF(9, 14))
+        p.drawLine(QPointF(9, 10), QPointF(14, 15))
+        p.fillRect(QRectF(15, 15, 5, 4), QColor(theme.ACCENT_HI))
         p.end()
 
 
@@ -328,28 +373,29 @@ class MiniPlayerBar(QWidget):
     mute_clicked = Signal()
     volume_changed = Signal(int)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, single_row=False):
         super().__init__(parent)
+        self.single_row = single_row
         self.setMouseTracking(True)
 
         # Единая сетка 2×7 гарантирует строго общую вертикальную ось для нижних и верхних контролов
         grid = QGridLayout(self)
-        grid.setContentsMargins(10, 10, 10, 10)
-        grid.setHorizontalSpacing(0)
-        grid.setVerticalSpacing(6)
-        grid.setRowMinimumHeight(0, 22)
-        grid.setRowMinimumHeight(1, 30)
-        grid.setColumnMinimumWidth(1, 8)
-        grid.setColumnMinimumWidth(2, 125)
-        grid.setColumnStretch(2, 1)
-        grid.setColumnMinimumWidth(3, 6)
-        grid.setColumnMinimumWidth(5, 6)
-        grid.setColumnMinimumWidth(6, 102)
+        if not single_row:
+            grid.setContentsMargins(10, 10, 10, 10)
+            grid.setHorizontalSpacing(0)
+            grid.setVerticalSpacing(6)
+            grid.setRowMinimumHeight(0, 22)
+            grid.setRowMinimumHeight(1, 30)
+            grid.setColumnMinimumWidth(1, 8)
+            grid.setColumnMinimumWidth(2, 125)
+            grid.setColumnStretch(2, 1)
+            grid.setColumnMinimumWidth(3, 6)
+            grid.setColumnMinimumWidth(5, 6)
+            grid.setColumnMinimumWidth(6, 102)
 
-        self.cover = _MiniCoverThumb(58, self)
+        self.cover = _MiniCoverThumb(46 if single_row else 58, self, expand_only=single_row)
         self.cover.seek_fraction.connect(self.seek_fraction_requested)
         self.cover.repeat_clicked.connect(self.repeat_clicked)
-        grid.addWidget(self.cover, 0, 0, 2, 1, Qt.AlignCenter)
 
         self.title_lbl = MarqueeLabel(
             "No audio loaded",
@@ -363,7 +409,6 @@ class MiniPlayerBar(QWidget):
         self.title_lbl.setMinimumWidth(80)
         self.title_lbl.setFixedHeight(22)
         self.title_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        grid.addWidget(self.title_lbl, 0, 2, Qt.AlignVCenter)
 
         ctrl = QHBoxLayout()
         ctrl.setContentsMargins(0, 0, 0, 0)
@@ -389,7 +434,6 @@ class MiniPlayerBar(QWidget):
         ctrl.addWidget(self.play_btn, 0, Qt.AlignVCenter)
         ctrl.addWidget(self.next_btn, 0, Qt.AlignVCenter)
         ctrl.addStretch(1)
-        grid.addLayout(ctrl, 1, 2)
 
         self.separator = QFrame(self)
         self.separator.setObjectName("MiniSep")
@@ -399,24 +443,13 @@ class MiniPlayerBar(QWidget):
             "stop:0 rgba(255,255,255,0), stop:0.22 rgba(255,255,255,38), "
             "stop:0.78 rgba(255,255,255,38), stop:1 rgba(255,255,255,0)); border: none;"
         )
-        grid.addWidget(self.separator, 0, 4, 2, 1, Qt.AlignCenter)
 
-        win_row = QHBoxLayout()
-        win_row.setContentsMargins(0, 0, 0, 0)
-        win_row.setSpacing(0)
         self.min_btn = self._chrome_btn("win_min", danger=False)
         self.min_btn.clicked.connect(self.minimize_clicked)
-        self.restore_btn = self._chrome_btn("win_restore", danger=False)
+        self.restore_btn = _ExpandPlayerButton(self) if single_row else self._chrome_btn("win_restore", danger=False)
         self.restore_btn.clicked.connect(self.restore_clicked)
         self.close_btn = self._chrome_btn("win_close", danger=True)
         self.close_btn.clicked.connect(self.close_clicked)
-        win_row.addWidget(self.min_btn, 0, Qt.AlignVCenter)
-        win_row.addStretch(1)
-        win_row.addWidget(self.restore_btn, 0, Qt.AlignVCenter)
-        win_row.addStretch(1)
-        win_row.addWidget(self.close_btn, 0, Qt.AlignVCenter)
-        grid.addLayout(win_row, 0, 6)
-
         vol_row = QHBoxLayout()
         vol_row.setContentsMargins(0, 0, 0, 0)
         vol_row.setSpacing(2)
@@ -431,7 +464,50 @@ class MiniPlayerBar(QWidget):
         self.vol.valueChanged.connect(self.volume_changed)
         vol_row.addWidget(self.mute_btn, 0, Qt.AlignVCenter)
         vol_row.addWidget(self.vol, 0, Qt.AlignVCenter)
-        grid.addLayout(vol_row, 1, 6)
+        if single_row:
+            self.cover.expand_requested.connect(self.restore_clicked)
+            self.title_lbl.hide()
+            self.min_btn.hide()
+            self.close_btn.hide()
+            self.separator.setFixedHeight(24)
+            ctrl.setSpacing(6)
+            grid.setContentsMargins(8, 5, 8, 0)
+            grid.setHorizontalSpacing(6)
+            grid.setVerticalSpacing(0)
+            grid.addWidget(self.cover, 0, 0)
+            grid.addLayout(ctrl, 0, 1)
+            grid.setColumnStretch(1, 1)
+            grid.addWidget(self.separator, 0, 2)
+            grid.addLayout(vol_row, 0, 3)
+            grid.addWidget(self.restore_btn, 0, 4)
+            self.progress = AppleSlider(track=3, fill=theme.ACCENT_HI, parent=self)
+            self.progress.setAccessibleName("Playback position")
+            self.progress.setFixedHeight(14)
+            self.progress.pad = 2
+            self.progress.setRange(0, 10000)
+            self.progress.valueChanged.connect(lambda value: self.seek_fraction_requested.emit(value / 10000))
+            grid.addWidget(self.progress, 1, 0, 1, 5)
+        else:
+            grid.addWidget(self.cover, 0, 0, 2, 1, Qt.AlignCenter)
+            grid.addWidget(self.title_lbl, 0, 2, Qt.AlignVCenter)
+            grid.addLayout(ctrl, 1, 2)
+            grid.addWidget(self.separator, 0, 4, 2, 1, Qt.AlignCenter)
+            win_row = QHBoxLayout()
+            win_row.setContentsMargins(0, 0, 0, 0)
+            win_row.setSpacing(0)
+            win_row.addWidget(self.min_btn, 0, Qt.AlignVCenter)
+            win_row.addStretch(1)
+            win_row.addWidget(self.restore_btn, 0, Qt.AlignVCenter)
+            win_row.addStretch(1)
+            win_row.addWidget(self.close_btn, 0, Qt.AlignVCenter)
+            grid.addLayout(win_row, 0, 6)
+
+            grid.addLayout(vol_row, 1, 6)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.single_row:
+            self.vol.setVisible(event.size().width() >= 310)
 
     @staticmethod
     def _icon_btn(icon_name: str, size: float, fixed: int) -> QToolButton:
@@ -485,12 +561,18 @@ class MiniPlayerBar(QWidget):
         self.next_btn.setEnabled(multi)
 
     def cancel_scrub(self):
-        self._scrubbing = False
-        self._clicking_repeat = False
-        self._press_pos = None
+        self.cover.cancel_scrub()
+        if self.single_row:
+            self.progress.setSliderDown(False)
 
     def set_progress(self, pos: float, duration: float):
-        self.cover.set_progress(pos, duration)
+        if self.single_row:
+            if self.isVisible() and not self.progress.isSliderDown():
+                self.progress.setEnabled(duration > 0)
+                with QSignalBlocker(self.progress):
+                    self.progress.setValue(round(10000 * pos / duration) if duration > 0 else 0)
+        else:
+            self.cover.set_progress(pos, duration)
 
     def set_repeat_mode(self, mode: str, *, flash: bool = False):
         self.cover.set_repeat_mode(mode, flash=flash)

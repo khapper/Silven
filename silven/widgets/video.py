@@ -56,7 +56,7 @@ class ClickOverlay(QWidget):
         self._drag_origin = None
         from PySide6.QtCore import QTimer
         self._cursor_timer = QTimer(self, singleShot=True, interval=1500)
-        self._cursor_timer.timeout.connect(lambda: self.setCursor(Qt.BlankCursor))
+        self._cursor_timer.timeout.connect(self._sleep_cursor)
         # Одиночный клик срабатывает с небольшой задержкой: если за это время пришёл
         # второй щелчок, это двойной клик (полный экран), и пауза не ставится.
         from PySide6.QtWidgets import QApplication
@@ -78,7 +78,27 @@ class ClickOverlay(QWidget):
         self.cancel_pointer()
         super().hideEvent(event)
 
+    def _video_actions(self):
+        if getattr(self._owner, "_system_frame", False):
+            actions = self._owner._titlebar.compact_bar
+            if actions.parentWidget() is self:
+                return actions
+        return None
+
+    def _sleep_cursor(self):
+        actions = self._video_actions()
+        if actions is not None and actions.isVisible():
+            if actions.underMouse():
+                self._cursor_timer.start()
+                return
+            actions.hide()
+        self.setCursor(Qt.BlankCursor)
+
     def _wake_cursor(self):
+        actions = self._video_actions()
+        if actions is not None and actions.isHidden() and self._owner._titlebar.compact_actions_wanted():
+            actions.show()
+            actions.sync_from_target()
         self.unsetCursor()
         self._cursor_timer.start()
 

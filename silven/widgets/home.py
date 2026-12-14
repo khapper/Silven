@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Callable
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
@@ -89,7 +90,7 @@ class Placeholder(QWidget):
     open_clicked = Signal()
     recent_clicked = Signal(str)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, animations: Callable[[], bool] | None = None):
         super().__init__(parent)
         self.setObjectName("Placeholder")
         self.setAttribute(Qt.WA_StyledBackground)
@@ -100,7 +101,7 @@ class Placeholder(QWidget):
         self._bg_path: Path | None = None  # см. set_background
         # Вместо встроенной картинки — магические круги на прозрачном фоне окна
         # (своя картинка из настроек и «без фона» работают как раньше).
-        self._magic = MagicBackdrop(self)
+        self._magic = MagicBackdrop(self, animations=animations)
         self._apply_art()
 
         title = QLabel(APP_NAME, objectName="Title", alignment=Qt.AlignCenter)
@@ -241,6 +242,10 @@ class Placeholder(QWidget):
             self._magic.start()
         else:
             self._magic.stop()
+
+    def sync_animations(self) -> None:
+        self._magic.sync()
+        self.update()
 
     def showEvent(self, e):
         super().showEvent(e)

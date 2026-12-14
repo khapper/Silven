@@ -132,6 +132,7 @@ _MDL2 = {
     "trash": "\ue74d",
     "save": "\ue74e",
     "layers": "\ue81e",
+    "more": "\ue712",
 }
 # Запасной вариант для систем без этих шрифтов.
 _FALLBACK = {
@@ -176,6 +177,7 @@ _FALLBACK = {
     "trash": "\U0001f5d1",
     "save": "\U0001f4be",
     "layers": "\u2750",
+    "more": "\u22ef",
 }
 assert set(_MDL2) == set(_FALLBACK), "наборы значков должны совпадать"
 
@@ -595,7 +597,7 @@ QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
 
 #ControlBar QToolButton {{
     color: {TEXT}; background: transparent; border: none; border-radius: 7px;
-    padding: 4px 7px; min-width: 18px; min-height: 22px;
+    padding: 2px 5px; min-width: 18px; min-height: 20px;
 }}
 #ControlBar QToolButton:hover {{ background: rgba(255,255,255,0.08); }}
 #ControlBar QToolButton:pressed {{ background: rgba(255,255,255,0.14); }}
@@ -604,16 +606,17 @@ QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
 #ControlBar QToolButton::menu-indicator {{ image: none; width: 0; }}
 #ControlBar[mini="true"] QToolButton {{ padding: 0px; }}
 #ControlBar QToolButton#PlayButton {{ padding: 0; border: none; background: transparent; }}
-#ControlBar QToolButton#SkipButton {{ min-width: 34px; max-width: 34px; padding: 4px 2px; font-size: 12px; }}
+#ControlBar QToolButton#SkipButton {{ min-width: 34px; max-width: 34px; padding: 2px 2px; font-size: 12px; }}
 #ControlBar[mini="true"] QToolButton#SkipButton {{ min-width: 30px; max-width: 30px; padding: 2px; }}
 #ControlBar[mini="true"] QToolButton#FileNavButton {{ padding: 0px; }}
-#ControlBar QToolButton#FrameButton {{ color: {TEXT}; font-size: 12px; padding: 4px 9px; }}
+#ControlBar QToolButton#FrameButton {{ color: {TEXT}; font-size: 12px; padding: 2px 7px; }}
 #ControlBar QToolButton#FrameButton:hover {{ color: {TEXT}; }}
-#ControlBar QToolButton#FileNavButton {{ color: {TEXT}; padding: 4px 6px; }}
+#ControlBar QToolButton#FileNavButton {{ color: {TEXT}; padding: 2px 5px; }}
 #ControlBar QToolButton#FileNavButton:hover {{ color: {TEXT}; }}
 #ControlBar QToolButton#FileNavButton:disabled {{ color: #74747a; }}
-#ControlBar QToolButton#SpeedButton {{ font-weight: 600; padding: 4px 0px; }}
+#ControlBar QToolButton#SpeedButton {{ font-weight: 600; padding: 2px 0px; }}
 #ControlBar QToolButton#SpeedButton[changed="true"] {{ color: {ACCENT}; }}
+#ControlBar QToolButton#MoreButton[changed="true"] {{ color: {ACCENT}; }}
 #ControlBar QToolButton#SubsButton {{
     font-size: 10px; font-weight: 700; color: {TEXT};
     border: 1.5px solid {SECONDARY}; border-radius: 4px; padding: 0 4px; min-width: 16px; min-height: 14px; margin: 4px 4px;
@@ -693,8 +696,8 @@ QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
     color: {SECONDARY}; background: transparent; border: none; border-radius: 5px; padding: 2px 6px;
 }}
 #Notice QToolButton#NoticeClose:hover {{ color: {TEXT}; background: rgba(255,255,255,0.08); }}
-#Notice QProgressBar {{ background: rgba(255,255,255,0.08); border: none; border-radius: 2px; }}
-#Notice QProgressBar::chunk {{ background: {ACCENT}; border-radius: 2px; }}
+#Notice QProgressBar {{ background: rgba(255,255,255,0.08); border: none; border-radius: 3px; }}
+#Notice QProgressBar::chunk {{ background: {ACCENT}; border-radius: 3px; }}
 #EditBar QLabel#Status {{ color: {TEXT}; }}
 #EditBar QLabel#Status[error="true"] {{ color: {DANGER}; }}
 #EditBar QPushButton#LinkButton {{

@@ -99,11 +99,14 @@ def heal_region(image: QImage, path: QPainterPath, *, cancel: Event | None = Non
         np, cv2 = _libraries()
         rgba = _pixels(patch, np)
         hole = np.frombuffer(mask.constBits(), np.uint8).reshape(h, -1)[:, :w] >= 128
-        if not np.any((~hole) & (rgba[:, :, 3] != 0)):
+        if stop.is_set() or not np.any((~hole) & (rgba[:, :, 3] != 0)):
             return QImage()
         missing = hole.astype(np.uint8)
         rgba[:, :, :3] = cv2.inpaint(rgba[:, :, :3], missing, 3, cv2.INPAINT_NS)
-        rgba[:, :, 3] = cv2.inpaint(rgba[:, :, 3], missing, 3, cv2.INPAINT_NS)
+        if stop.is_set():
+            return QImage()
+        if not np.all(rgba[:, :, 3] == 255):
+            rgba[:, :, 3] = cv2.inpaint(rgba[:, :, 3], missing, 3, cv2.INPAINT_NS)
     if stop.is_set():
         return QImage()
     result = image.convertToFormat(QImage.Format_ARGB32_Premultiplied).copy()
@@ -156,7 +159,7 @@ def snap_to_edge(image: QImage, point: QPointF, radius: int) -> QPointF:
                     for first, second in ((left, right), (top, bottom))
                     for shift in (0, 8, 16, 24)
                 )
-                score = contrast / (1 + 1.2 * distance / radius)
+                score = contrast / (1 + 2.0 * distance / radius)
                 if score > threshold:
                     best, threshold = (nx, ny), score
         return best
@@ -182,9 +185,13 @@ class RegionTools(QObject):
         self._color_timer = QTimer(self, singleShot=True, interval=65)
         self._color_timer.timeout.connect(self._preview_color)
         self._finished.connect(self._receive, Qt.QueuedConnection)
+        self._manual_straight = False
+        self._had_straight_drag = False
+        self._closed_outline: tuple[list[QPointF], list[QPainterPath], bool] | None = None
         self.clear()
 
     def clear(self):
+        self._outline_cache = None
         self._cancel_job()
         self._request = None
         self.preview = QImage()
@@ -202,8 +209,98 @@ class RegionTools(QObject):
         self._segments: list[QPainterPath] = []
         self._tip_path = QPainterPath()
         self._closing_path = False
+        self._closed_outline = None
+        self._had_straight_drag = False
         self.previous_selection = QPainterPath()
         self.combine = Qt.NoModifier
+
+    def set_manual_straight(self, on: bool) -> None:
+        on = bool(on)
+        if on == self._manual_straight:
+            return
+        self._manual_straight = on
+        if on and self.stroke is not None:
+            self._had_straight_drag = True
+        if self.magnetic_points and self.stroke and not self._closing_path:
+            if on:
+                self._cancel_job()
+                self._tip_path = QPainterPath()
+            else:
+                self._next_segment()
+            self.view.update()
+
+    def _clone_closed_outline(self) -> tuple[list[QPointF], list[QPainterPath], bool] | None:
+        if self._closed_outline is None:
+            return None
+        anchors, segments, mag = self._closed_outline
+        return ([QPointF(p) for p in anchors], [QPainterPath(s) for s in segments], mag)
+
+    def _save_closed_outline(self) -> None:
+        if self.stroke and len(self.stroke) >= 3:
+            self._closed_outline = (
+                [QPointF(p) for p in self.stroke],
+                [QPainterPath(s) for s in self._segments],
+                bool(self.magnetic_points),
+            )
+        else:
+            self._closed_outline = None
+
+    def snapshot_state(
+        self,
+        *,
+        selection: QPainterPath | None = None,
+        frame: OverlayLayer | None = None,
+        background: QImage | None = None,
+        original_path: QPainterPath | None = None,
+        selection_committed: bool | None = None,
+        closed_outline: tuple[list[QPointF], list[QPainterPath], bool] | None = None,
+    ) -> dict:
+        sel = QPainterPath(self.selection if selection is None else selection)
+        fr = frame if frame is not None else (
+            self.frame.copy() if self.frame is not None else None
+        )
+        bg = background if background is not None else (
+            QImage(self.background) if self.background is not None else None
+        )
+        orig = original_path if original_path is not None else (
+            QPainterPath(self.original_path) if self.original_path is not None else None
+        )
+        committed = self._selection_committed if selection_committed is None else bool(selection_committed)
+        closed = closed_outline if closed_outline is not None else self._clone_closed_outline()
+        return {
+            "selection": sel,
+            "frame": fr,
+            "background": bg,
+            "original_path": orig,
+            "selection_committed": committed,
+            "closed_outline": closed,
+            "previous_selection": QPainterPath(self.previous_selection),
+            "combine": self.combine,
+        }
+
+    def restore_state(self, state: dict) -> None:
+        self.clear()
+        self.selection = QPainterPath(state["selection"])
+        fr = state.get("frame")
+        self.frame = fr.copy() if fr is not None else None
+        bg = state.get("background")
+        self.background = QImage(bg) if bg is not None else None
+        orig = state.get("original_path")
+        self.original_path = QPainterPath(orig) if orig is not None else None
+        self._selection_committed = bool(state.get("selection_committed", False))
+        closed = state.get("closed_outline")
+        if closed is not None:
+            anchors, segments, mag = closed
+            self._closed_outline = (
+                [QPointF(p) for p in anchors],
+                [QPainterPath(s) for s in segments],
+                bool(mag),
+            )
+        prev = state.get("previous_selection")
+        self.previous_selection = QPainterPath(prev) if prev is not None else QPainterPath()
+        self.combine = state.get("combine", Qt.NoModifier)
+        self.view.changed.emit()
+        self.view.update()
 
     def _cancel_job(self):
         self._color_timer.stop()
@@ -224,7 +321,10 @@ class RegionTools(QObject):
     def source(self):
         editor = self.view.editor
         overlay = editor.overlay if editor.active_layer == "overlay" else None
-        return overlay.image if overlay is not None else self.view.image
+        if overlay is not None:
+            return overlay.image
+        base = self.view.editor.base_image
+        return base if base is not None else self.view.image
 
     def _point(self, base_point):
         editor = self.view.editor
@@ -250,6 +350,16 @@ class RegionTools(QObject):
         if self._request or not self.magnetic_points or not self.stroke:
             return
         i = len(self._segments)
+        if self._manual_straight and i >= len(self.stroke) - 1:
+            if self._closing_path:
+                outline = self._outline()
+                outline.closeSubpath()
+                self._save_closed_outline()
+                self.stroke = None
+                self.magnetic_points = self._closing_path = False
+                self._segments.clear()
+                self._select(outline)
+            return
         if i < len(self.stroke) - 1:
             end = self.stroke[i + 1]
         elif self._closing_path:
@@ -277,6 +387,7 @@ class RegionTools(QObject):
             outline = self._outline()
             outline.connectPath(path)
             outline.closeSubpath()
+            self._save_closed_outline()
             self.stroke = None
             self.magnetic_points = self._closing_path = False
             self._segments.clear()
@@ -290,7 +401,7 @@ class RegionTools(QObject):
         self._next_segment()
         self.view.update()
 
-    def hover(self, base_point):
+    def hover(self, base_point, modifiers=Qt.NoModifier):
         point = self._point(base_point)
         if self.stroke and (self.view.editor.tool == "polygon" or self.magnetic_points):
             if self._closing_path:
@@ -311,7 +422,13 @@ class RegionTools(QObject):
             if len(self.stroke) >= 3 and math.hypot(d.x(), d.y()) * self._scale() < 7:
                 self.finish_polygon()
             elif point != self.stroke[-1] and source.rect().contains(point.toPoint()):
-                if (self.magnetic_points and self._request is None and not self._tip_path.isEmpty()
+                if self.magnetic_points and self._manual_straight:
+                    self._cancel_job()
+                    if len(self._segments) == len(self.stroke) - 1:
+                        seg = QPainterPath(self.stroke[-1])
+                        seg.lineTo(point)
+                        self._segments.append(seg)
+                elif (self.magnetic_points and self._request is None and not self._tip_path.isEmpty()
                         and self._tip_path.currentPosition() == point):
                     self._segments.append(self._tip_path)
                 self._tip_path = QPainterPath()
@@ -337,7 +454,7 @@ class RegionTools(QObject):
             return
         old = self.selection
         self.clear()
-        if combine and (tool in LASSOS or tool == "magic_wand"):
+        if combine and not old.isEmpty() and (tool in LASSOS or tool == "magic_wand"):
             self.previous_selection = old
             self.combine = combine
         seed = QPoint(math.floor(point.x()), math.floor(point.y()))
@@ -349,6 +466,7 @@ class RegionTools(QObject):
             self._preview_color()
         else:
             self.stroke = [point]
+            self._had_straight_drag = self._manual_straight
             if tool == "magnetic_lasso":
                 self.live_outline = QPainterPath(point)
             self.view.update()
@@ -368,7 +486,7 @@ class RegionTools(QObject):
     def finish_polygon(self):
         if self.stroke and len(self.stroke) >= 3:
             self.polygon_tip = None
-            if self.magnetic_points:
+            if self.magnetic_points and not self._manual_straight:
                 self._closing_path = True
                 self._tip_path = QPainterPath()
                 self._next_segment()
@@ -376,7 +494,11 @@ class RegionTools(QObject):
                 return
             path = self._outline()
             path.closeSubpath()
+            self._save_closed_outline()
             self.stroke = None
+            self.magnetic_points = self._closing_path = False
+            self._segments.clear()
+            self._tip_path = QPainterPath()
             self._select(path)
 
     def select_all(self):
@@ -439,7 +561,11 @@ class RegionTools(QObject):
                     if math.hypot(d.x(), d.y()) * self._scale() < (6 if len(self.stroke) == 1 else 2):
                         return
                     radius = min(32, max(3, round(7 / self._scale())))
-                    self.live_outline.lineTo(snap_to_edge(source, point, radius))
+                    if self._manual_straight:
+                        self._had_straight_drag = True
+                        self.live_outline.lineTo(point)
+                    else:
+                        self.live_outline.lineTo(snap_to_edge(source, point, radius))
                 self.stroke.append(point)
         self.view.update()
 
@@ -467,6 +593,23 @@ class RegionTools(QObject):
             return self.handle_key("ESC")
         if self.stroke and (self.view.editor.tool == "polygon" or self.magnetic_points):
             return self.handle_key("BS")
+        if not self._selection_committed and self._closed_outline is not None:
+            anchors, segments, mag = self._closed_outline
+            self._closed_outline = None
+            self._cancel_job()
+            self.selection = QPainterPath()
+            self.frame = None
+            self.background = None
+            self.original_path = None
+            self.stroke = [QPointF(p) for p in anchors]
+            self._segments = [QPainterPath(s) for s in segments]
+            self.magnetic_points = bool(mag)
+            self._closing_path = False
+            self._tip_path = QPainterPath()
+            self.polygon_tip = None
+            self.view.changed.emit()
+            self.view.update()
+            return True
         previous = self.previous_selection
         self.clear()
         if not previous.isEmpty():
@@ -564,11 +707,16 @@ class RegionTools(QObject):
             return path
         return pen.createStroke(self._outline())
 
-    def _transform(self):
-        rect = self.frame.rect
-        xf = QTransform().translate(rect.center().x(), rect.center().y()).rotate(self.frame.angle)
+    @staticmethod
+    def _transform_for(rect: QRectF, angle: float, image_size: tuple[int, int]) -> QTransform:
+        w, h = max(1, image_size[0]), max(1, image_size[1])
+        xf = QTransform().translate(rect.center().x(), rect.center().y()).rotate(angle)
         xf.translate(-rect.width() / 2, -rect.height() / 2)
-        return xf.scale(rect.width() / self.frame.image.width(), rect.height() / self.frame.image.height())
+        return xf.scale(rect.width() / w, rect.height() / h)
+
+    def _transform(self):
+        img = self.frame.image
+        return self._transform_for(self.frame.rect, self.frame.angle, (img.width(), img.height()))
 
     def _paint_fragment(self, painter):
         painter.save()
@@ -581,6 +729,22 @@ class RegionTools(QObject):
     def _finish_drag(self):
         drag, self.drag = self.drag, None
         if drag.rect != self.frame.rect or drag.angle != self.frame.angle:
+            before_committed = self._selection_committed
+            img = self.frame.image
+            before_path = self._transform_for(drag.rect, drag.angle, (img.width(), img.height())).map(self.original_path)
+            before_frame = OverlayLayer(
+                QImage(img) if before_committed else QImage(),
+                QRectF(drag.rect),
+                drag.angle,
+            )
+            before_state = self.snapshot_state(
+                selection=before_path,
+                frame=before_frame,
+                background=QImage(self.background) if before_committed else None,
+                original_path=QPainterPath(self.original_path) if before_committed else None,
+                selection_committed=before_committed,
+                closed_outline=self._clone_closed_outline() if not before_committed else None,
+            )
             # На каждом шаге берём исходный фрагмент, без повторного ресемплинга.
             result = QImage(self.background)
             painter = QPainter(result)
@@ -588,7 +752,7 @@ class RegionTools(QObject):
             painter.end()
             self.selection = self._transform().map(self.original_path)
             self._selection_committed = True
-            self.view.apply_region_result(result)
+            self.view.apply_region_result(result, region_state=before_state)
 
     def release(self, base_point, modifiers=Qt.NoModifier):
         tool = self.view.editor.tool
@@ -601,12 +765,15 @@ class RegionTools(QObject):
                 self.magnetic_points = True
                 self.live_outline = None
                 self.view.changed.emit()
-                self.view._show_hint("Click anchors · Backspace to undo · Enter to close")
+                hint_fn = getattr(self.view, "_magnetic_lasso_hint", None)
+                self.view._show_hint(
+                    hint_fn() if hint_fn is not None else "Click anchors · Alt — straight line · Backspace to undo · Enter to close"
+                )
                 self.view.update()
                 return
             if tool == "heal":
                 self._submit(heal_region, self._heal_path())
-            elif tool == "magnetic_lasso" and len(self.stroke) >= 3:
+            elif tool == "magnetic_lasso" and len(self.stroke) >= 3 and not self._had_straight_drag:
                 radius = min(32, max(3, round(7 / self._scale())))
                 self._submit(trace_edges, self.stroke, radius)
             else:
@@ -615,6 +782,8 @@ class RegionTools(QObject):
                 if not path.boundingRect().isEmpty():
                     self._select(path)
             self.stroke = None
+            self.live_outline = None
+            self._had_straight_drag = False
         self.view.changed.emit()
         self.view.update()
 
@@ -622,6 +791,7 @@ class RegionTools(QObject):
         if self.selection.isEmpty():
             return False
         source = self.source()
+        before_state = self.snapshot_state()
         if outside:
             result = _mask(self.selection, source.rect())
             if result.isNull():
@@ -633,7 +803,7 @@ class RegionTools(QObject):
         else:
             result, _, _ = cut_selection(source, self.selection)
         self.clear()
-        self.view.apply_region_result(result)
+        self.view.apply_region_result(result, region_state=before_state)
         return True
 
     def _submit(self, operation, *args, segment=None):
@@ -711,6 +881,39 @@ class RegionTools(QObject):
         self.view.apply_region_result(result)
         return True
 
+    def _paint_cached_outline(self, painter, path):
+        # Rasterize the fill at screen resolution. Stroking the thousands of
+        # scan-line rectangles separately draws internal seams and stalls Qt.
+        device = painter.device()
+        ratio = device.devicePixelRatioF()
+        transform = painter.combinedTransform() * QTransform.fromScale(ratio, ratio)
+        width = round(device.width() * ratio) if device is self.view else device.width()
+        height = round(device.height() * ratio) if device is self.view else device.height()
+        key = (transform, width, height)
+        cached = self._outline_cache
+        if cached is None or cached[0] != key or cached[1] != path:
+            from .photo_algorithms.edges import selection_outline
+            try:
+                outline = selection_outline(path, transform, width, height)
+            except (ImportError, OSError):
+                # Freehand selections also work in builds without OpenCV.
+                outline = QImage()
+            if outline.isNull():
+                painter.save()
+                painter.setRenderHint(QPainter.Antialiasing, False)
+                painter.setPen(QPen(Qt.white, 0))
+                painter.drawPath(path)
+                painter.restore()
+                return
+            outline.setDevicePixelRatio(ratio)
+            self._outline_cache = (key, QPainterPath(path), outline)
+        else:
+            outline = cached[2]
+        painter.save()
+        painter.resetTransform()
+        painter.drawImage(QPointF(-2 / ratio, -2 / ratio), outline)
+        painter.restore()
+
     def paint(self, painter, target: QRectF):
         if self.stroke is None and self.selection.isEmpty():
             return
@@ -732,11 +935,14 @@ class RegionTools(QObject):
             if self.drag:
                 path = self._transform().map(self.original_path)
             painter.setBrush(Qt.NoBrush)
-            for color, width, style in ((Qt.black, 3, Qt.SolidLine), (Qt.white, 1.5, Qt.DashLine)):
-                pen = QPen(color, width, style)
-                pen.setCosmetic(True)
-                painter.setPen(pen)
-                painter.drawPath(path)
+            if self.stroke is None and (path.elementCount() > 256 or self.view.editor.tool == "magic_wand"):
+                self._paint_cached_outline(painter, path)
+            else:
+                for color, width, style in ((Qt.black, 3, Qt.SolidLine), (Qt.white, 1.5, Qt.DashLine)):
+                    pen = QPen(color, width, style)
+                    pen.setCosmetic(True)
+                    painter.setPen(pen)
+                    painter.drawPath(path)
             if self.magnetic_points and self.stroke:
                 painter.setBrush(QColor(theme.ACCENT))
                 painter.setPen(QPen(Qt.white, 0))

@@ -17,7 +17,8 @@ GITHUB_REPO = "khapper/Silven"
 RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
 CHECK_INTERVAL_S = 24 * 60 * 60  # не чаще раза в сутки
 
-_CHECK_SCHEDULED = False
+_START_DELAY_MS = 3000
+_RETRY_AFTER = 0.0
 
 
 @dataclass(frozen=True)
@@ -252,42 +253,55 @@ def _pick_active_window(fallback=None):
 
 
 def schedule_update_check(parent, cfg) -> None:
-    """Один раз за запуск (и не чаще раза в сутки) тихо проверить GitHub и показать лёгкий тост."""
-    global _CHECK_SCHEDULED
-    if _CHECK_SCHEDULED or not should_check_now(cfg):
+    """Schedule at most one check at a time without retaining a player window."""
+    if time.monotonic() < _RETRY_AFTER or not should_check_now(cfg):
         return
-    from PySide6.QtCore import QObject, QTimer, Signal
+    from weakref import ref
+
+    from PySide6.QtCore import QObject, Qt, QTimer, Signal
     from PySide6.QtWidgets import QApplication
     from shiboken6 import isValid
 
-    app = QApplication.instance()
-    owner = app if app is not None else parent
-    if owner is None:
+    owner = QApplication.instance()
+    if owner is None or getattr(owner, "_silven_update_bridge", None) is not None:
         return
-    _CHECK_SCHEDULED = True
+    fallback = ref(parent) if parent is not None else None
 
     class _Bridge(QObject):
         ready = Signal(object)
 
     bridge = _Bridge(owner)
 
+    def _finish() -> None:
+        if getattr(owner, "_silven_update_bridge", None) is bridge:
+            del owner._silven_update_bridge
+        bridge.deleteLater()
+
     def _on_ready(info) -> None:
+        global _RETRY_AFTER
+        _finish()
+        if info is None:
+            _RETRY_AFTER = time.monotonic() + 900
+            return
         cfg.set("update_last_check", time.time())
-        if info is None or not is_newer(info.version, __version__):
+        if not is_newer(info.version, __version__):
             return
         if str(getattr(cfg, "update_notified_version", "") or "") == info.version:
             return
-        target = _pick_active_window(parent)
+        target = _pick_active_window(fallback() if fallback else None)
         if target is None:
             return
         show_update_toast(target, info)
         cfg.set("update_notified_version", info.version)
 
-    bridge.ready.connect(_on_ready)
+    bridge.ready.connect(_on_ready, Qt.QueuedConnection)
     owner._silven_update_bridge = bridge
 
     def _kickoff() -> None:
-        if not isValid(owner) or not should_check_now(cfg):
+        if not isValid(owner):
+            return
+        if not should_check_now(cfg):
+            _finish()
             return
 
         def worker() -> None:
@@ -303,4 +317,4 @@ def schedule_update_check(parent, cfg) -> None:
 
         Thread(target=worker, daemon=True).start()
 
-    QTimer.singleShot(3000, owner, _kickoff)
+    QTimer.singleShot(_START_DELAY_MS, owner, _kickoff)

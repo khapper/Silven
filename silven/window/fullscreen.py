@@ -77,7 +77,7 @@ class FullscreenController:
                     QTimer.singleShot(0, self.sync_window_hud_geometry)
             else:
                 h._overlay_timer.start()
-        if obj is h and event.type() == QEvent.Resize:
+        if obj is h and event.type() == QEvent.Resize and not getattr(h, "_sizemove_active", False):
             QTimer.singleShot(0, h._fit_min_height)
         if obj is h and event.type() == QEvent.WindowStateChange:
             # «Поверх всех» включается в обход Qt (см. apply_on_top), и смена состояния
@@ -147,8 +147,8 @@ class FullscreenController:
             h._bottom_layout.setContentsMargins(0, 0, 0, 0)
             h._bottom_layout.setSpacing(8)
         elif h.backdrop:
-            h._bottom_layout.setContentsMargins(10, 8, 10, 10)
-            h._bottom_layout.setSpacing(8)
+            h._bottom_layout.setContentsMargins(10, 4, 10, 8)
+            h._bottom_layout.setSpacing(6)
         else:
             h._bottom_layout.setContentsMargins(0, 0, 0, 0)
             h._bottom_layout.setSpacing(0)
@@ -158,7 +158,7 @@ class FullscreenController:
         переносятся в несколько рядов) плюс полоска видео — иначе панели налезают.
         Читает _edit_visible()/_edit без ленивого создания EditBar."""
         h = self.host
-        if h.isFullScreen() or h.video_mini_active:
+        if h.isFullScreen() or h.video_mini_active or getattr(h, "_sizemove_active", False):
             return
         need = 340
         if h._edit_visible() and not self._window_hud:
@@ -193,6 +193,12 @@ class FullscreenController:
             h.stack.setContentsMargins(border, border, border, b_bot)
         want = (not h.idle and not h.crop_ctrl.cropping and h.isVisible()
                 and not h.isMinimized() and h.video_frame.isVisible())
+        if h._system_frame:
+            actions = h._titlebar.compact_bar
+            parent = h if h.idle else ov
+            if actions.parentWidget() is not parent:
+                actions.setParent(parent)
+                h._titlebar.sync_layout()
         if not want:
             ov.hide()
             return
@@ -203,6 +209,8 @@ class FullscreenController:
             ov.show()
             ov._wake_cursor()
             place_tool_overlay(h, ov, vf_tl.x(), vf_tl.y(), vf.width(), vf.height())
+        if h._system_frame:
+            h._titlebar.compact_bar.place_actions()
         if (h.isFullScreen() or h.video_mini_active or self._window_hud) and self._hud_shown():
             self.hud_win.raise_()  # плавающая панель — поверх слоя
         if getattr(h, "_titlebar", None) is not None:
@@ -481,6 +489,8 @@ class FullscreenController:
             self._enter_window_hud()
         else:
             self._exit_window_hud()
+        if getattr(h.cfg, "video_lock_aspect", False):
+            QTimer.singleShot(0, h._sync_locked_aspect)
 
     def _enter_window_hud(self) -> None:
         h = self.host

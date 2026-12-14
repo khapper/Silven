@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLayout,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QStackedLayout,
     QToolButton,
     QVBoxLayout,
@@ -205,6 +206,18 @@ class StatusIcon(QWidget):
         p.end()
 
 
+class _NoticeLabel(ElidedLabel):
+    """Подпись в Notice: занимает ровно ширину текста без разрывов, при тесноте обрезается."""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+
+    def minimumSizeHint(self) -> QSize:
+        sh = super().sizeHint()
+        return QSize(min(self.minimumWidth(), sh.width()), sh.height())
+
+
 class Notice(QFrame):
     """Плашка-уведомление о работе: значок, заголовок, подробности, прогресс, действия."""
 
@@ -216,12 +229,14 @@ class Notice(QFrame):
         super().__init__(parent)
         self.setObjectName("Notice")
         self.icon = StatusIcon()
-        self.title = ElidedLabel("")
+        self.title = _NoticeLabel("")
         self.title.setObjectName("NoticeTitle")
-        self.detail = ElidedLabel("")
+        self.detail = _NoticeLabel("")
         self.detail.setObjectName("NoticeDetail")
         self.bar = QProgressBar(textVisible=False, maximum=1000)
-        self.bar.setFixedHeight(4)
+        self.bar.setFixedHeight(6)
+        self.bar.setMinimumWidth(96)
+        self.bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.stop_btn = QPushButton("Stop", objectName="NoticeButton")
         self.reveal_btn = QPushButton("Show in Folder", objectName="NoticeButton")
         self.close_btn = QToolButton(text="✕", objectName="NoticeClose")
@@ -233,14 +248,13 @@ class Notice(QFrame):
         self.close_btn.clicked.connect(self.dismiss)
         self.close_btn.setToolTip("Dismiss")
 
-        h = QHBoxLayout(self)
-        h.setContentsMargins(8, 2, 6, 2)
-        h.setSpacing(8)
+        h = self._layout = QHBoxLayout(self)
+        h.setContentsMargins(10, 2, 8, 2)
+        h.setSpacing(10)
         h.addWidget(self.icon)
-        h.addWidget(self.title, 2)
-        h.addWidget(self.detail, 3)
-        self.bar.setFixedWidth(64)
-        h.addWidget(self.bar)
+        h.addWidget(self.title)
+        h.addWidget(self.detail)
+        h.addWidget(self.bar, 1)
         h.addWidget(self.stop_btn, 0, Qt.AlignVCenter)
         h.addWidget(self.reveal_btn, 0, Qt.AlignVCenter)
         h.addWidget(self.close_btn, 0, Qt.AlignVCenter)
@@ -251,6 +265,23 @@ class Notice(QFrame):
         self._passes = 1
         self._hide_timer = QTimer(self, singleShot=True)
         self._hide_timer.timeout.connect(self.dismiss)
+        self._sync_stretch()
+
+    def _sync_stretch(self):
+        bar_on = not self.bar.isHidden()
+        detail_on = not bar_on and not self.detail.isHidden()
+        title_on = not bar_on and not detail_on
+        self.title.setSizePolicy(
+            QSizePolicy.Preferred if title_on else QSizePolicy.Maximum,
+            QSizePolicy.Preferred,
+        )
+        self.detail.setSizePolicy(
+            QSizePolicy.Preferred if detail_on else QSizePolicy.Maximum,
+            QSizePolicy.Preferred,
+        )
+        self._layout.setStretchFactor(self.title, int(title_on))
+        self._layout.setStretchFactor(self.detail, int(detail_on))
+        self._layout.setStretchFactor(self.bar, int(bar_on))
 
     def dismiss(self):
         self._hide_timer.stop()
@@ -269,6 +300,7 @@ class Notice(QFrame):
         self.stop_btn.setVisible(not indeterminate)
         self.reveal_btn.hide()
         self.close_btn.hide()
+        self._sync_stretch()
         self.active.emit(True)
 
     def progress(self, f: float):
@@ -282,7 +314,7 @@ class Notice(QFrame):
         if f > 0.03 and elapsed > 1.5:
             left = elapsed * (1 - f) / f
             parts.append(f"about {fmt_time(left)} left" if left >= 1 else "almost done")
-        self.detail.setText("   ·   ".join(parts))
+        self.detail.setText(" · ".join(parts))
 
     def finish(self, kind: str, title: str, detail: str = "", can_reveal: bool = False,
                auto_hide_ms: int = 0):
@@ -295,6 +327,7 @@ class Notice(QFrame):
         self.stop_btn.hide()
         self.reveal_btn.setVisible(can_reveal)
         self.close_btn.show()
+        self._sync_stretch()
         set_prop(self, "kind", kind)
         self.active.emit(True)
         if auto_hide_ms:

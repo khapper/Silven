@@ -38,6 +38,10 @@ from ..titlebar import (
     WindowTitleController,
     window_frame_options,
     apply_custom_frame_margins,
+    apply_media_aspect_sizing_msg,
+    fit_window_aspect_preserving_size,
+    set_dwm_transitions_disabled,
+    set_win32_normal_rect,
     setup_window_chrome,
     snap_compact_window,
 )
@@ -126,6 +130,8 @@ class MainWindow(QMainWindow):
         self.ab = (None, None)
         self.idle = True
         self.fit_pending = False
+        self._aspect_sync_pending = False
+        self._sizemove_active = False
         self._auto_fit = False  # подгонять окно под видео (только пока размер не задан)
         self._fit_ready = False
         self._user_moved = False
@@ -160,7 +166,7 @@ class MainWindow(QMainWindow):
 
     def _init_ui(self):
         """Создать виджеты, раскладку центрального блока и шапку окна."""
-        self.placeholder = Placeholder()
+        self.placeholder = Placeholder(animations=lambda: self.cfg.animations)
         self.placeholder.set_background(self.cfg.background_path())
         self.placeholder.open_clicked.connect(self.open_dialog)
         self.placeholder.recent_clicked.connect(lambda p: self.request_open([p]))
@@ -203,7 +209,8 @@ class MainWindow(QMainWindow):
             on_settings=self.open_settings,
             is_busy=lambda: self.crop_ctrl.cropping or self.bar.dragging or QApplication.activePopupWidget() is not None,
         )
-        self.layout_.addWidget(self._titlebar.compact_bar)
+        if not self._system_frame:
+            self.layout_.addWidget(self._titlebar.compact_bar)
         self.layout_.addWidget(self.stack, 1)
         self.layout_.addWidget(self.bottom)
         self.setCentralWidget(self.central)
@@ -329,6 +336,7 @@ class MainWindow(QMainWindow):
     def nativeEvent(self, event_type, message):
         mini = getattr(self, "video_mini_active", False)
         move_sync = False
+        aspect_snapped = False
         if (sys.platform == "win32" and QApplication.platformName() == "windows"
                 and bytes(event_type) == b"windows_generic_MSG"):
             import ctypes
@@ -344,9 +352,11 @@ class MainWindow(QMainWindow):
                 if command == 0xF030 and mini:
                     QTimer.singleShot(0, self.exit_video_mini)
                     return True, 0
-            if mini and msg.message == 0x0231:
-                self._mini_moving = True
-                self.fullscreen.freeze_mini_motion()
+            if msg.message == 0x0231:  # WM_ENTERSIZEMOVE
+                self._sizemove_active = True
+                if mini:
+                    self._mini_moving = True
+                    self.fullscreen.freeze_mini_motion()
             if mini and msg.message == 0x0214 and msg.lParam:  # WM_SIZING — держим пропорции PiP
                 rect = wintypes.RECT.from_address(int(msg.lParam))
                 user32 = ctypes.windll.user32
@@ -368,13 +378,28 @@ class MainWindow(QMainWindow):
                 )
                 rect.left, rect.top, rect.right, rect.bottom = nl, nt, nr + frame_w, nb + frame_h
                 return True, 1
+            if (not mini and msg.message == 0x0214 and msg.lParam
+                    and not self.idle and not self._edit_active()
+                    and getattr(self.cfg, "video_lock_aspect", False)):
+                aspect_snapped = apply_media_aspect_sizing_msg(
+                    self,
+                    int(message),
+                    self.video_frame.aspect,
+                    chrome_h=self._media_chrome_height(),
+                )
             if mini and msg.message == 0x02E0:  # WM_DPICHANGED — пересчёт лимитов экрана и оверлеев
                 self._mini_screen_change()
             if (mini or self.fullscreen._window_hud) and msg.message in (0x0003, 0x0047):  # WM_MOVE / WM_WINDOWPOSCHANGED
                 move_sync = True
-            if mini and msg.message == 0x0232:  # WM_EXITSIZEMOVE
-                self._mini_moving = False
-                QTimer.singleShot(0, self, self._snap_video_mini)
+            if msg.message == 0x0232:  # WM_EXITSIZEMOVE
+                self._sizemove_active = False
+                if mini:
+                    self._mini_moving = False
+                    QTimer.singleShot(0, self, self._snap_video_mini)
+                elif not self.idle:
+                    self._fit_min_height()
+                    if not self._edit_active() and getattr(self.cfg, "video_lock_aspect", False):
+                        QTimer.singleShot(0, self, self._sync_locked_aspect)
         taskbar = getattr(self, "_taskbar", None)
         if taskbar is not None:
             handled, res = taskbar.handle_native_event(event_type, message)
@@ -387,6 +412,8 @@ class MainWindow(QMainWindow):
                 self.fullscreen.sync_mini_overlays()
                 self.fullscreen.sync_window_hud_geometry()
             return True, res
+        if aspect_snapped:
+            return True, 1
         out = super().nativeEvent(event_type, message)
         if move_sync:
             self.fullscreen._sync_click_overlay()
@@ -491,7 +518,10 @@ class MainWindow(QMainWindow):
                     QMessageBox.information(self, APP_NAME, "No available videos in this branch.")
                     return
                 branch_map, paths = map(list, zip(*available))
-                idx = branch_map.index(branch_index) if branch_index in branch_map else 0
+                if branch_index not in branch_map:
+                    QMessageBox.information(self, APP_NAME, "The selected video is no longer available.")
+                    return
+                idx = branch_map.index(branch_index)
                 if resume:
                     self.queue_store.set_active(branch_id, branch_map[idx])
                     self.sync_queue_branch_around_current(paths, idx, branch_map=branch_map)
@@ -673,20 +703,37 @@ class MainWindow(QMainWindow):
         self.editing.finish_panel_transition()
         edit = self.editing.existing_panel
         edit_visible = edit is not None and not edit.isHidden()
-        rect = self.normalGeometry() if was_maximized or self.isMinimized() else self.geometry()
+        is_maximized = self.isMaximized()
+        rect = self.normalGeometry() if was_maximized or is_maximized or self.isMinimized() else self.geometry()
         if not rect.isValid():
             rect = self.geometry()
         self._video_mini_restore = (QRect(rect), self.saveGeometry(), self.minimumSize(),
                                     self.maximumSize(), was_maximized, was_fullscreen, edit_visible)
-        self.video_mini_active = True
-        set_prop(self.central, "pip", "true")
-        self.showNormal()
-        if edit is not None:
-            edit.hide()
-        self._titlebar.set_mode("pip")
-        self._titlebar.sync_title()
-        self.fullscreen.enter_mini_hud()
-        self._layout_video_mini(rect, restore=True)
+        target, min_w, min_h, max_w, max_h = self._calc_video_mini_layout(rect, restore=True)
+        suppress_dwm = is_maximized or was_maximized or was_fullscreen
+        if suppress_dwm:
+            set_dwm_transitions_disabled(self, True)
+        self.setUpdatesEnabled(False)
+        try:
+            self.video_mini_active = True
+            set_prop(self.central, "pip", "true")
+            if edit is not None:
+                edit.hide()
+            self._titlebar.set_mode("pip")
+            self._titlebar.sync_title()
+            self.fullscreen.enter_mini_hud()
+            if is_maximized:
+                set_win32_normal_rect(self, target)
+            self.showNormal()
+            self.setMinimumSize(min_w, min_h)
+            self.setMaximumSize(max_w, max_h)
+            self.setGeometry(target)
+            self.fullscreen._sync_click_overlay()
+            self.fullscreen.sync_mini_overlays()
+        finally:
+            self.setUpdatesEnabled(True)
+            if suppress_dwm:
+                set_dwm_transitions_disabled(self, False)
 
     def _mini_screen_key(self):
         import hashlib
@@ -706,7 +753,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue(self._mini_screen_key(), [rect.width(), x, y])
         self.settings.setValue("video_mini_width", rect.width())
 
-    def _layout_video_mini(self, rect, *, restore=False):
+    def _calc_video_mini_layout(self, rect, *, restore=False) -> tuple[QRect, int, int, int, int]:
         aspect = self.video_frame.aspect or 16 / 9
         area, min_w, min_h, max_w, max_h = self._mini_size_bounds(aspect)
         pad = RESIZE_BORDER * 2 if self._titlebar.frameless_active else 0
@@ -733,13 +780,17 @@ class MainWindow(QMainWindow):
             pad=pad,
             by_height=False,
         )
+        target = QRect(rect.x(), rect.y(), width, height)
+        if anchor:
+            target.moveTo(area.x() + round(anchor[0] * (area.width() - width)),
+                          area.y() + round(anchor[1] * (area.height() - height)))
+        return self._inside_area(target, area), min_w, min_h, max_w, max_h
+
+    def _layout_video_mini(self, rect, *, restore=False):
+        target, min_w, min_h, max_w, max_h = self._calc_video_mini_layout(rect, restore=restore)
         self.setMinimumSize(min_w, min_h)
         self.setMaximumSize(max_w, max_h)
-        if anchor:
-            rect.moveTo(area.x() + round(anchor[0] * (area.width() - width)),
-                        area.y() + round(anchor[1] * (area.height() - height)))
-        target = QRect(rect.x(), rect.y(), width, height)
-        self.setGeometry(self._inside_area(target, area))
+        self.setGeometry(target)
         self.fullscreen._sync_click_overlay()
         self.fullscreen.sync_mini_overlays()
 
@@ -1182,6 +1233,7 @@ class MainWindow(QMainWindow):
         self.video_params = {}
         self.video_dec_params = {}
         self.fit_pending = self._auto_fit or bool(self.cfg.video_fit_window)
+        self._aspect_sync_pending = bool(getattr(self.cfg, "video_lock_aspect", False))
         self.placeholder.set_error("")
         self.reset_edit()
         self._reset_scrub()
@@ -1212,14 +1264,31 @@ class MainWindow(QMainWindow):
         if name == "video-out-params":
             dims = self._oriented_dims(value)
             if dims is not None:
-                self.video_frame.set_aspect(dims[0] / dims[1])
+                prev_aspect = self.video_frame.aspect
+                new_aspect = dims[0] / dims[1]
+                self.video_frame.set_aspect(new_aspect)
+                aspect_changed = prev_aspect is None or abs(prev_aspect - new_aspect) > 1e-3
+                if (
+                    not self.fit_pending
+                    and getattr(self.cfg, "video_lock_aspect", False)
+                    and (self._aspect_sync_pending or aspect_changed)
+                ):
+                    self._aspect_sync_pending = False
+                    self._sync_locked_aspect()
             return
         self.video_params = value
         if self.fit_pending:
             dims = self._oriented_dims(value)
             if dims is not None:
                 self.fit_pending = False
+                self._aspect_sync_pending = False
                 self._fit_to_video(*dims)
+        elif self._aspect_sync_pending:
+            dims = self._oriented_dims(value)
+            if dims is not None:
+                self._aspect_sync_pending = False
+                self.video_frame.set_aspect(dims[0] / dims[1])
+                self._sync_locked_aspect()
 
     def _on_playlist_or_title(self, name: str):
         if name == "playlist-pos" and self.queue_store.active_id() is not None:
@@ -1313,6 +1382,45 @@ class MainWindow(QMainWindow):
         self.playback._update_file_nav()
         self._sync_taskbar_state()
     def switch_file(self, step: int) -> None: self.playback.switch_file(step)
+    def _media_chrome_height(self) -> int:
+        if getattr(self, "layout_", None) is not None:
+            self.layout_.activate()
+        if self.stack.height() > 0 and self.height() >= self.stack.height():
+            return max(0, self.height() - self.stack.height())
+        tb = getattr(self, "_titlebar", None)
+        top_h = tb.compact_height() if (tb is not None and not self._system_frame) else 0
+        bot_h = 0
+        if self.bottom.parentWidget() is self.central and self.bottom.isVisible():
+            bot_h = self.bottom.height() or self.bottom.sizeHint().height()
+        return top_h + bot_h
+
+    def _edit_active(self) -> bool:
+        return (
+            self._edit_visible()
+            or self.editing.panel_animating
+            or self.bar.edit.isChecked()
+        )
+
+    def _sync_locked_aspect(self) -> None:
+        if (
+            not getattr(self.cfg, "video_lock_aspect", False)
+            or self.idle
+            or self.video_mini_active
+            or self._edit_active()
+            or self.isFullScreen()
+            or self.isMaximized()
+            or getattr(self, "_sizemove_active", False)
+        ):
+            return
+        aspect = self.video_frame.aspect
+        if not aspect or aspect <= 0.05:
+            return
+        fit_window_aspect_preserving_size(
+            self,
+            aspect,
+            chrome_h=self._media_chrome_height(),
+        )
+
     def _fit_to_video(self, dw: int, dh: int) -> None: self.playback._fit_to_video(dw, dh)
     def now(self) -> float: return self.playback.now()
     def toggle_pause(self) -> None: self.playback.toggle_pause()
@@ -1549,6 +1657,7 @@ class MainWindow(QMainWindow):
         from ..settings_ui import SettingsDialog
 
         fit_was_enabled = self.cfg.video_fit_window
+        lock_was_enabled = self.cfg.video_lock_aspect
         if self.video_mini_active:
             self.fullscreen._hide_mini_hud(animate=False)
         dlg = SettingsDialog(self.cfg, self, mode="video")
@@ -1564,15 +1673,20 @@ class MainWindow(QMainWindow):
             self.player.osd_enabled = self.cfg.show_osd
             self.player.set_screenshots(self.cfg.screenshots_path(), self.cfg.screenshot_format)
             self.placeholder.set_background(self.cfg.background_path())
+            self.placeholder.sync_animations()
             if self.cfg.video_fit_window and not fit_was_enabled and not self.idle and self.video_params:
                 dims = self._oriented_dims(self.video_params)
                 if dims is not None:
                     self._fit_to_video(*dims)
+            elif self.cfg.video_lock_aspect and not lock_was_enabled and not self.idle and not self.video_mini_active:
+                self._sync_locked_aspect()
             if getattr(self, "_titlebar", None) is not None:
                 self._titlebar.set_mode("pip" if self.video_mini_active else "compact")
                 self._titlebar.restyle()
                 QTimer.singleShot(0, self._fit_min_height)
             self.fullscreen.sync_autohide_mode()
+            if self.cfg.video_lock_aspect and not self.idle and not self.video_mini_active:
+                QTimer.singleShot(0, self._sync_locked_aspect)
 
     def _video_menu_qss(self) -> str:
         panel = theme._rgba(
