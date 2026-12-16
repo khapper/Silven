@@ -1277,6 +1277,7 @@ class QueueSidebar(QFrame):
             return
         idx = item.data(ROLE_INDEX)
         if isinstance(idx, int):
+            self.list.clearSelection()
             self.search.clearFocus()
             win = self.window()
             if win is not None:

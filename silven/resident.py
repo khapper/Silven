@@ -444,7 +444,7 @@ class ResidentHost(QObject):
         if self._settings_dlg is not None:
             self._bring_to_front(self._settings_dlg)
             return
-        dlg = SettingsDialog(Settings(), mode="video")
+        dlg = SettingsDialog(Settings(), mode="general")
         dlg.setAttribute(Qt.WA_DeleteOnClose, True)
         dlg.destroyed.connect(self._settings_closed)
         self._settings_dlg = dlg

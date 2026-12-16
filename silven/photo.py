@@ -36,7 +36,7 @@ from PySide6.QtCore import (
     QVariantAnimation,
     Signal,
 )
-from PySide6.QtGui import QColor, QCursor, QIcon, QImage, QPainter, QPen, QPixmap, QTransform
+from PySide6.QtGui import QColor, QCursor, QFont, QIcon, QImage, QPainter, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -307,6 +307,12 @@ class PhotoView(QWidget):
         self._hover_pos: QPointF | None = None
         self._space_pan = False
         self._held_straight_keys: set[str] = set()
+        self._held_pick_keys: set[str] = set()
+        self._quick_pick_dragging = False
+        self._quick_pick_picked = False
+        self._quick_pick_prev_color: QColor | None = None
+        self._size_preview_timer = QTimer(self, singleShot=True, interval=450)
+        self._size_preview_timer.timeout.connect(self.update)
         self._pre_crop_state: tuple[str, object] | None = None
         self._stroke_anchor: QPointF | None = None
         self._stroke_smooth: tuple[QPointF, QPointF] | None = None
@@ -1041,6 +1047,10 @@ class PhotoView(QWidget):
             self.editor.last_draw_tool = tool
         elif tool in SHAPE_TOOLS:
             self.editor.last_shape_tool = tool
+        elif tool in ("eraser", "magic_erase", "heal"):
+            self.editor.last_eraser_tool = tool
+        elif tool in ("rectangle", "ellipse", "lasso", "polygon", "magnetic_lasso", "magic_wand"):
+            self.editor.last_select_tool = tool
         if tool == "eyedropper":
             self._eyedropper_return_tool = (
                 prev_tool if prev_tool in (*DRAW_TOOLS, *SHAPE_TOOLS, "text")
@@ -1086,13 +1096,26 @@ class PhotoView(QWidget):
         self.changed.emit()
         self.update()
 
-    def set_brush_color(self, color: QColor):
+    def set_brush_color(self, color: QColor, *, remember: bool = True):
+        if remember:
+            self.editor.remember_color(color)
         self.editor.brush_color = QColor(color)
         if self._shape_session is not None:
             self._shape_session.shape.color = QColor(color)
         if self._text_box is not None:
             self._text_box.color = QColor(color)
             self._sync_text_edit()
+        self.changed.emit()
+        self.update()
+
+    def swap_brush_colors(self):
+        col = self.editor.swap_colors()
+        if self._shape_session is not None:
+            self._shape_session.shape.color = QColor(col)
+        if self._text_box is not None:
+            self._text_box.color = QColor(col)
+            self._sync_text_edit()
+        self._show_hint(f"Color {col.name().upper()}")
         self.changed.emit()
         self.update()
 
@@ -1188,12 +1211,14 @@ class PhotoView(QWidget):
     def _step_tool_size(self, delta: int):
         if self.active_tool in SHAPE_TOOLS:
             self.set_shape_width(self.editor.shape_width + delta)
+            self._size_preview_timer.start()
         elif self.active_tool == "text":
             st = self.editor.text_style.copy()
             st.font_size = max(6, min(999, st.font_size + delta * 2))
             self.set_text_style(st)
         else:
             self.set_brush_size(self.editor.brush_size + delta)
+            self._size_preview_timer.start()
 
     def set_brush_size(self, size: int):
         self.editor.brush_size = max(1, min(180, int(size)))
@@ -1596,6 +1621,16 @@ class PhotoView(QWidget):
                     self.set_brush_color(picked)
                     self._show_hint(f"Picked {picked.name().upper()}")
                 self.set_tool(self._eyedropper_return_tool or "brush")
+            elif self._is_quick_pick_held(e.modifiers(), allow_picked=True):
+                pt = self._to_image(e.position())
+                picked = self.editor.pick_color(pt, self.image)
+                self._quick_pick_dragging = True
+                self._quick_pick_picked = False
+                self._quick_pick_prev_color = QColor(self.editor.brush_color)
+                if picked is not None:
+                    self.set_brush_color(picked, remember=False)
+                e.accept()
+                return
             elif self.active_tool in DRAW_TOOLS and not self._space_pan and not self.image.isNull():
                 pt = self._to_image(e.position())
                 self._erase_last = pt
@@ -1690,6 +1725,15 @@ class PhotoView(QWidget):
     def mouseMoveEvent(self, e):
         previous = self._hover_pos or e.position()
         self._hover_pos = e.position()
+        if self._quick_pick_dragging and (e.buttons() & Qt.LeftButton) and not self.image.isNull():
+            picked = self.editor.pick_color(self._to_image(e.position()), self.image)
+            if picked is not None:
+                self.set_brush_color(picked, remember=False)
+            self.update()
+            e.accept()
+            return
+        if (self.active_tool == "eyedropper" or self._is_quick_pick_held(e.modifiers())) and not self.image.isNull():
+            self.update()
         if self.active_tool in REGION_TOOLS and self._drag is None:
             self.regions.set_manual_straight(self._is_straight_held(e.modifiers()))
             pt = self._to_image(e.position())
@@ -1918,6 +1962,21 @@ class PhotoView(QWidget):
             self._start_text_box(start_img)
 
     def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self._quick_pick_dragging:
+            self._quick_pick_dragging = False
+            self._quick_pick_picked = True
+            prev = self._quick_pick_prev_color
+            self._quick_pick_prev_color = None
+            cur = self.editor.brush_color
+            if prev is not None and prev.isValid() and prev.name().lower() != cur.name().lower():
+                self.editor.prev_brush_color = QColor(prev)
+            self.editor.remember_color(cur)
+            self._show_hint(f"Picked {cur.name().upper()}")
+            self._restore_tool_cursor()
+            self.changed.emit()
+            self.update()
+            e.accept()
+            return
         if (e.button() == Qt.LeftButton and self.active_tool in REGION_TOOLS
                 and self._drag is None):
             self.regions.set_manual_straight(self._is_straight_held(e.modifiers()))
@@ -2082,7 +2141,10 @@ class PhotoView(QWidget):
             self.set_tool("view")
             self._show_hint("Pan mode")
             return True
-        if name == "SPACE" and self.active_tool in ("eraser", "restore", *DRAW_TOOLS, *SHAPE_TOOLS, *REGION_TOOLS):
+        if name == "SPACE" and (
+            self.editing
+            or self.active_tool in ("eraser", "restore", "eyedropper", "move", "text", *DRAW_TOOLS, *SHAPE_TOOLS, *REGION_TOOLS)
+        ):
             self._space_pan = True
             self.setCursor(Qt.OpenHandCursor)
             return True
@@ -2105,6 +2167,7 @@ class PhotoView(QWidget):
             "b": lambda: self.set_tool("view" if self.active_tool == "eraser" else "eraser"),
             "u": lambda: self.set_tool("view" if self.active_tool == "restore" else "restore"),
             "i": lambda: self.set_tool("eyedropper"),
+            "x": self.swap_brush_colors,
             "[": lambda: self._step_tool_size(-2),
             "]": lambda: self._step_tool_size(2),
             "Ctrl+z": self.undo_edit,
@@ -2146,6 +2209,52 @@ class PhotoView(QWidget):
                 return True
         return False
 
+    def _quick_pick_bindings(self) -> list[str]:
+        win = self.window()
+        owner = getattr(win, "owner", win)
+        bindings = getattr(owner, "_photo_bindings", None)
+        if isinstance(bindings, dict) and "quick_eyedropper" in bindings:
+            return list(bindings["quick_eyedropper"])
+        return ["ALT"]
+
+    def _can_quick_pick(self) -> bool:
+        if self.image.isNull() or self._space_pan or self.cropping:
+            return False
+        if self._text_edit is not None and self._text_edit.isVisible() and self._text_edit.hasFocus():
+            return False
+        return self.active_tool in ("brush", "highlighter", "soft_brush", *SHAPE_TOOLS, "text")
+
+    def _is_quick_pick_held(self, modifiers=None, *, allow_picked: bool = False) -> bool:
+        if not self._can_quick_pick():
+            return False
+        if self._quick_pick_picked and not allow_picked:
+            return False
+        mods = QApplication.keyboardModifiers() if modifiers is None else modifiers
+        for b in self._quick_pick_bindings():
+            if b == "ALT" and (mods & Qt.AltModifier):
+                return True
+            if b == "CTRL" and (mods & Qt.ControlModifier):
+                return True
+            if b == "SHIFT" and (mods & Qt.ShiftModifier):
+                return True
+            if b in self._held_pick_keys:
+                return True
+        return False
+
+    def _restore_tool_cursor(self) -> None:
+        if self._space_pan:
+            self.setCursor(Qt.OpenHandCursor)
+        elif self._is_quick_pick_held() or self.active_tool == "eyedropper":
+            self.setCursor(Qt.CrossCursor)
+        elif self.active_tool in ("eraser", "restore", *DRAW_TOOLS):
+            self.setCursor(Qt.BlankCursor)
+        elif self.active_tool == "text":
+            self.setCursor(Qt.IBeamCursor)
+        elif self.active_tool in (*SHAPE_TOOLS, *REGION_TOOLS):
+            self.setCursor(Qt.CrossCursor)
+        else:
+            self.unsetCursor()
+
     def keyPressEvent(self, e):
         if self.active_tool == "magnetic_lasso" and not e.isAutoRepeat():
             binds = self._straight_bindings()
@@ -2159,6 +2268,19 @@ class PhotoView(QWidget):
                 if mod in binds:
                     e.accept()
                     return
+        if self._can_quick_pick() and not e.isAutoRepeat():
+            pbinds = self._quick_pick_bindings()
+            mod = modifier_name(e)
+            kn = key_name(e)
+            if kn and kn in pbinds:
+                self._held_pick_keys.add(kn)
+            if (mod in pbinds) or (kn in pbinds):
+                self._quick_pick_picked = False
+                self._restore_tool_cursor()
+                self.update()
+                if mod in pbinds:
+                    e.accept()
+                    return
         super().keyPressEvent(e)
 
     def keyReleaseEvent(self, e):
@@ -2166,10 +2288,19 @@ class PhotoView(QWidget):
             self._end_space_pan()
         if not e.isAutoRepeat():
             binds = self._straight_bindings()
+            pbinds = self._quick_pick_bindings()
             mod = modifier_name(e)
             kn = key_name(e)
             if kn:
                 self._held_straight_keys.discard(kn)
+                self._held_pick_keys.discard(kn)
+            if (mod in pbinds) or (kn in pbinds):
+                self._quick_pick_picked = False
+                self._restore_tool_cursor()
+                self.update()
+                if self._can_quick_pick() and mod in pbinds:
+                    e.accept()
+                    return
             if self._regions is not None and (mod in binds or kn in binds or not self._held_straight_keys):
                 self._regions.set_manual_straight(self._is_straight_held(e.modifiers()))
                 if self.active_tool == "magnetic_lasso" and mod in binds:
@@ -2181,6 +2312,8 @@ class PhotoView(QWidget):
         if self._layer_drag:
             self._finish_transform(cancel=True)
         self._held_straight_keys.clear()
+        self._held_pick_keys.clear()
+        self._quick_pick_dragging = False
         if self._regions is not None:
             self._regions.set_manual_straight(False)
         self._end_space_pan()
@@ -2191,14 +2324,7 @@ class PhotoView(QWidget):
             return
         self._space_pan = False
         self._drag = None
-        if self.active_tool in ("eraser", "restore", *DRAW_TOOLS):
-            self.setCursor(Qt.BlankCursor)
-        elif self.active_tool == "text":
-            self.setCursor(Qt.IBeamCursor)
-        elif self.active_tool in (*SHAPE_TOOLS, *REGION_TOOLS):
-            self.setCursor(Qt.CrossCursor)
-        else:
-            self.unsetCursor()
+        self._restore_tool_cursor()
 
     def _on_hint_timeout(self):
         if not getattr(self.window(), "pure_mode", False):
@@ -2397,13 +2523,58 @@ class PhotoView(QWidget):
         if pure:
             self._last_drawn_rect = img_rect.toAlignedRect().adjusted(-2, -2, 2, 2)
 
-        if not pure and self.active_tool in ("eraser", "restore", *DRAW_TOOLS) and self._hover_pos is not None:
-            diam = max(4.0, self.editor.brush_size * s)
+        show_pick_loupe = (
+            not pure
+            and self._hover_pos is not None
+            and not self.image.isNull()
+            and (self.active_tool == "eyedropper" or self._is_quick_pick_held())
+        )
+        if show_pick_loupe:
+            picked = self.editor.pick_color(self._to_image(self._hover_pos), self.image)
+            if picked is not None:
+                p.save()
+                p.setRenderHint(QPainter.Antialiasing, True)
+                cx, cy = self._hover_pos.x(), self._hover_pos.y()
+                r = 17.0
+                ring_rect = QRectF(cx - r, cy - r, r * 2, r * 2)
+                # Верхняя дуга — новый цвет под курсором, нижняя — текущий цвет
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(QColor(0, 0, 0, 175), 6.2, Qt.SolidLine, Qt.FlatCap))
+                p.drawEllipse(ring_rect)
+                p.setPen(QPen(picked, 4.2, Qt.SolidLine, Qt.FlatCap))
+                p.drawArc(ring_rect, 0, 180 * 16)
+                p.setPen(QPen(self.editor.brush_color, 4.2, Qt.SolidLine, Qt.FlatCap))
+                p.drawArc(ring_rect, 180 * 16, 180 * 16)
+                p.setPen(QPen(QColor(255, 255, 255, 210), 1.0))
+                p.drawEllipse(QRectF(cx - r - 2.3, cy - r - 2.3, (r + 2.3) * 2, (r + 2.3) * 2))
+                # Компактный #HEX бейдж под кольцом
+                hex_txt = picked.name().upper()
+                bf = QFont("Segoe UI", 8, QFont.DemiBold)
+                p.setFont(bf)
+                fm = p.fontMetrics()
+                bw = fm.horizontalAdvance(hex_txt) + 12
+                bh = fm.height() + 4
+                bx = max(4.0, min(self.width() - bw - 4.0, cx - bw * 0.5))
+                by = cy + r + 7.0
+                if by + bh > self.height() - 4:
+                    by = cy - r - bh - 7.0
+                p.setPen(QPen(QColor(255, 255, 255, 45), 1.0))
+                p.setBrush(QColor(18, 18, 22, 220))
+                p.drawRoundedRect(QRectF(bx, by, bw, bh), 5, 5)
+                p.setPen(QColor("#ffffff"))
+                p.drawText(QRectF(bx, by, bw, bh), Qt.AlignCenter, hex_txt)
+                p.restore()
+        elif not pure and self._hover_pos is not None and (
+            self.active_tool in ("eraser", "restore", *DRAW_TOOLS)
+            or (self._size_preview_timer.isActive() and self.active_tool in SHAPE_TOOLS)
+        ):
+            size_val = self.editor.shape_width if self.active_tool in SHAPE_TOOLS else self.editor.brush_size
+            diam = max(4.0, size_val * s)
             p.setRenderHint(QPainter.Antialiasing)
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(QColor(0, 0, 0, 170), 2.5))
             p.drawEllipse(self._hover_pos, diam * 0.5, diam * 0.5)
-            if self.active_tool in ("brush", "highlighter", "soft_brush"):
+            if self.active_tool in ("brush", "highlighter", "soft_brush", *SHAPE_TOOLS):
                 ring_col = QColor(
                     self.editor.brush_color.red(),
                     self.editor.brush_color.green(),
@@ -2810,6 +2981,7 @@ class PhotoWindow(QWidget):
         eb.deselect_clicked.connect(self._cancel_pending_edit)
         eb.brush_color_changed.connect(self.view.set_brush_color)
         eb.brush_opacity_changed.connect(self.view.set_brush_opacity)
+        eb.swap_colors_clicked.connect(self.view.swap_brush_colors)
         eb.add_layer_clicked.connect(self.choose_overlay_file)
         eb.remove_layer_clicked.connect(self.view.remove_overlay)
         eb.undo_clicked.connect(self.view.undo_edit)
@@ -3345,6 +3517,7 @@ class PhotoWindow(QWidget):
             "eraser": lambda: (self.exit_pure_mode(), v.set_tool("view" if v.active_tool == "eraser" else "eraser")),
             "restore": lambda: (self.exit_pure_mode(), v.set_tool("view" if v.active_tool == "restore" else "restore")),
             "eyedropper": lambda: (self.exit_pure_mode(), v.set_tool("eyedropper")),
+            "swap_colors": lambda: (self.exit_pure_mode(), v.swap_brush_colors()),
             "brush_smaller": lambda: v._step_tool_size(-2),
             "brush_larger": lambda: v._step_tool_size(2),
             "overlay_file": lambda: (self.exit_pure_mode(), self.choose_overlay_file()),
@@ -3390,7 +3563,16 @@ class PhotoWindow(QWidget):
         if name and self.view.handle_key(name, is_repeat=e.isAutoRepeat()):
             e.accept()
             return
+        self.view.keyPressEvent(e)
+        if e.isAccepted():
+            return
         super().keyPressEvent(e)
+
+    def keyReleaseEvent(self, e):
+        self.view.keyReleaseEvent(e)
+        if e.isAccepted():
+            return
+        super().keyReleaseEvent(e)
 
     # --- окно ------------------------------------------------------------------------
     def toggle_fullscreen(self):

@@ -795,6 +795,7 @@ class _TrackList(QListWidget):
             if (pos - press[0]).manhattanLength() < QApplication.startDragDistance():
                 item = self.itemAt(pos)
                 if item is not None and str(item.data(ROLE_PATH) or "") == press[1]:
+                    self.clearSelection()
                     self.track_activated.emit(item)
 
     def contextMenuEvent(self, e):

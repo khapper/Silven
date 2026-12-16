@@ -124,6 +124,8 @@ PHOTO_ACTIONS = [
     Action("eraser", "Eraser tool", "Editing & layers", ("b",)),
     Action("restore", "Restore erased tool", "Editing & layers", ("u",)),
     Action("eyedropper", "Eyedropper", "Editing & layers", ("i",)),
+    Action("quick_eyedropper", "Quick eyedropper (hold)", "Editing & layers", ("ALT",)),
+    Action("swap_colors", "Swap last two colors", "Editing & layers", ("x",)),
     Action("magnetic_lasso_straight", "Magnetic lasso: straight line (hold)", "Editing & layers", ("ALT",)),
     Action("brush_smaller", "Smaller brush / eraser", "Editing & layers", ("[",), True),
     Action("brush_larger", "Larger brush / eraser", "Editing & layers", ("]",), True),
@@ -187,7 +189,7 @@ _NAMES = {
     "ALT": "Alt", "CTRL": "Ctrl", "SHIFT": "Shift",
 }
 
-HOLD_ACTIONS = {"magnetic_lasso_straight"}
+HOLD_ACTIONS = {"magnetic_lasso_straight", "quick_eyedropper"}
 
 
 def display(key: str) -> str:

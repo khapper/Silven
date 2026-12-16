@@ -530,16 +530,29 @@ QMenu {{
     background: {ELEVATED}; color: {TEXT}; {POPUP_FRAME} padding: 5px;
 }}
 /* Панель просмотра фото */
-#PhotoToolbar, #PhotoEditBar {{ background: {_rgba(PANEL, PANEL_ALPHA + 0.02)}; border: 1px solid rgba(255,255,255,0.08);
+#PhotoToolbar, #PhotoEditBar {{ background: {_rgba(PANEL, PANEL_ALPHA + 0.02)}; border: 1px solid rgba(255,255,255,0.09);
                  border-radius: 18px; }}
-#PhotoToolbar QToolButton, #PhotoEditBar QToolButton {{ color: {TEXT}; background: transparent; border: none;
+#TextOptionsPopup {{ background: transparent; border: none; }}
+#PhotoToolbar QToolButton, #PhotoEditBar QToolButton, #TextOptionsPopup QToolButton {{ color: {TEXT}; background: transparent; border: none;
                              border-radius: 8px; padding: 5px 7px; min-width: 18px; }}
 #PhotoEditBar QToolButton#PhotoEditButton {{ min-width: 18px; max-width: 18px; padding: 5px 6px; }}
-#PhotoToolbar QToolButton:hover, #PhotoEditBar QToolButton:hover {{ background: rgba(255,255,255,0.10); }}
+#PhotoEditBar QToolButton#PhotoSplitButton {{ padding: 5px 17px 5px 7px; }}
+#PhotoToolbar QToolButton:hover, #PhotoEditBar QToolButton:hover, #TextOptionsPopup QToolButton:hover {{ background: rgba(255,255,255,0.10); }}
 #PhotoToolbar QToolButton:checked, #PhotoEditBar QToolButton:checked {{ background: {ACCENT}; color: #ffffff; }}
-#PhotoToolbar QToolButton:disabled, #PhotoEditBar QToolButton:disabled {{ color: #48484a; }}
-#PhotoToolbar QLabel#PhotoCounter, #PhotoEditBar QLabel#PhotoCounter {{ color: {SECONDARY}; }}
-#PhotoToolbar QFrame#PhotoSep, #PhotoEditBar QFrame#PhotoSep {{ background: rgba(255,255,255,0.12); }}
+#PhotoEditBar QFrame#PhotoPillGroup {{ background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.07); border-radius: 9px; }}
+#PhotoEditBar QFrame#PhotoPillGroup QToolButton {{ border-radius: 7px; padding: 4px 6px; }}
+#PhotoEditBar QFrame#PhotoPillGroup QToolButton#PhotoEditButton {{ min-width: 16px; max-width: 16px; padding: 4px 5px; }}
+#PhotoEditBar QFrame#PhotoPillGroup QToolButton:checked,
+#PhotoEditBar QToolButton[pillOption="true"]:checked,
+#TextOptionsPopup QToolButton:checked {{ background: rgba(255,255,255,0.20); color: #ffffff; }}
+#PhotoEditBar QFrame#PhotoPillGroup QToolButton[layerTab="true"]:checked {{ background: {ACCENT}; color: #ffffff; }}
+#TextOptionsPopup QToolButton#TextPresetBtn {{ background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); border-radius: 9px; padding: 6px 8px; }}
+#TextOptionsPopup QToolButton#TextPresetBtn:hover {{ background: rgba(255,255,255,0.11); border-color: rgba(255,255,255,0.16); }}
+#PhotoToolbar QToolButton:disabled, #PhotoEditBar QToolButton:disabled, #TextOptionsPopup QToolButton:disabled {{ color: #48484a; }}
+#PhotoToolbar QLabel#PhotoCounter, #PhotoEditBar QLabel#PhotoCounter, #TextOptionsPopup QLabel#PhotoCounter {{ color: {SECONDARY}; }}
+#PhotoToolbar QFrame#PhotoSep, #PhotoEditBar QFrame#PhotoSep {{ background: rgba(255,255,255,0.20); }}
+#PhotoEditBar QFrame#PhotoInnerSep {{ background: rgba(255,255,255,0.14); }}
+#PhotoEditBar QFrame#PhotoRowSep, #TextOptionsPopup QFrame#PhotoRowSep {{ background: rgba(255,255,255,0.10); }}
 
 /* Меню программы: окно прозрачное, скруглённый фон рисуем сами (widgets.RoundMenu) */
 RoundMenu {{ border: 1px solid #48484a; border-radius: 10px; }}

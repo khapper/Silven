@@ -393,7 +393,7 @@ class AudioWindow(QWidget):
             "stop: 0.0 transparent, stop: 0.49 transparent, "
             "stop: 0.50 rgba(255, 255, 255, 22), stop: 0.67 rgba(255, 255, 255, 22), "
             "stop: 0.68 transparent, stop: 1.0 transparent); }"
-            f"QSplitter#AudioSplitter::handle:horizontal:hover {{ "
+            f"QSplitter#AudioSplitter::handle:horizontal:hover:!disabled {{ "
             f"background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 0, "
             f"stop: 0.0 transparent, stop: 0.32 transparent, "
             f"stop: 0.36 {theme._rgba(theme.ACCENT, 0.85)}, stop: 0.82 {theme._rgba(theme.ACCENT, 0.85)}, "
@@ -434,6 +434,7 @@ class AudioWindow(QWidget):
         self.queue_panel.setVisible(self._queue_open)
         self.splitter.splitterMoved.connect(self._on_splitter_moved)
         outer.addWidget(self.splitter, 1)
+        self._sync_splitter_handle()
 
     def _build_player_area(self):
         root = QVBoxLayout(self.player_pane)
@@ -927,6 +928,23 @@ class AudioWindow(QWidget):
         avail = max(qmin + pmin, total - hw)
         qw = max(qmin, min(self.queue_width(), avail - pmin))
         self.splitter.setSizes([avail - qw, qw])
+        self._sync_splitter_handle()
+
+    def _sync_splitter_handle(self) -> None:
+        """Включать перетаскивание и подсветку разделителя только когда есть заметный запас ширины."""
+        if not hasattr(self, "splitter") or not hasattr(self, "queue_panel"):
+            return
+        handle = self.splitter.handle(1)
+        if handle is None:
+            return
+        if self._mini_mode or not self.is_queue_open():
+            can_drag = False
+        else:
+            total = self.splitter.width() or self.width()
+            slack = total - self.splitter.handleWidth() - self.player_pane.minimumWidth() - self.queue_panel.minimumWidth()
+            can_drag = slack >= 16
+        if handle.isEnabled() != can_drag:
+            handle.setEnabled(can_drag)
 
     def _persist_queue_width(self):
         if not hasattr(self, "splitter") or self._mini_mode or not self.is_queue_open():
@@ -1604,6 +1622,7 @@ class AudioWindow(QWidget):
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        self._sync_splitter_handle()
         timer = getattr(self, "_layout_refresh_timer", None)
         if timer is not None and not self._mini_mode and not self._live_resize:
             timer.start()

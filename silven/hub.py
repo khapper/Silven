@@ -376,7 +376,7 @@ class HubWindow(QWidget):
     def _open_settings(self) -> None:
         from .settings_ui import SettingsDialog
 
-        dlg = SettingsDialog(self.cfg, self, mode="video")
+        dlg = SettingsDialog(self.cfg, self, mode="general")
         accepted = dlg.exec()
         dlg.deleteLater()
         if accepted:

@@ -114,7 +114,7 @@ DEFAULTS = {
     "show_osd": True,
     "audio_folder_cover": True,
     "audio_large_cover": True,
-    "audio_saved_playlists": False,
+    "audio_saved_playlists": True,
     "audio_autohide_scrollbar": False,
     "audio_windows_media_controls": False,
     "audio_marquee": True,

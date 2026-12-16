@@ -502,7 +502,7 @@ class PercentSlider(QWidget):
 
 
 class SettingsDialog(QDialog):
-    MODES = ("video", "audio", "photo")
+    MODES = ("general", "video", "audio", "photo")
     _update_checked = Signal(object, object)
 
     def __init__(self, settings: Settings, parent=None, *, mode: str = "video"):
@@ -513,6 +513,7 @@ class SettingsDialog(QDialog):
         from . import __version__
 
         titles = {
+            "general": f"Settings — General  ·  v{__version__}",
             "video": f"Settings — Video  ·  v{__version__}",
             "audio": f"Settings — Audio  ·  v{__version__}",
             "photo": f"Settings — Photo  ·  v{__version__}",
@@ -931,7 +932,7 @@ class SettingsDialog(QDialog):
         self.glass = Switch(settings.is_glass(self.mode))
         glass_hint = (
             "Blurred desktop behind the panels. Takes effect after restarting the player."
-            if self.mode == "video"
+            if self.mode in ("video", "general")
             else "Blurred desktop behind the window. Takes effect immediately."
         )
         self._glass_row = card.add_row("Translucent window", self.glass, glass_hint)
@@ -1303,7 +1304,10 @@ class SettingsDialog(QDialog):
             host.set_enabled(warmup_on)
         elif app is not None and not isolated:
             app.setProperty("_silven_spawn_warmup_on_quit", bool(warmup_on))
-        s.set_glass(self.mode, self.glass.isChecked())
+        glass_on = self.glass.isChecked()
+        target_modes = ("video", "audio", "photo") if self.mode == "general" else (self.mode,)
+        for m in target_modes:
+            s.set_glass(m, glass_on)
         s.set("window_frame_mode", self.window_frame_mode.currentData())
         s.set("animations", self.animations.isChecked())
         show_tips = self.show_tooltips.isChecked()
@@ -1316,13 +1320,13 @@ class SettingsDialog(QDialog):
                 QMessageBox.warning(self, APP_NAME, f"Couldn’t set the background picture: {exc}")
         self._preview_timer.stop()
         self._preview()
-        ta_key, pa_key = s.look_keys(self.mode)
-        for k, v in self._current_look().items():
-            if k == "tint_alpha":
-                s.set(ta_key, v)
-            elif k == "panel_alpha":
-                s.set(pa_key, v)
-            else:
+        look = self._current_look()
+        for m in target_modes:
+            ta_key, pa_key = s.look_keys(m)
+            s.set(ta_key, look["tint_alpha"])
+            s.set(pa_key, look["panel_alpha"])
+        for k, v in look.items():
+            if k not in ("tint_alpha", "panel_alpha"):
                 s.set(k, v)
         if self.mode in ("video", "audio", "photo"):
             from . import shortcuts
