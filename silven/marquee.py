@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QWidget
 
 from . import theme
 
-MARQUEE_INTERVAL_MS = 33
+MARQUEE_INTERVAL_MS = 45
 MARQUEE_SPEED_PX_S = 22.0
 MARQUEE_CUR_PAUSE_S = 1.4
 MARQUEE_HOVER_PAUSE_S = 0.45

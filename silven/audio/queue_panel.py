@@ -235,7 +235,9 @@ class MarqueeItemDelegate(QStyledItemDelegate):
             start, pause = ((self._cur_t0, self.CUR_PAUSE_S) if row == self._current_row
                             else (self._hover_t0, self.HOVER_PAUSE_S))
             if now - start >= pause:
-                vp.update(self._view.visualRect(self._view.model().index(row, 0)))
+                vr = self._view.visualRect(self._view.model().index(row, 0))
+                if vr.isValid() and vp.rect().intersects(vr):
+                    vp.update(vr)
         if not active:
             self._timer.stop()
 

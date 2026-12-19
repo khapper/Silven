@@ -39,7 +39,6 @@ AUDIO_OBSERVED = (
     "path",
     "metadata",
     "audio-codec-name",
-    "audio-bitrate",
     "audio-params",
     "eof-reached",
 )

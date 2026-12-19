@@ -210,7 +210,7 @@ class FullscreenController:
             ov._wake_cursor()
             place_tool_overlay(h, ov, vf_tl.x(), vf_tl.y(), vf.width(), vf.height())
         if h._system_frame:
-            h._titlebar.compact_bar.place_actions()
+            h._titlebar.compact_bar.place_actions(vf.width())
         if (h.isFullScreen() or h.video_mini_active or self._window_hud) and self._hud_shown():
             self.hud_win.raise_()  # плавающая панель — поверх слоя
         if getattr(h, "_titlebar", None) is not None:
@@ -409,9 +409,11 @@ class FullscreenController:
         geo = h.screen().geometry()
         if not geo.contains(pos):
             return False
-        if pos.y() >= geo.bottom() - HUD_ZONE:
-            return True
-        return self._hud_shown() and self.hud_win.frameGeometry().adjusted(-24, -24, 24, 24).contains(pos)
+        over_zone = pos.y() >= geo.bottom() - HUD_ZONE
+        over_hud = self._hud_shown() and self.hud_win.frameGeometry().adjusted(-24, -24, 24, 24).contains(pos)
+        if not (over_zone or over_hud):
+            return False
+        return self._mini_window_unobscured(pos)
 
     def _poll_fullscreen_cursor(self) -> None:
         h = self.host
@@ -423,10 +425,6 @@ class FullscreenController:
                 if self._hud_anim is not None:
                     self._hud_anim.stop()
                 self.hud_win.hide()
-            return
-        if QApplication.applicationState() != Qt.ApplicationActive:
-            if self._hud_shown() and QApplication.activePopupWidget() is None:
-                self.hud_win.hide()  # переключились в другую программу
             return
         if self._hud_wanted():
             self._show_bar_temporarily()
@@ -592,10 +590,6 @@ class FullscreenController:
             if self._hud_shown():
                 if self._hud_anim is not None:
                     self._hud_anim.stop()
-                self.hud_win.hide()
-            return
-        if QApplication.applicationState() != Qt.ApplicationActive:
-            if self._hud_shown() and QApplication.activePopupWidget() is None and not h._edit_visible():
                 self.hud_win.hide()
             return
         if h._edit_visible() or h.crop_ctrl.cropping or self._window_hud_wanted():

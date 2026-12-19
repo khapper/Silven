@@ -9,12 +9,17 @@ from pathlib import Path
 
 from PySide6.QtGui import QImage, QImageReader
 
+IMAGE_ALLOCATION_LIMIT_MB = 1024  # 1 ГБ: хватает для 16K-артов (15360×8640 ≈ 506 МБ), но защищает от битых файлов
+
 
 def read_image(path: Path, cancel: threading.Event | None = None) -> tuple[QImage, str]:
     """Прочитать картинку (можно из фонового потока). Возвращает (картинка, ошибка)."""
     if cancel is not None and cancel.is_set():
         return QImage(), ""
+    if QImageReader.allocationLimit() < IMAGE_ALLOCATION_LIMIT_MB:
+        QImageReader.setAllocationLimit(IMAGE_ALLOCATION_LIMIT_MB)
     reader = QImageReader(str(path))
+    reader.setDecideFormatFromContent(True)
     reader.setAutoTransform(True)  # поворот по EXIF, как снимал телефон
     img = reader.read()
     if not img.isNull():

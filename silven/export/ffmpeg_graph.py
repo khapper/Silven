@@ -325,7 +325,7 @@ def hardware_candidates(job: Job, software: Plan) -> tuple[str, ...]:
                for cmd in software.commands for arg, enc in zip(cmd, cmd[1:])):
         return ()
     if job.h264_encoder == "auto":
-        preferences = ("h264_amf", "h264_nvenc", "h264_qsv") if job.size_limit_bytes else H264_HARDWARE
+        preferences = H264_HARDWARE
     elif job.h264_encoder in H264_HARDWARE:
         preferences = (job.h264_encoder,)
     else:

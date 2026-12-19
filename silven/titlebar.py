@@ -1,7 +1,7 @@
-"""Настраиваемый заголовок окна: режим «как в Vivaldi» (скрыт, выезжает по наведению),
-компактная тёмная полоса или стандартный системный заголовок Windows.
+"""Настраиваемый заголовок окна: компактная тёмная полоса, компактный мини-режим (PiP)
+или стандартный системный заголовок Windows.
 
-На Windows в безрамочных режимах (autohide / compact) перехватывает WM_NCCALCSIZE и
+На Windows в безрамочных режимах (compact / pip) перехватывает WM_NCCALCSIZE и
 WM_NCHITTEST: убирает нативную белую/прозрачную полосу заголовка, сохраняя тень DWM,
 скруглённые углы Windows 11, ресайз за все края и прилипание окон (Aero Snap).
 """
@@ -1243,10 +1243,11 @@ class TitleBarContent(QFrame):
         self.setCursor(Qt.ArrowCursor)
         self.restyle()
 
-    def place_actions(self):
+    def place_actions(self, parent_width: int | None = None):
         parent = self.parentWidget()
         if self._actions_only and not self._inline_actions and not self._floating and parent:
-            self.move(max(0, parent.width() - self.width() - 12), 12)
+            pw = parent.width() if parent_width is None else parent_width
+            self.move(max(0, pw - self.width() - 12), 12)
             self.raise_()
 
     def restyle(self) -> None:

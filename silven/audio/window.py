@@ -14,7 +14,7 @@ from threading import Thread
 from PySide6.QtCore import (
     QAbstractAnimation, QEasingCurve, QEvent, QPoint, QRect, QSettings, QSignalBlocker, Qt, QTimer, QVariantAnimation, Signal,
 )
-from PySide6.QtGui import QColor, QCursor, QDragEnterEvent, QDropEvent, QFont, QPainter, QRadialGradient
+from PySide6.QtGui import QColor, QCursor, QDragEnterEvent, QDropEvent, QFont, QPainter, QPixmap, QRadialGradient
 from PySide6.QtWidgets import (
     QApplication,
     QGraphicsOpacityEffect,
@@ -187,6 +187,7 @@ class AudioWindow(QWidget):
         self._system_media = None
         self._system_media_failed = False
         self._system_media_cover_path = None
+        self._identified_hwnd: int | None = None
         self._taskbar = None
         self._settings = settings if settings is not None else QSettings()
         self._playlists_pane = None
@@ -196,10 +197,12 @@ class AudioWindow(QWidget):
         self._glass_frame_mode, self._classic_caption = window_frame_options(True, self.cfg.window_frame_mode)
         if "--audio-native-frame" in sys.argv:
             self._glass_frame_mode = self._classic_caption = False
-        if self.cfg.audio_windows_media_controls and sys.platform == "win32" and QApplication.platformName() == "windows":
-            from ..winintegration.smtc import set_process_app_id
+        if sys.platform == "win32" and QApplication.platformName() == "windows":
+            app = QApplication.instance()
+            if app is None or not app.property("_silven_resident"):
+                from ..winintegration.smtc import set_process_app_id
 
-            set_process_app_id()
+                set_process_app_id()
         self._lib_dir = Path(lib_dir) if lib_dir is not None else LIB_DIR
         self._queue_open = self._load_queue_open()
 
@@ -241,6 +244,10 @@ class AudioWindow(QWidget):
         self._track_load_timer = QTimer(self, singleShot=True, interval=55)
         self._track_load_timer.timeout.connect(self._flush_track_load)
         self._accent = QColor(theme.ACCENT)
+        self._bg_cache: QPixmap | None = None
+        self._bg_cache_key: tuple | None = None
+        self._track_bitrate_kbps: int | None = None
+        self._track_bitrate_path: Path | None = None
 
         self.engine = AudioEngine(CONFIG_DIR, self)
         self.replay = ReplayGain(self.engine, self._lib_dir, self)
@@ -1583,7 +1590,19 @@ class AudioWindow(QWidget):
                 return True, res
         return super().nativeEvent(event_type, message)
 
+    def _ensure_window_app_id(self) -> None:
+        if sys.platform != "win32" or QApplication.platformName() != "windows":
+            return
+        hwnd = int(self.winId())
+        if not hwnd or hwnd == self._identified_hwnd:
+            return
+        from ..winintegration.smtc import identify_audio_window
+
+        if identify_audio_window(hwnd):
+            self._identified_hwnd = hwnd
+
     def showEvent(self, e):
+        self._ensure_window_app_id()
         super().showEvent(e)
         mini = bool(getattr(self, "_mini_mode", False))
         self._set_mini_caption(not mini)
@@ -1604,6 +1623,8 @@ class AudioWindow(QWidget):
                 and self.queue and not self._closing):
             self._check_files()
         if e.type() == QEvent.WinIdChange:
+            self._identified_hwnd = None
+            self._ensure_window_app_id()
             if getattr(self, "_system_media", None) is not None:
                 QTimer.singleShot(0, self._sync_system_media)
             if getattr(self, "_taskbar", None) is not None:
@@ -1864,41 +1885,84 @@ class AudioWindow(QWidget):
         sub_parts = [x for x in (tags.artist, tags.album) if x]
         self.artist_lbl.setText(self._elide(self.artist_lbl, "  ·  ".join(sub_parts) or self.current_path.name, artist_w))
 
-    def paintEvent(self, e):
-        if self._resize_trace is not None:
-            self._resize_trace.paints += 1
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setCompositionMode(QPainter.CompositionMode_Source)
-        glass_on = TRANSLUCENT and self.cfg.audio_glass and self.backdrop
-        if self._mini_mode:
-            if glass_on:
-                p.fillRect(self.rect(), theme.tint_color(0.55, tint_alpha=self.cfg.audio_tint_alpha))
-            elif TRANSLUCENT and self.cfg.audio_glass and self.testAttribute(Qt.WA_TranslucentBackground):
-                bg = QColor(theme.SURFACE)
-                bg.setAlphaF(0.76)
-                p.fillRect(self.rect(), bg)
-            else:
-                p.fillRect(self.rect(), QColor(theme.SURFACE))
-        elif TRANSLUCENT and self.cfg.audio_glass and self.testAttribute(Qt.WA_TranslucentBackground):
-            p.fillRect(self.rect(), theme.tint_color(1.0, tint_alpha=self.cfg.audio_tint_alpha))
-        else:
-            p.fillRect(self.rect(), QColor(theme.SURFACE))
-        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
-
+    def _ensure_bg_cache(self) -> QPixmap | None:
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return None
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        glass_on = bool(TRANSLUCENT and self.cfg.audio_glass and self.backdrop)
+        translucent_glass = bool(
+            TRANSLUCENT and self.cfg.audio_glass and self.testAttribute(Qt.WA_TranslucentBackground)
+        )
         pane = (
             QRect(self.player_pane.mapTo(self, QPoint(0, 0)), self.player_pane.size())
             if not self._mini_mode and hasattr(self, "player_pane") and self.player_pane.width() > 0
             else self.rect()
         )
-        glow = QRadialGradient(pane.center().x(), pane.top() + pane.height() * 0.34, max(pane.width(), pane.height()) * 0.7)
+        key = (
+            w,
+            h,
+            round(dpr, 3),
+            self._mini_mode,
+            glass_on,
+            translucent_glass,
+            self.cfg.audio_tint_alpha,
+            pane.x(),
+            pane.y(),
+            pane.width(),
+            pane.height(),
+            self._accent.rgba(),
+        )
+        if self._bg_cache is not None and self._bg_cache_key == key:
+            return self._bg_cache
+
+        pm = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.transparent)
+        bp = QPainter(pm)
+        bp.setRenderHint(QPainter.Antialiasing)
+        bp.setCompositionMode(QPainter.CompositionMode_Source)
+        if self._mini_mode:
+            if glass_on:
+                bp.fillRect(self.rect(), theme.tint_color(0.55, tint_alpha=self.cfg.audio_tint_alpha))
+            elif translucent_glass:
+                bg = QColor(theme.SURFACE)
+                bg.setAlphaF(0.76)
+                bp.fillRect(self.rect(), bg)
+            else:
+                bp.fillRect(self.rect(), QColor(theme.SURFACE))
+        elif translucent_glass:
+            bp.fillRect(self.rect(), theme.tint_color(1.0, tint_alpha=self.cfg.audio_tint_alpha))
+        else:
+            bp.fillRect(self.rect(), QColor(theme.SURFACE))
+        bp.setCompositionMode(QPainter.CompositionMode_SourceOver)
+
+        glow = QRadialGradient(
+            pane.center().x(),
+            pane.top() + pane.height() * 0.34,
+            max(pane.width(), pane.height()) * 0.7,
+        )
         c1 = QColor(self._accent)
         c1.setAlpha(44 if self._mini_mode else 72)
         c0 = QColor(self._accent)
         c0.setAlpha(0)
         glow.setColorAt(0.0, c1)
         glow.setColorAt(1.0, c0)
-        p.fillRect(self.rect(), glow)
+        bp.fillRect(self.rect(), glow)
+        bp.end()
+        self._bg_cache = pm
+        self._bg_cache_key = key
+        return pm
+
+    def paintEvent(self, e):
+        if self._resize_trace is not None:
+            self._resize_trace.paints += 1
+        pm = self._ensure_bg_cache()
+        if pm is None:
+            return
+        p = QPainter(self)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        p.drawPixmap(0, 0, pm)
         p.end()
 
     # --- очередь, перемешивание и поиск -------------------------------------
@@ -2250,7 +2314,10 @@ class AudioWindow(QWidget):
         if self.queue_panel.missing_paths.intersection(self.queue) or not available:
             m.addAction("Remove Unavailable Tracks", self._remove_unavailable)
         m.exec(global_pos)
-        m.deleteLater()
+        from shiboken6 import isValid
+
+        if isValid(m):
+            m.deleteLater()
 
     def _selected_rows(self):
         return sorted(it.data(ROLE_INDEX) for it in self.queue_panel.list.selectedItems())
@@ -2461,30 +2528,85 @@ class AudioWindow(QWidget):
             caption = f"{caption} · {fmt_time(self.duration)}"
         self.setWindowTitle(caption)
 
+    def _resolve_track_bitrate_kbps(self) -> int | None:
+        path = self.current_path
+        if path is None:
+            self._track_bitrate_kbps = None
+            self._track_bitrate_path = None
+            return None
+        if self._track_bitrate_path == path and self._track_bitrate_kbps is not None:
+            return self._track_bitrate_kbps
+
+        # 1. Средний битрейт аудиодорожки из заголовка контейнера (без веса обложки)
+        tracks = self.engine.get("track-list")
+        if isinstance(tracks, list):
+            audio_tracks = [t for t in tracks if isinstance(t, dict) and t.get("type") == "audio"]
+            selected = next((t for t in audio_tracks if t.get("selected")), audio_tracks[0] if audio_tracks else None)
+            if isinstance(selected, dict):
+                br = selected.get("demux-bitrate")
+                if isinstance(br, (int, float)) and br > 0:
+                    kbps = int(round(br / 1000))
+                    self._track_bitrate_path = path
+                    self._track_bitrate_kbps = kbps
+                    return kbps
+
+        # 2. Общий средний битрейт по размеру файла (за вычетом встроенной обложки) и длительности
+        if self.duration > 0.5:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            if size > 0:
+                tags = self._tag_cache.get(path)
+                if tags is not None and tags.cover_bytes and not tags.cover_from_folder:
+                    size = max(0, size - len(tags.cover_bytes))
+                if size > 0:
+                    kbps = int(round((size * 8.0) / self.duration / 1000.0))
+                    if kbps > 0:
+                        self._track_bitrate_path = path
+                        self._track_bitrate_kbps = kbps
+                        return kbps
+
+        # 3. Фолбэк до прихода duration: одноразовое чтение audio-bitrate без подписки
+        br = self.engine.get("audio-bitrate")
+        if isinstance(br, (int, float)) and br > 0:
+            return int(round(br / 1000))
+        return None
+
     def _refresh_tech_label(self):
         if self.current_path is None:
-            self.tech_lbl.setToolTip("")
-            self.tech_lbl.setText("")
+            self._track_bitrate_kbps = None
+            self._track_bitrate_path = None
+            if self.tech_lbl.toolTip():
+                self.tech_lbl.setToolTip("")
+            if self.tech_lbl.text():
+                self.tech_lbl.setText("")
             return
         parts = [self.current_path.suffix.lstrip(".").upper()]
         codec = str(self.engine.get("audio-codec-name") or "").upper()
         if codec and codec != parts[0]:
             parts.append(codec)
-        br = self.engine.get("audio-bitrate")
-        if isinstance(br, (int, float)) and br > 0:
-            parts.append(f"{round(br / 1000)} kbps")
+        kbps = self._resolve_track_bitrate_kbps()
+        if kbps:
+            parts.append(f"{kbps} kbps")
         ap = self.engine.get("audio-params")
         if isinstance(ap, dict) and ap.get("samplerate"):
             parts.append(f"{ap['samplerate'] / 1000:g} kHz")
         if self._system_frame:
-            self.tech_lbl.setToolTip(" · ".join(parts))
+            tip = " · ".join(parts)
+            if self.tech_lbl.toolTip() != tip:
+                self.tech_lbl.setToolTip(tip)
             self._fit_tech_label()
         else:
-            self.tech_lbl.setText("  ·  ".join(parts))
+            text = "  ·  ".join(parts)
+            if self.tech_lbl.text() != text:
+                self.tech_lbl.setText(text)
 
     def _fit_tech_label(self):
         full = self.tech_lbl.toolTip()
-        self.tech_lbl.setText(self._elide(self.tech_lbl, full, self.tech_lbl.width()))
+        elided = self._elide(self.tech_lbl, full, self.tech_lbl.width())
+        if self.tech_lbl.text() != elided:
+            self.tech_lbl.setText(elided)
 
     # --- события mpv --------------------------------------------------------
     def _on_prop(self, name: str, value):
@@ -2494,12 +2616,23 @@ class AudioWindow(QWidget):
             return
         if name == "time-pos":
             if not self._scrubbing and value is not None:
+                if self.isMinimized():
+                    return
                 pos = float(value)
-                self.seek.blockSignals(True)
-                self.seek.setValue(int(round(pos * 1000)))
-                self.seek.blockSignals(False)
+                if self._mini_mode:
+                    self.mini_pane.set_progress(pos, self.duration)
+                    return
+                target_ms = int(round(pos * 1000))
+                dur_ms = max(1, self.seek.maximum())
+                seek_w = max(1, self.seek.width())
+                subpx_steps = max(4, int(round(self.devicePixelRatioF() * 4)))
+                step_ms = max(1, int(dur_ms / (seek_w * subpx_steps)))
+                cur_ms = self.seek.value()
+                if abs(target_ms - cur_ms) >= step_ms or target_ms == 0 or target_ms >= dur_ms:
+                    self.seek.blockSignals(True)
+                    self.seek.setValue(target_ms)
+                    self.seek.blockSignals(False)
                 self._update_time_labels(pos)
-                self.mini_pane.set_progress(pos, self.duration)
         elif name == "duration":
             self.duration = float(value or 0.0)
             if self._classic_caption and self.current_path is not None:
@@ -2507,8 +2640,10 @@ class AudioWindow(QWidget):
                 self._set_track_caption(tags.title if tags and tags.title else self.current_path.stem,
                                         tags.artist if tags else "")
             self.seek.setRange(0, int(round(self.duration * 1000)))
-            self._update_time_labels(0.0)
-            self.mini_pane.set_progress(0.0, self.duration)
+            cur_pos = min(self.duration, max(0.0, self.seek.value() / 1000.0)) if self.duration > 0 else 0.0
+            self._update_time_labels(cur_pos)
+            self.mini_pane.set_progress(cur_pos, self.duration)
+            self._refresh_tech_label()
             if self._pending_restore is not None:
                 restore_path, pos, was_paused = self._pending_restore
                 self._pending_restore = None
@@ -2530,7 +2665,7 @@ class AudioWindow(QWidget):
                 shown = self.vol.value()
                 if value is not None and abs(float(value) - shown) >= 0.5:
                     self._sync_volume_ui(self._read_volume(shown), self._muted)
-        elif name in ("audio-codec-name", "audio-bitrate", "audio-params"):
+        elif name in ("audio-codec-name", "audio-params"):
             self._refresh_tech_label()
         elif name == "metadata" and isinstance(value, dict) and self.current_path is not None:
             self._on_metadata_prop(value)
@@ -2590,8 +2725,12 @@ class AudioWindow(QWidget):
     def _update_time_labels(self, pos: float):
         pos = max(pos, 0.0)
         rem = max(self.duration - pos, 0.0)
-        self.time_l.setText(fmt_time(pos))
-        self.time_r.setText("-" + fmt_time(rem) if self.duration > 0 else "0:00")
+        left = fmt_time(pos)
+        right = "-" + fmt_time(rem) if self.duration > 0 else "0:00"
+        if self.time_l.text() != left:
+            self.time_l.setText(left)
+        if self.time_r.text() != right:
+            self.time_r.setText(right)
 
     # --- управление воспроизведением ----------------------------------------
     def toggle_pause(self):

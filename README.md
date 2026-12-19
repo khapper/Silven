@@ -23,18 +23,28 @@ Windows video, audio & photo player with quick editing (PySide6 + libmpv + FFmpe
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="media/audio-playlists.png" alt="Audio Player — Playlists" />
-      <br /><sub>Audio — Saved Playlists, search, M3U export</sub>
+      <img src="media/video-player.jpg" alt="Video Player" />
+      <br /><sub>Video — Clean playback, frame stepping &amp; A–B loop</sub>
     </td>
     <td width="50%" align="center">
-      <img src="media/audio-queue.jpg" alt="Audio Player — Queue" />
-      <br /><sub>Audio — Queue, shuffle, tag & cover editor</sub>
+      <img src="media/video-mini.jpg" alt="Video Mini Player (PiP)" />
+      <br /><sub>Video Mini Player (Picture-in-Picture)</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="media/photo-viewer.jpg" alt="Photo Viewer" />
-      <br /><sub>Photo — Translucent backdrop, Picture-only mode, editor</sub>
+      <img src="media/audio-playlists.jpg" alt="Audio Player — Playlists" />
+      <br /><sub>Audio — Saved Playlists, search, M3U export</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="media/audio-queue.jpg" alt="Audio Player — Queue" />
+      <br /><sub>Audio — Queue, shuffle, tag &amp; cover editor</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="media/photo-editor.jpg" alt="Photo Editor" />
+      <br /><sub>Photo Editor — Translucent backdrop, brushes, shapes, text &amp; selection</sub>
     </td>
     <td width="50%" align="center">
       <img src="media/audio-mini.png" alt="Audio Mini Player" width="320" />
@@ -43,12 +53,12 @@ Windows video, audio & photo player with quick editing (PySide6 + libmpv + FFmpe
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="media/photo-editor.jpg" alt="Photo Editor — Layers" />
-      <br /><sub>Photo Editor — Layers, brush, eraser, magic erase & crop</sub>
+      <img src="media/photo-viewer.jpg" alt="Photo Viewer" />
+      <br /><sub>Photo — Translucent backdrop, Picture-only mode, editor</sub>
     </td>
     <td width="50%" align="center">
       <img src="media/tag-editor.png" alt="Audio Tags & Cover Editor" />
-      <br /><sub>Lossless Audio Tags & Cover Editor</sub>
+      <br /><sub>Lossless Audio Tags &amp; Cover Editor</sub>
     </td>
   </tr>
 </table>

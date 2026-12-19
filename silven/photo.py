@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import gc
 import math
 import os
 import sys
@@ -281,6 +282,7 @@ class PhotoView(QWidget):
         self.cropping = False
         self.crop_rect: QRectF | None = None   # в пикселях картинки
         self._drag = None
+        self._win_drag_origin: QPoint | None = None
         self._last_drawn_rect = QRect()
         self._crop_start: QPointF | None = None
         self._error = ""
@@ -535,6 +537,19 @@ class PhotoView(QWidget):
             self._checker_has_alpha = has_transparent_pixels(image)
             self._checker_alpha_key = key
         return self._checker_has_alpha
+
+    def release_memory(self) -> None:
+        """Освободить тяжёлые буферы (QImage, mip-пирамиду, редактор, prefetch) при закрытии окна."""
+        self._load_id += 1
+        self._prefetch.shutdown()
+        self._clear_regions()
+        self.image = QImage()
+        self._mips = []
+        self._mip_key = None
+        self._checker_alpha_key = None
+        if self._editor is not None:
+            self._editor.reset()
+            self._editor = None
 
     # --- масштаб ------------------------------------------------------------------
     def _fit_zoom(self) -> float:
@@ -979,7 +994,8 @@ class PhotoView(QWidget):
             box.text = edit.toPlainText()
             edit.hide()
             edit.deleteLater()
-        self._annotation_actions.hide()
+        if self._annotation_actions is not None:
+            self._annotation_actions.hide()
         self._text_box = None
         self._text_edit = None
         self._text_drag = None
@@ -1532,6 +1548,7 @@ class PhotoView(QWidget):
     def reset_interaction(self):
         """Сбросить зажатое перетаскивание или рамку (напр., при переключении режима)."""
         self._drag = None
+        self._win_drag_origin = None
         self._crop_start = None
         self._erase_last = None
         self._stroke_anchor = None
@@ -1596,6 +1613,18 @@ class PhotoView(QWidget):
             return
         factor = 1.15 ** (dy / 120)
         self.zoom_at(factor, e.position())
+
+    def _can_drag_window(self) -> bool:
+        win = self.window()
+        if win is None or win.isFullScreen() or getattr(win, "pure_mode", False):
+            return False
+        if self.cropping or self.editing or self._space_pan or self.image.isNull():
+            return False
+        if not Settings().photo_drag_window:
+            return False
+        s = self._scale()
+        return (self.image.width() * s <= self.width() + 1.0
+                and self.image.height() * s <= self.height() + 1.0)
 
     def mousePressEvent(self, e):
         if e.button() == Qt.MiddleButton:
@@ -1704,6 +1733,8 @@ class PhotoView(QWidget):
                 else:
                     self._drag = (e.position(), QPointF(self.center))
                     self.setCursor(Qt.ClosedHandCursor)
+            elif self._can_drag_window():
+                self._win_drag_origin = e.globalPosition().toPoint()
             else:
                 self._drag = (e.position(), QPointF(self.center))
                 self.setCursor(Qt.ClosedHandCursor)
@@ -1831,11 +1862,20 @@ class PhotoView(QWidget):
                 self.update()
             else:
                 self._finish_transform()
+        elif self._win_drag_origin is not None:
+            if not (e.buttons() & Qt.LeftButton):
+                self._win_drag_origin = None
+            elif (e.globalPosition().toPoint() - self._win_drag_origin).manhattanLength() >= QApplication.startDragDistance():
+                self._win_drag_origin = None
+                from .titlebar import start_system_drag
+
+                start_system_drag(self.window(), source=self)
+                return
         elif self._drag is not None:
             if not (e.buttons() & (Qt.LeftButton | Qt.MiddleButton)):
                 self._drag = None
-                if not self.cropping and self.active_tool not in ("eraser", "brush"):
-                    self.unsetCursor()
+                if not self.cropping:
+                    self._restore_tool_cursor()
             else:
                 self._transfer_placement = None
                 start, center = self._drag
@@ -2018,6 +2058,7 @@ class PhotoView(QWidget):
                 self._layer_drag.apply(layer, self._to_image(e.position()),
                                        bool(e.modifiers() & Qt.ShiftModifier))
             self._finish_transform()
+        self._win_drag_origin = None
         if self._drag is not None:
             self._drag = None
             if self.cropping or self.active_tool in ("eyedropper", *SHAPE_TOOLS, *REGION_TOOLS):
@@ -3124,10 +3165,8 @@ class PhotoWindow(QWidget):
         self._bar_hide_timer.stop()
         if self._bar_anim is not None:
             self._bar_anim.stop()
-        self.view._load_id += 1
-        self.view._prefetch.shutdown()
-        self.view._clear_regions()
         geo_snapshot = self.saved_geometry()
+        self.view.release_memory()
         pure = self._pure_win
         if pure is not None:
             pure._exiting = True
@@ -3533,6 +3572,7 @@ class PhotoWindow(QWidget):
             "exit_mode": lambda: self.exit_pure_mode() if self.is_pure_mode() else self.exit_fullscreen(),
             "on_top": self.toggle_on_top,
             "open": lambda: self.viewer.open_dialog(self),
+            "delete_file": self.delete_current_photo,
             "settings": lambda: self.open_settings(),
             "help": self.show_keys,
             "close": self.close,
@@ -3543,6 +3583,44 @@ class PhotoWindow(QWidget):
             if aid in actions
             for key in keys
         }
+
+    def delete_current_photo(self) -> bool:
+        """Перенести текущее фото в Корзину (с подтверждением при первом разе) и перейти к следующему."""
+        v = self.view
+        path = v.path
+        if path is None or not path.is_file():
+            return False
+        if not self._confirm_leave():
+            return False
+        from .widgets.common import confirm_move_to_trash
+        from .winintegration.shell import TrashCancelled, move_to_trash
+
+        owner = self.display_window()
+        if not confirm_move_to_trash(owner, path, Settings()):
+            return False
+
+        v._prefetch.release(cancel_running=True)
+        try:
+            move_to_trash(path, hwnd=int(owner.winId()))
+        except TrashCancelled:
+            return False
+        except OSError as exc:
+            v._show_hint(f"Could not delete: {exc}")
+            return False
+
+        norm_target = os.path.normcase(str(path.resolve()))
+        remaining = [p for p in v.files if os.path.normcase(str(p.resolve())) != norm_target]
+        if remaining:
+            next_idx = min(v.index, len(remaining) - 1)
+            v.files = remaining
+            v.go_to(next_idx)
+            v._show_hint("Moved to Recycle Bin")
+        else:
+            v.release_memory()
+            v.path = None
+            v.files = []
+            self.show_empty_home()
+        return True
 
     def has_photo_shortcut(self, token: str) -> bool:
         return token in self._photo_shortcuts
@@ -4090,8 +4168,9 @@ class PhotoApp(QObject):
         self.settings.setValue("photo_maximized", maximized)
         if pw in self.windows:
             self.windows.remove(pw)
-        pw.view._prefetch.shutdown()
+        pw.view.release_memory()
         pw.deleteLater()
+        QTimer.singleShot(0, gc.collect)
         if not self.windows:
             app = QApplication.instance()
             if app is not None and not app.property("_silven_resident"):

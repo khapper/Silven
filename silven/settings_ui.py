@@ -894,6 +894,7 @@ class SettingsDialog(QDialog):
         self.photo_drop_as_layer = Switch(settings.photo_drop_as_layer)
         self.photo_fit_window = Switch(settings.photo_fit_window)
         self.photo_lock_aspect = Switch(settings.photo_lock_aspect)
+        self.photo_drag_window = Switch(settings.photo_drag_window)
         self.photo_autohide_bar = Switch(settings.photo_autohide_bar)
         card.add_row(
             "Loop folder navigation",
@@ -910,6 +911,11 @@ class SettingsDialog(QDialog):
             "Lock window aspect ratio",
             self.photo_lock_aspect,
             "Keep the window proportional to the photo while resizing",
+        )
+        card.add_row(
+            "Drag window by photo",
+            self.photo_drag_window,
+            "Move the window by dragging the image when it fits in the window",
         )
         card.add_row(
             "Auto-hide bottom bar",
@@ -1280,6 +1286,7 @@ class SettingsDialog(QDialog):
             s.set("photo_loop", self.photo_loop.isChecked())
             s.set("photo_fit_window", self.photo_fit_window.isChecked())
             s.set("photo_lock_aspect", self.photo_lock_aspect.isChecked())
+            s.set("photo_drag_window", self.photo_drag_window.isChecked())
             s.set("photo_autohide_bar", self.photo_autohide_bar.isChecked())
             s.set("photo_sort", self.photo_sort.currentData())
             s.set("photo_jpeg_quality", round(self.photo_jpeg_quality.value() * 100))

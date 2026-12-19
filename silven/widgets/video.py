@@ -78,6 +78,12 @@ class ClickOverlay(QWidget):
         self.cancel_pointer()
         super().hideEvent(event)
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        actions = self._video_actions()
+        if actions is not None:
+            actions.place_actions(self.width())
+
     def _video_actions(self):
         if getattr(self._owner, "_system_frame", False):
             actions = self._owner._titlebar.compact_bar
@@ -99,18 +105,25 @@ class ClickOverlay(QWidget):
         if actions is not None and actions.isHidden() and self._owner._titlebar.compact_actions_wanted():
             actions.show()
             actions.sync_from_target()
+            actions.place_actions(self.width())
         self.unsetCursor()
         self._cursor_timer.start()
 
     def _activate_owner(self):
         self._owner.activateWindow()  # клавиатура остаётся у главного окна
 
+    def _can_drag_window(self) -> bool:
+        if self._owner.isFullScreen():
+            return False
+        crop_ctrl = getattr(self._owner, "crop_ctrl", None)
+        return not getattr(crop_ctrl, "cropping", False)
+
     def mousePressEvent(self, e):
         self._wake_cursor()
         self._activate_owner()
         b = e.button()
         if b == Qt.LeftButton:
-            if getattr(self._owner, "video_mini_active", False):
+            if self._can_drag_window():
                 self._drag_origin = e.globalPosition().toPoint()
             else:
                 self._click_timer.start()
@@ -135,7 +148,7 @@ class ClickOverlay(QWidget):
     def mouseMoveEvent(self, e):
         self._wake_cursor()
         if (self._drag_origin is not None and (e.buttons() & Qt.LeftButton)
-                and getattr(self._owner, "video_mini_active", False)):
+                and self._can_drag_window()):
             from PySide6.QtWidgets import QApplication
             if (e.globalPosition().toPoint() - self._drag_origin).manhattanLength() >= QApplication.startDragDistance():
                 self._drag_origin = None

@@ -125,7 +125,6 @@ class MainWindow(QMainWindow):
         self._pending_resume: tuple[str, float] | None = None
         from .queue_store import VideoQueueStore
         self.queue_store = VideoQueueStore(self.settings)
-        """Начальное состояние окна и модели правок."""
         self.duration = 0.0
         self.ab = (None, None)
         self.idle = True
@@ -292,27 +291,16 @@ class MainWindow(QMainWindow):
         self.player.set("volume", vol)
         self.bar.set_volume(vol, bool(self.player.get("mute", False)))
         geometry = self.settings.value("geometry")
-        cursor_scr = QApplication.screenAt(QCursor.pos())
-        if self.cfg.video_fit_window or geometry is None or not self.restoreGeometry(geometry):
+        restored = geometry is not None and self.restoreGeometry(geometry)
+        saved_scr = QApplication.screenAt(self.frameGeometry().center()) if restored else None
+        if self.cfg.video_fit_window or not restored or saved_scr is None:
             self.resize(1120, 700)
             self._auto_fit = True
-            scr = cursor_scr or self.screen() or QApplication.primaryScreen()
+            scr = saved_scr or QApplication.primaryScreen() or self.screen()
             if scr is not None:
                 screen = scr.availableGeometry()
                 nx = screen.left() + max(0, (screen.width() - self.width()) // 2)
                 ny = screen.top() + max(0, (screen.height() - self.height()) // 2)
-                self.move(nx, ny)
-        elif cursor_scr is not None and not self.isMaximized():
-            # На мультимониторах открываем видео на том экране, где сейчас курсор
-            # (сохраняя размер окна из geometry).
-            win_scr = QApplication.screenAt(self.frameGeometry().center())
-            if win_scr is not cursor_scr:
-                screen = cursor_scr.availableGeometry()
-                w = min(self.width(), screen.width())
-                h = min(self.height(), screen.height())
-                self.resize(w, h)
-                nx = screen.left() + max(0, (screen.width() - w) // 2)
-                ny = screen.top() + max(0, (screen.height() - h) // 2)
                 self.move(nx, ny)
         if files:
             self.open_files(files)
@@ -562,11 +550,9 @@ class MainWindow(QMainWindow):
 
         raw_pos = self.player.get("time-pos", None)
         dur = float(getattr(self, "duration", 0.0) or 0.0)
-        norm = save_last_position(self.settings, "video", self.current_path, raw_pos, dur)
+        save_last_position(self.settings, "video", self.current_path, raw_pos, dur)
         if self.queue_store.active_id() is not None:
             self.queue_store.update_active_position(normalize_resume_position(raw_pos, dur))
-        else:
-            _ = norm
 
     def remap_queue_branch(self, branch_id: str, new_indices: dict[int, int]) -> None:
         mapping = getattr(self, "_queue_branch_map", None)
@@ -938,6 +924,7 @@ class MainWindow(QMainWindow):
             "next_file": lambda: self.switch_file(+1),
             "prev_file": lambda: self.switch_file(-1),
             "open": self.open_dialog,
+            "delete_file": self.delete_current_file,
             "close_video": self.close_video,
             "settings": self.open_settings,
             "stats": lambda: self.player.cmd("script-binding", "stats/display-stats-toggle"),
@@ -1382,6 +1369,53 @@ class MainWindow(QMainWindow):
         self.playback._update_file_nav()
         self._sync_taskbar_state()
     def switch_file(self, step: int) -> None: self.playback.switch_file(step)
+
+    def delete_current_file(self) -> bool:
+        """Перенести текущее видео в Корзину (с подтверждением при первом разе) и перейти к следующему."""
+        if self.idle or not self.current_path:
+            return False
+        if self._export_running():
+            self.osd("Cannot delete while exporting")
+            return False
+        path = Path(self.current_path)
+        if not path.is_file():
+            return False
+        import os
+        from ..widgets.common import confirm_move_to_trash
+        from ..winintegration.shell import TrashCancelled, move_to_trash
+
+        if not confirm_move_to_trash(self, path, self.cfg):
+            return False
+
+        norm_target = os.path.normcase(str(path.resolve()))
+        remaining = [f for f in self.files if os.path.normcase(str(Path(f).resolve())) != norm_target]
+        next_file = remaining[min(self.file_index, len(remaining) - 1)] if remaining else None
+
+        # Освободить файловый дескриптор libmpv на Windows перед переносом в Корзину
+        self.player.cmd("stop")
+        deadline = time.monotonic() + 1.2
+        while time.monotonic() < deadline:
+            if bool(self.player.get("idle-active", False)) or not self.player.get("path"):
+                break
+            QApplication.processEvents()
+            time.sleep(0.02)
+
+        try:
+            move_to_trash(path, hwnd=int(self.winId()))
+        except TrashCancelled:
+            self.open_files([str(path)])
+            return False
+        except OSError as exc:
+            self.open_files([str(path)])
+            self.osd(f"Could not delete: {exc}")
+            return False
+
+        if next_file is not None:
+            self.open_files([next_file])
+        else:
+            self.close_video()
+        self.osd("Moved to Recycle Bin")
+        return True
     def _media_chrome_height(self) -> int:
         if getattr(self, "layout_", None) is not None:
             self.layout_.activate()

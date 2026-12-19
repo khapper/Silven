@@ -218,6 +218,18 @@ def _identify_media_window(hwnd):
         release(store)
 
 
+def identify_audio_window(hwnd: int) -> bool:
+    """Назначить окну аудиоплеера AppUserModelID до показа, чтобы оно всегда группировалось на ярлыке Silven Audio."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        _identify_media_window(hwnd)
+        return True
+    except OSError:
+        log.debug("Could not identify audio window", exc_info=True)
+        return False
+
+
 @cache
 def _initialize_winrt():
     from winrt.runtime import ApartmentType, init_apartment, uninit_apartment

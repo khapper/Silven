@@ -203,3 +203,28 @@ def apply_tooltip_policy(enabled: bool) -> None:
     flt.enabled = bool(enabled)
     if not enabled:
         QToolTip.hideText()
+
+
+def confirm_move_to_trash(parent: QWidget, path, settings) -> bool:
+    """Подтвердить перенос файла в Корзину с галочкой «Больше не спрашивать»."""
+    if not getattr(settings, "confirm_delete_to_trash", True):
+        return True
+    from pathlib import Path
+    from PySide6.QtWidgets import QCheckBox, QMessageBox
+
+    name = Path(path).name
+    box = QMessageBox(parent)
+    box.setWindowTitle("Move to Recycle Bin")
+    box.setIcon(QMessageBox.Question)
+    box.setText(f"Move “{name}” to the Recycle Bin?")
+    cb = QCheckBox("Don't ask again")
+    box.setCheckBox(cb)
+    move_btn = box.addButton("Move to Recycle Bin", QMessageBox.AcceptRole)
+    box.addButton(QMessageBox.Cancel)
+    box.setDefaultButton(move_btn)
+    box.exec()
+    if box.clickedButton() is not move_btn:
+        return False
+    if cb.isChecked():
+        settings.set("confirm_delete_to_trash", False)
+    return True

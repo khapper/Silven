@@ -32,17 +32,27 @@ class AudioEngine(QObject):
             osc=False,
             idle="yes",
             keep_open="yes",
-            audio_buffer=0.04,
+            audio_buffer=0.15,
             demuxer_max_bytes="8MiB",
             demuxer_max_back_bytes="2MiB",
             volume_max=100,
             config="no",
         )
         self._alive = True
+        self._last_pos_emit_t = 0.0
+        self._last_pos_val: float | None = None
         for name in AUDIO_OBSERVED:
             self.mpv.observe_property(name, self._on_prop)
 
     def _on_prop(self, name, value):
+        if name == "time-pos" and value is not None:
+            now = time.monotonic()
+            pos = float(value)
+            prev = self._last_pos_val
+            if prev is not None and abs(pos - prev) < 0.35 and (now - self._last_pos_emit_t) < 0.10:
+                return
+            self._last_pos_emit_t = now
+            self._last_pos_val = pos
         try:
             self.prop_changed.emit(name, value)
         except RuntimeError:
@@ -83,6 +93,8 @@ class AudioEngine(QObject):
             log.warning("audio set %s=%r failed: %s", name, value, exc)
 
     def load_file(self, path: str | Path, start: float | None = None, paused: bool = False):
+        self._last_pos_val = None
+        self._last_pos_emit_t = 0.0
         self.set("pause", paused)
         if start and start > 0:
             self.cmd("loadfile", str(path), "replace", -1, f"start={start:.3f}")
