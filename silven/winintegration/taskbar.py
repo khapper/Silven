@@ -216,15 +216,23 @@ class _ComTaskbarBackend:
             arr[i].dwFlags = THBF_ENABLED if enabled else THBF_DISABLED
         return arr
 
+    @staticmethod
+    def _is_live_window(hwnd: int) -> bool:
+        if not hwnd:
+            return False
+        if sys.platform != "win32":
+            return True
+        return bool(ctypes.windll.user32.IsWindow(wintypes.HWND(hwnd)))
+
     def add_buttons(self, hwnd: int, specs: list[tuple[int, str, str, bool]]) -> bool:
-        if not hwnd or not self._ensure_com() or self._add_fn is None:
+        if not self._is_live_window(hwnd) or not self._ensure_com() or not self._ptr or self._add_fn is None:
             return False
         arr = self._build_array(specs)
         hr = self._add_fn(self._ptr, wintypes.HWND(hwnd), len(specs), arr)
         return hr >= 0
 
     def update_buttons(self, hwnd: int, specs: list[tuple[int, str, str, bool]]) -> bool:
-        if not hwnd or not self._ensure_com() or self._upd_fn is None:
+        if not self._is_live_window(hwnd) or not self._ensure_com() or not self._ptr or self._upd_fn is None:
             return False
         arr = self._build_array(specs)
         hr = self._upd_fn(self._ptr, wintypes.HWND(hwnd), len(specs), arr)

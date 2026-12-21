@@ -112,9 +112,28 @@ def trigger_menu_action(actions: list[tuple], target_value) -> bool:
 
 
 def popup_menu(button: QWidget, menu: QMenu):
-    """Открыть выпадающее меню прямо под кнопкой."""
-    if not menu.isEmpty():
-        menu.exec(button.mapToGlobal(QPoint(0, button.height())))
+    """Открыть выпадающее меню прямо под кнопкой с зазором и toggle-закрытием."""
+    import time
+
+    if menu.isEmpty():
+        return
+    if menu.isVisible():
+        menu.close()
+        return
+    closed_at = getattr(menu, "_closed_at", 0.0)
+    if closed_at and (time.monotonic() - closed_at) < 0.18:
+        return
+    menu.exec(button.mapToGlobal(QPoint(0, button.height() + 4)))
+
+
+def _selector_btn(text: str, tip: str, *, menu: RoundMenu | None = None) -> QPushButton:
+    """Кнопка-селектор с аккуратным шевроном ▾, отличная по стилю от кнопок действий."""
+    b = btn(text, tip, None)
+    b.setProperty("role", "selector")
+    if menu is not None:
+        menu.anchor = b
+        b.setMenu(menu)
+    return b
 
 
 # ==========================================================================
@@ -368,12 +387,14 @@ class TrimCard(EditCard):
         col = 0
         for thumb, which, button in ((self.thumb_in, "in", self.in_btn), (self.thumb_out, "out", self.out_btn)):
             label = "start" if which == "in" else "end"
-            g.addWidget(self._nudge_btn("‹", which, -1, f"Move the {label} point one frame back"), 0, col, 2, 1)
-            g.addWidget(thumb, 0, col + 1, 2, 1)
-            g.addWidget(self._nudge_btn("›", which, +1, f"Move the {label} point one frame forward"), 0, col + 2, 2, 1)
+            g.addWidget(self._nudge_btn("‹", which, -1, f"Move the {label} point one frame back"), 0, col, 2, 1, Qt.AlignVCenter)
+            g.addWidget(thumb, 0, col + 1, 2, 1, Qt.AlignCenter)
+            g.addWidget(self._nudge_btn("›", which, +1, f"Move the {label} point one frame forward"), 0, col + 2, 2, 1, Qt.AlignVCenter)
             button.setFixedWidth(thumb.width())
+            button.setFixedHeight(ROW_H)
             g.addWidget(button, 2, col + 1)
             col += 3
+        g.setRowMinimumHeight(2, ROW_H)
         g.setColumnMinimumWidth(col, 10)
         g.setColumnStretch(col + 1, 1)  # «Вырезать кусок» забирает лишнюю ширину
 
@@ -458,6 +479,7 @@ class TrimCard(EditCard):
         for i, (a, b) in enumerate(cuts):
             sub = m.addMenu(f"{fmt_time(a, ms=True)} – {fmt_time(b, ms=True)}")
             sub.addAction("Jump to", lambda t=a: self.jump_to.emit(t))
+            sub.addSeparator()
             sub.addAction("Restore this part", lambda i=i: self.cut_remove.emit(i))
         if cuts:
             m.addSeparator()
@@ -474,6 +496,7 @@ class TrimCard(EditCard):
             sub = m.addMenu(f"{fmt_time(ins.at, ms=True)}  ·  {ins.label()}")
             sub.addAction("Jump to", lambda t=ins.at: self.jump_to.emit(t))
             sub.addAction("Transition and look…", lambda i=i: self.insert_look.emit(i))
+            sub.addSeparator()
             sub.addAction("Remove", lambda i=i: self.insert_remove.emit(i))
         if inserts:
             m.addSeparator()
@@ -509,11 +532,11 @@ class SpeedCard(EditCard):
                             self.slow_mark, "SlowMark")
         self.mark_btn.setMinimumWidth(138)
 
-        self.speed_btn = btn("50%", "Speed of the next segment: below 100% slows down, above speeds up", None)
-        self.speed_btn.setFixedWidth(68)
+        self.speed_btn = _selector_btn("50%  ▾", "Speed of the next segment: below 100% slows down, above speeds up")
+        self.speed_btn.setFixedWidth(78)
 
         # Ползунок 1–1000 % для следующего участка — в меню над кнопкой
-        self.new_seg_slider = self._segment_slider(width=68 - 12)
+        self.new_seg_slider = self._segment_slider(width=78 - 12)
         self.new_seg_slider.changed.connect(self.set_slow_speed)
         new_menu = RoundMenu(self)
         new_menu.open_up, new_menu.anchor = True, self.speed_btn
@@ -529,10 +552,13 @@ class SpeedCard(EditCard):
 
         g = self.grid
         g.setColumnStretch(0, 1)
+        g.setRowMinimumHeight(0, ROW_H)
+        g.setRowMinimumHeight(1, ROW_H)
+        g.setRowMinimumHeight(2, ROW_H)
         g.addWidget(self.mark_btn, 0, 0)
         g.addWidget(self.speed_btn, 0, 1)
         g.addWidget(ramp_row, 1, 0, 1, 2)
-        g.addWidget(self.segments_btn, 2, 0, 1, 2, Qt.AlignLeft)
+        g.addWidget(self.segments_btn, 2, 0, 1, 2, Qt.AlignLeft | Qt.AlignVCenter)
 
     @staticmethod
     def _segment_slider(width: int = 56) -> SpeedSlider:
@@ -546,7 +572,7 @@ class SpeedCard(EditCard):
 
     def set_slow_speed(self, sp: float):
         self._slow_speed = sp
-        self.speed_btn.setText(fmt_percent(sp))
+        self.speed_btn.setText(f"{fmt_percent(sp)}  ▾")
         if abs(self.new_seg_slider.value - sp) > 1e-9:
             self.new_seg_slider.set_value(sp)
         self.speed_changed.emit(sp)
@@ -625,9 +651,8 @@ class CropCard(EditCard):
         self.crop_btn = btn("Crop", "Frame over the video: drag corners and edges (C)", self.crop_toggle,
                             "CropButton")
 
-        self.ratio_btn = btn("Free", "Aspect ratio", None)
-        self.ratio_btn.setMenu(RoundMenu(self))
-        self.ratio_btn.setFixedWidth(92)
+        self.ratio_btn = _selector_btn("Free  ▾", "Aspect ratio", menu=RoundMenu(self))
+        self.ratio_btn.setFixedWidth(96)
         self._ratio_actions = checkable_menu(self.ratio_btn, ratios or [], self._choose_ratio, parent=self)
         if self._ratio_actions:
             self._ratio_actions[0][1].setChecked(True)
@@ -647,7 +672,10 @@ class CropCard(EditCard):
         g = self.grid
         g.setColumnStretch(1, 1)
         g.setColumnStretch(2, 1)
-        g.addWidget(self.thumb_crop, 0, 0, 2, 1)
+        g.setRowMinimumHeight(0, ROW_H)
+        g.setRowMinimumHeight(1, ROW_H)
+        g.setRowMinimumHeight(2, ROW_H)
+        g.addWidget(self.thumb_crop, 0, 0, 2, 1, Qt.AlignCenter)
         g.addWidget(self.crop_btn, 0, 1)
         g.addWidget(self.ratio_btn, 0, 2)
         g.addWidget(self.rotate_btn, 1, 1)
@@ -661,7 +689,7 @@ class CropCard(EditCard):
         g.addLayout(info, 2, 0, 1, 3)
 
     def _choose_ratio(self, name: str, value):
-        self.ratio_btn.setText(name.split("— ")[-1])
+        self.ratio_btn.setText(f"{name.split('— ')[-1]}  ▾")
         self.crop_ratio.emit(value)
 
     def ratios(self) -> list:
@@ -784,6 +812,7 @@ class TargetSizeWidget(QWidget):
 
         # Кнопка в режиме просмотра: всегда полной ширины
         self.btn = btn("Size: original", "Target file size — click to limit (e.g. 15 MB)", self.start_edit)
+        self.btn.setProperty("role", "selector")
         self.btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
         # Кнопка сброса лимита '✕' встроена прямо внутрь кнопки справа
@@ -916,9 +945,8 @@ class ExportCard(EditCard):
         self._mix_actions: list = []
         self._mix_custom = False
 
-        self.format_btn = btn("MP4 — video", "Output format", None)
-        self.format_btn.setMenu(RoundMenu(self))
-        self.format_btn.setFixedWidth(150)
+        self.format_btn = _selector_btn("MP4 — video  ▾", "Output format", menu=RoundMenu(self))
+        self.format_btn.setFixedWidth(156)
         self._format_actions = checkable_menu(self.format_btn, self.FORMATS,
                                               lambda n, v: self._choose_format(n, v), parent=self)
 
@@ -932,11 +960,11 @@ class ExportCard(EditCard):
         mute_row, self.mute = switch_row("No audio", "Save the video without its audio track")
         self.mute.toggled.connect(self.mute_changed)
 
-        self.audio_btn = btn("Audio: playing track",
-                             "This file has several audio tracks: keep the one you hear, "
-                             "keep all of them, or mix them into one", None)
-        self.audio_btn.setMenu(RoundMenu(self))
-        self.audio_btn.setFixedWidth(150)
+        self.audio_btn = _selector_btn("Audio: playing track  ▾",
+                                       "This file has several audio tracks: keep the one you hear, "
+                                       "keep all of them, or mix them into one",
+                                       menu=RoundMenu(self))
+        self.audio_btn.setFixedWidth(156)
         self._audio_actions = checkable_menu(self.audio_btn, self.AUDIO_MODES,
                                              lambda n, v: self.audio_mode_changed.emit(v), parent=self)
         self.audio_btn.hide()
@@ -947,7 +975,7 @@ class ExportCard(EditCard):
                                "Overwrite the open file; the original goes to the Recycle Bin (Ctrl+Shift+S)",
                                self.replace_original)
 
-        same_width(self.save_btn, self.replace_btn, self.format_btn, self.target_box, minimum=150)
+        same_width(self.save_btn, self.replace_btn, self.format_btn, self.target_box, minimum=156)
         self.format_btn.setMaximumWidth(16777215)
         self.target_box.setMaximumWidth(16777215)
         self.audio_btn.setMaximumWidth(16777215)
@@ -955,15 +983,18 @@ class ExportCard(EditCard):
         g = self.grid
         g.setColumnStretch(0, 1)
         g.setColumnStretch(1, 1)
+        g.setRowMinimumHeight(0, ROW_H)
+        g.setRowMinimumHeight(1, ROW_H)
+        g.setRowMinimumHeight(2, ROW_H)
         g.addWidget(self.format_btn, 0, 0)
         g.addWidget(self.save_btn, 0, 1)
         g.addWidget(self.target_box, 1, 0)
         g.addWidget(self.replace_btn, 1, 1)
-        g.addWidget(mute_row, 2, 0)
+        g.addWidget(mute_row, 2, 0, Qt.AlignVCenter)
         g.addWidget(self.audio_btn, 2, 1)
 
     def _choose_format(self, name: str, value: str):
-        self.format_btn.setText(name)
+        self.format_btn.setText(f"{name}  ▾")
         self.format_changed.emit(value)
 
     def formats(self) -> list[str]:
@@ -995,7 +1026,7 @@ class ExportCard(EditCard):
             for value, act in self._format_actions:
                 act.setChecked(value == fmt)
                 if value == fmt:
-                    self.format_btn.setText(act.text())
+                    self.format_btn.setText(f"{act.text()}  ▾")
             self.mute.setEnabled(fmt == "mp4")
             self.target_box.setEnabled(fmt == "mp4")
         if target != "keep":
@@ -1017,8 +1048,8 @@ class ExportCard(EditCard):
             act.setChecked(value == shown)
             act.setEnabled(not (fmt == "mp3" and value == "all"))
             if value == shown:
-                self.audio_btn.setText("Audio: custom mix" if (value == "mix" and self._mix_custom)
-                                       else act.text())
+                label = "Audio: custom mix" if (value == "mix" and self._mix_custom) else act.text()
+                self.audio_btn.setText(f"{label}  ▾")
 
     def set_mix(self, labels: list[str], levels: list[tuple[bool, float]], solo: int | None,
                 clean: list[bool] | None = None):

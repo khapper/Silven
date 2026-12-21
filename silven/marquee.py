@@ -1,20 +1,197 @@
 """Общий виджет однострочной бегущей строки и отрисовка текста с плавной прокруткой."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
 import time
 
-from PySide6.QtCore import QRect, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter
-from PySide6.QtWidgets import QWidget
+from PySide6.QtCore import QObject, QRect, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPixmap
+from PySide6.QtWidgets import QApplication, QWidget
 
 from . import theme
 
-MARQUEE_INTERVAL_MS = 45
+MARQUEE_FPS_CHOICES = (24, 30, 40, 60)
+MARQUEE_DEFAULT_FPS = 40
+MARQUEE_INTERVAL_MS = round(1000 / MARQUEE_DEFAULT_FPS)
 MARQUEE_SPEED_PX_S = 22.0
 MARQUEE_CUR_PAUSE_S = 1.4
 MARQUEE_HOVER_PAUSE_S = 0.45
 MARQUEE_GAP = "     •     "
+_STRIP_CACHE_MAX = 32
+_TEXT_WIDTH_CACHE_MAX = 512
+_strip_cache: OrderedDict[tuple, tuple[QPixmap, float, float]] = OrderedDict()
+_text_width_cache: OrderedDict[tuple, float] = OrderedDict()
+_marquee_fps: int = MARQUEE_DEFAULT_FPS
+_frame_now: float = 0.0
+
+
+def measure_text_width(text: str, font: QFont) -> float:
+    """Кэшированный horizontalAdvance(), чтобы не создавать QFontMetricsF на каждом кадре."""
+    if not text:
+        return 0.0
+    key = (text, font.family(), font.pixelSize(), round(float(font.pointSizeF()), 2), int(font.weight()))
+    hit = _text_width_cache.get(key)
+    if hit is not None:
+        _text_width_cache.move_to_end(key)
+        return hit
+    width = float(QFontMetricsF(font).horizontalAdvance(text))
+    _text_width_cache[key] = width
+    while len(_text_width_cache) > _TEXT_WIDTH_CACHE_MAX:
+        _text_width_cache.popitem(last=False)
+    return width
+
+
+def set_marquee_fps(fps: int) -> int:
+    """Установить частоту обновления всех бегущих строк (20–60 fps) на лету."""
+    global _marquee_fps
+    try:
+        clamped = max(20, min(60, int(fps)))
+    except (TypeError, ValueError):
+        clamped = MARQUEE_DEFAULT_FPS
+    _marquee_fps = clamped
+    interval = max(10, round(1000 / clamped))
+    if _shared_clock is not None:
+        try:
+            _shared_clock._timer.setInterval(interval)
+        except RuntimeError:
+            pass
+    return clamped
+
+
+def get_marquee_fps() -> int:
+    return _marquee_fps
+
+
+def _now_for_marquee() -> float:
+    return _frame_now if _frame_now > 0.0 else time.monotonic()
+
+
+class _MarqueeClock(QObject):
+    """Единый таймер для всех активных бегущих строк: синхронизирует перерисовки в одном тике."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._handles: list[MarqueeTickHandle] = []
+        self._timer = QTimer(self, interval=max(10, round(1000 / _marquee_fps)))
+        self._timer.setTimerType(Qt.PreciseTimer)
+        self._timer.timeout.connect(self._dispatch)
+
+    def add(self, handle: MarqueeTickHandle) -> None:
+        if handle not in self._handles:
+            self._handles.append(handle)
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def remove(self, handle: MarqueeTickHandle) -> None:
+        try:
+            self._handles.remove(handle)
+        except ValueError:
+            return
+        if not self._handles:
+            self._timer.stop()
+
+    def _dispatch(self) -> None:
+        global _frame_now
+        _frame_now = time.monotonic()
+        try:
+            for handle in list(self._handles):
+                if not handle._active:
+                    self.remove(handle)
+                    continue
+                try:
+                    handle._callback()
+                except RuntimeError:
+                    handle.stop()
+        finally:
+            _frame_now = 0.0
+
+
+_shared_clock: _MarqueeClock | None = None
+
+
+def _get_marquee_clock() -> _MarqueeClock:
+    global _shared_clock
+    app = QApplication.instance()
+    if _shared_clock is not None:
+        try:
+            if _shared_clock.parent() is app:
+                return _shared_clock
+        except RuntimeError:
+            _shared_clock = None
+    _shared_clock = _MarqueeClock(app)
+    return _shared_clock
+
+
+class MarqueeTickHandle:
+    """Лёгкая обёртка над общим таймером бегущей строки с интерфейсом start/stop/isActive."""
+
+    def __init__(self, owner: QObject, callback) -> None:
+        self._callback = callback
+        self._active = False
+        owner.destroyed.connect(self.stop)
+
+    def isActive(self) -> bool:
+        return self._active
+
+    def start(self) -> None:
+        if not self._active:
+            self._active = True
+            _get_marquee_clock().add(self)
+
+    def stop(self) -> None:
+        if self._active:
+            self._active = False
+            if _shared_clock is not None:
+                try:
+                    _shared_clock.remove(self)
+                except RuntimeError:
+                    pass
+
+
+def _cached_marquee_strip(
+    text: str,
+    font: QFont,
+    color: QColor,
+    dpr: float,
+    height_px: int,
+) -> tuple[QPixmap, float, float]:
+    """Вернуть закэшированную DPR-полоску (QPixmap, cycle_w, text_w) для плавной прокрутки без перерастеризации."""
+    key = (
+        text,
+        font.family(),
+        font.pixelSize(),
+        round(float(font.pointSizeF()), 2),
+        int(font.weight()),
+        color.rgba(),
+        round(dpr, 3),
+        height_px,
+    )
+    hit = _strip_cache.get(key)
+    if hit is not None:
+        _strip_cache.move_to_end(key)
+        return hit
+
+    fm = QFontMetricsF(font)
+    full = text + MARQUEE_GAP
+    cycle_w = float(fm.horizontalAdvance(full))
+    text_w = float(fm.horizontalAdvance(text))
+    logical_w = cycle_w + text_w + 16.0
+    pm = QPixmap(max(1, int(round(logical_w * dpr))), max(1, int(round(height_px * dpr))))
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.transparent)
+    sp = QPainter(pm)
+    sp.setRenderHint(QPainter.TextAntialiasing, True)
+    sp.setFont(font)
+    sp.setPen(color)
+    sp.drawText(QRectF(0.0, 0.0, logical_w, float(height_px)), Qt.AlignVCenter | Qt.AlignLeft, full + text)
+    sp.end()
+
+    val = (pm, cycle_w, text_w)
+    _strip_cache[key] = val
+    while len(_strip_cache) > _STRIP_CACHE_MAX:
+        _strip_cache.popitem(last=False)
+    return val
 
 
 def draw_marquee_text(
@@ -29,38 +206,36 @@ def draw_marquee_text(
     pause_s: float,
     align_when_fit: Qt.AlignmentFlag = Qt.AlignLeft,
 ):
-    """Отрисовать строку: статично, если влезает, либо плавной бегущей строкой."""
+    """Отрисовать строку: статично, если влезает, либо плавной бегущей строкой из QPixmap-кэша."""
     rf = QRectF(rect)
     if not text or rf.width() <= 4.0:
         return
-    fm = QFontMetricsF(font)
-    painter.setRenderHint(QPainter.TextAntialiasing, True)
-    painter.setFont(font)
-    painter.setPen(color)
     painter.save()
     painter.setClipRect(rf)
-    text_w = float(fm.horizontalAdvance(text))
+    text_w = measure_text_width(text, font)
     if text_w <= rf.width() + 0.5:
+        painter.setRenderHint(QPainter.TextAntialiasing, True)
+        painter.setFont(font)
+        painter.setPen(color)
         painter.drawText(rf, Qt.AlignVCenter | align_when_fit, text)
     elif not animate:
-        elided = fm.elidedText(text, Qt.ElideRight, rf.width())
+        painter.setRenderHint(QPainter.TextAntialiasing, True)
+        painter.setFont(font)
+        painter.setPen(color)
+        elided = QFontMetricsF(font).elidedText(text, Qt.ElideRight, rf.width())
         painter.drawText(rf, Qt.AlignVCenter | Qt.AlignLeft, elided)
     else:
-        full = text + MARQUEE_GAP
-        cycle_w = float(fm.horizontalAdvance(full))
+        dev = painter.device()
+        dpr = max(1.0, float(dev.devicePixelRatioF())) if dev is not None else 1.0
+        height_px = max(1, int(round(rf.height())))
+        pm, cycle_w, _ = _cached_marquee_strip(text, font, color, dpr, height_px)
         loop_s = pause_s + cycle_w / MARQUEE_SPEED_PX_S
-        elapsed = max(0.0, time.monotonic() - t0) % loop_s
+        elapsed = max(0.0, _now_for_marquee() - t0) % loop_s
         dx = 0.0 if elapsed < pause_s else (elapsed - pause_s) * MARQUEE_SPEED_PX_S
-        x1 = float(rf.left()) - dx
-        y = float(rf.top())
-        h = float(rf.height())
-        painter.drawText(QRectF(x1, y, cycle_w + 16.0, h), Qt.AlignVCenter | Qt.AlignLeft, full)
-        if x1 + cycle_w < float(rf.right()):
-            painter.drawText(
-                QRectF(x1 + cycle_w, y, text_w + 16.0, h),
-                Qt.AlignVCenter | Qt.AlignLeft,
-                text,
-            )
+        # Привязка к физическому пикселю DPR убирает чередование «резко/мыльно» на медленной прокрутке.
+        src_x = float(round(dx * dpr))
+        src = QRectF(src_x, 0.0, rf.width() * dpr, rf.height() * dpr)
+        painter.drawPixmap(rf, pm, src)
     painter.restore()
 
 
@@ -96,9 +271,7 @@ class MarqueeLabel(QWidget):
         f.setHintingPreference(QFont.PreferNoHinting)
         self.setFont(f)
 
-        self._timer = QTimer(self, interval=MARQUEE_INTERVAL_MS)
-        self._timer.setTimerType(Qt.PreciseTimer)
-        self._timer.timeout.connect(self._tick)
+        self._timer = MarqueeTickHandle(self, self._tick)
         self.setFixedHeight(max(math.ceil(QFontMetricsF(f).height()) + 2, 18))
 
     def text(self) -> str:
@@ -127,7 +300,7 @@ class MarqueeLabel(QWidget):
             self.update()
 
     def sizeHint(self) -> QSize:
-        tw = math.ceil(QFontMetricsF(self.font()).horizontalAdvance(self._text)) + 2
+        tw = math.ceil(measure_text_width(self._text, self.font())) + 2
         cap = min(self._max_w, self._hint_max_w)
         if cap < 16777215:
             tw = min(tw, cap)
@@ -140,7 +313,7 @@ class MarqueeLabel(QWidget):
     def _has_overflow(self) -> bool:
         if not self._text or self.width() <= 4:
             return False
-        return float(QFontMetricsF(self.font()).horizontalAdvance(self._text)) > float(self.width()) + 0.5
+        return measure_text_width(self._text, self.font()) > float(self.width()) + 0.5
 
     def set_marquee_enabled(self, enabled: bool) -> None:
         self._marquee_enabled = bool(enabled)

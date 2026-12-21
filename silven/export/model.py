@@ -146,6 +146,9 @@ class Job:
     h264_encoder: str = "cpu"      # предпочтение для MP4, пока не проверено пробой
 
     source_limit_bytes: int = 0
+    # Готовый таймлайн (если клип уже разрезан из более крупного куска с ramp —
+    # чтобы вставка/split не пересчитывали форму разгона заново).
+    timeline_pieces: list["Piece"] | None = None
 
     @property
     def wants_hardware_size_limit(self) -> bool:
@@ -181,6 +184,13 @@ class Piece:
             return d / self.s0
         return d * math.log(self.s1 / self.s0) / (self.s1 - self.s0)
 
+    def speed_at(self, tau: float) -> float:
+        """Мгновенная скорость через tau секунд исходника от начала куска."""
+        d = self.b - self.a
+        if abs(self.s1 - self.s0) < 1e-9 or d <= 0:
+            return self.s0
+        return self.s0 + (self.s1 - self.s0) * (tau / d)
+
     def out_at(self, tau: float) -> float:
         """Сколько прошло времени в результате через tau секунд исходника от начала куска."""
         d = self.b - self.a
@@ -190,7 +200,31 @@ class Piece:
         return math.log((self.s0 + k * tau) / self.s0) / k
 
 
+def slice_timeline(pieces: list[Piece], clip_start: float, a: float, b: float) -> list[Piece]:
+    """Вырезать подотрезок [a, b] (секунды исходника) из готового таймлайна,
+    пересчитав координаты от a и сохранив точную скорость на границах разгона."""
+    if b <= a:
+        return []
+    out: list[Piece] = []
+    for p in pieces:
+        pa = clip_start + p.a
+        pb = clip_start + p.b
+        lo = max(pa, a)
+        hi = min(pb, b)
+        if hi - lo < 1e-4:
+            continue
+        if not p.keep:
+            out.append(Piece(lo - a, hi - a, False, 1.0, 1.0))
+        else:
+            s0 = p.speed_at(lo - pa)
+            s1 = p.speed_at(hi - pa)
+            out.append(Piece(lo - a, hi - a, True, s0, s1))
+    return out
+
+
 def timeline(job: Job) -> list[Piece]:
+    if job.timeline_pieces is not None:
+        return [Piece(p.a, p.b, p.keep, p.s0, p.s1) for p in job.timeline_pieces]
     S, E = job.start, job.end
     points = {S, E}
     for s in job.slows:

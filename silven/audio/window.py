@@ -48,6 +48,7 @@ from ..titlebar import (
     _WM_NCHITTEST,
     _WM_STYLECHANGING,
     _WM_THEMECHANGED,
+    _signed_short,
     WindowTitleController,
     window_frame_options,
     _strip_caption_on_stylechanging,
@@ -99,8 +100,8 @@ def _audio_frame_event(msg, device_pixel_ratio):
     if msg.message == _WM_NCCALCSIZE and msg.lParam:
         return handle_glass_nc_calcsize(msg)
     if msg.message == _WM_NCHITTEST:
-        x = ctypes.c_short(msg.lParam).value
-        y = ctypes.c_short(msg.lParam >> 16).value
+        x = _signed_short(msg.lParam)
+        y = _signed_short(msg.lParam >> 16)
         wr = wintypes.RECT()
         if user32.GetWindowRect(hwnd, ctypes.byref(wr)) and wr.left <= x < wr.right and wr.top <= y < wr.bottom:
             edge = calc_hit_test(x, y, (wr.left, wr.top, wr.right, wr.bottom),
@@ -151,9 +152,9 @@ class AudioWindow(QWidget):
     FULL_MIN_SIZE = (560, 520)
     COVERLESS_MIN_HEIGHT = 280
     COVERLESS_HEIGHT = 300
-    PLAYER_MIN_WIDTH = 340
+    PLAYER_MIN_WIDTH = 329
     QUEUE_DEFAULT_WIDTH = 280
-    QUEUE_MIN_WIDTH = 210
+    QUEUE_MIN_WIDTH = 225
     QUEUE_MAX_WIDTH = 560
 
     open_files_requested = Signal()
@@ -266,6 +267,7 @@ class AudioWindow(QWidget):
             tooltips=False,
             highlight_active=self._classic_caption,
             animations=lambda: self.cfg.animations,
+            marquee_enabled=lambda: bool(self.cfg.animations and self.cfg.audio_marquee),
             on_pin=self.toggle_on_top,
             on_mini=self.toggle_mini_mode,
             on_settings=self.open_settings,
@@ -276,6 +278,8 @@ class AudioWindow(QWidget):
         self._layout_refresh_timer.timeout.connect(self._refresh_track_labels)
         self._queue_width_timer = QTimer(self, singleShot=True, interval=150)
         self._queue_width_timer.timeout.connect(self._persist_queue_width)
+        self._live_bitrate_timer = QTimer(self, interval=1000)
+        self._live_bitrate_timer.timeout.connect(self._refresh_tech_label)
         self._init_ui()
         self._apply_audio_settings()
         QApplication.instance().installEventFilter(self)
@@ -364,18 +368,14 @@ class AudioWindow(QWidget):
     # --- построение интерфейса ----------------------------------------------
     def _tool_btn(self, icon_name: str, size: float = 12, fixed: int = 32) -> QToolButton:
         b = QToolButton()
+        b.setObjectName("AudioToolBtn")
+        b.setProperty("btnSize", str(fixed))
         f = theme.icon_font(size)
         if f is not None:
             b.setFont(f)
         b.setText(theme.icon(icon_name))
         b.setFixedSize(fixed, fixed)
         b.setFocusPolicy(Qt.NoFocus)
-        b.setStyleSheet(
-            f"QToolButton {{ background: transparent; border: none; border-radius: {fixed // 2}px; color: {theme.TEXT}; }}"
-            f"QToolButton:hover {{ background: rgba(255, 255, 255, 28); }}"
-            f"QToolButton:pressed {{ background: rgba(255, 255, 255, 45); }}"
-            f"QToolButton:disabled {{ color: {theme.TERTIARY}; }}"
-        )
         return b
 
     def _init_ui(self):
@@ -393,26 +393,10 @@ class AudioWindow(QWidget):
         self.splitter.setObjectName("AudioSplitter")
         self.splitter.setChildrenCollapsible(False)
         self.splitter.setHandleWidth(6)
-        self.splitter.setStyleSheet(
-            "QSplitter#AudioSplitter { background: transparent; }"
-            "QSplitter#AudioSplitter::handle:horizontal { "
-            "background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 0, "
-            "stop: 0.0 transparent, stop: 0.49 transparent, "
-            "stop: 0.50 rgba(255, 255, 255, 22), stop: 0.67 rgba(255, 255, 255, 22), "
-            "stop: 0.68 transparent, stop: 1.0 transparent); }"
-            f"QSplitter#AudioSplitter::handle:horizontal:hover:!disabled {{ "
-            f"background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 0, "
-            f"stop: 0.0 transparent, stop: 0.32 transparent, "
-            f"stop: 0.36 {theme._rgba(theme.ACCENT, 0.85)}, stop: 0.82 {theme._rgba(theme.ACCENT, 0.85)}, "
-            f"stop: 0.86 transparent, stop: 1.0 transparent); }}"
-        )
 
         self.queue_panel = QueueSidebar(self)
         self._undo_notice = QToolButton(self)
-        self._undo_notice.setStyleSheet(
-            "QToolButton {background:#292935; color:white; padding:8px; border-radius:8px;}"
-            "QToolButton:hover {background:#474778;}"
-        )
+        self._undo_notice.setObjectName("AudioUndoNotice")
         self._undo_notice.hide()
         self._undo_notice.clicked.connect(self._undo_removal)
         self._notice_timer = QTimer(self, singleShot=True, interval=5000)
@@ -476,8 +460,8 @@ class AudioWindow(QWidget):
         top = QHBoxLayout()
         top.setSpacing(6)
         self.tech_lbl = QLabel("")
+        self.tech_lbl.setObjectName("AudioTechLabel")
         self.tech_lbl.setAlignment(Qt.AlignCenter)
-        self.tech_lbl.setStyleSheet(f"color: {theme.TERTIARY}; font-size: 10.5px;")
         self.tech_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.tech_lbl.setMouseTracking(True)
         self.queue_btn = AudioVectorButton("queue_toggle", fixed=(32, 28), parent=self)
@@ -523,8 +507,8 @@ class AudioWindow(QWidget):
 
     def _place_queue_handle(self):
         art = self.cover.cover_rect()
-        height = min(58, round(art.height() * .42))
-        self.cover_queue.setGeometry(round(art.right()) - 31, round(art.center().y() - height / 2), 25, height)
+        width = 24
+        self.cover_queue.setGeometry(round(art.right()) - width, round(art.top()), width, round(art.height()))
 
     def _build_metadata_area(self, root: QVBoxLayout):
         # Метаданные трека (+ малозаметный карандаш редактирования тегов рядом с названием)
@@ -560,8 +544,8 @@ class AudioWindow(QWidget):
         meta.addLayout(title_row)
 
         self.artist_lbl = QLabel("")
+        self.artist_lbl.setObjectName("AudioArtistLabel")
         self.artist_lbl.setAlignment(Qt.AlignCenter)
-        self.artist_lbl.setStyleSheet(f"color: {theme.SECONDARY}; font-size: 12px;")
         self.artist_lbl.setMouseTracking(True)
         meta.addWidget(self.artist_lbl)
         root.addLayout(meta)
@@ -593,9 +577,9 @@ class AudioWindow(QWidget):
         if hasattr(QFont, "Tag"):
             tfont.setFeature(QFont.Tag("tnum"), 1)
         for lbl in (self.time_l, self.time_r):
+            lbl.setObjectName("AudioTimeLabel")
             lbl.setMouseTracking(True)
             lbl.setFont(tfont)
-            lbl.setStyleSheet(f"color: {theme.SECONDARY};")
         times.addWidget(self.time_l)
         times.addStretch(1)
         times.addWidget(self.time_r)
@@ -768,13 +752,13 @@ class AudioWindow(QWidget):
         self.prev_btn.clicked.connect(lambda: self.step(-1))
 
         self.play_btn = PlaybackButton()
+        self.play_btn.setObjectName("AudioPlayBtn")
         f = theme.icon_font(15)
         if f is not None:
             self.play_btn.setFont(f)
         self.play_btn.setText(theme.icon("play"))
         self.play_btn.setFixedSize(48, 48)
         self.play_btn.setFocusPolicy(Qt.NoFocus)
-        self.play_btn.setStyleSheet(theme.playback_button_style(48))
         self.play_btn.clicked.connect(self.toggle_pause)
 
         self.next_btn = self._tool_btn("next_file", 14, 38)
@@ -811,6 +795,8 @@ class AudioWindow(QWidget):
         self.mini_pane.next_clicked.connect(lambda: self.step(+1))
         self.mini_pane.repeat_clicked.connect(self._cycle_repeat)
         self.mini_pane.seek_fraction_requested.connect(self._seek_fraction)
+        self.mini_pane.scrub_started.connect(self._on_mini_scrub_start)
+        self.mini_pane.scrub_finished.connect(self._on_mini_scrub_end)
         self.mini_pane.mute_clicked.connect(lambda: self._toggle_mute(show_feedback=False))
         self.mini_pane.volume_changed.connect(self._on_volume_slider)
         outer.addWidget(self.mini_pane)
@@ -978,11 +964,46 @@ class AudioWindow(QWidget):
         else:
             self.enter_mini_mode()
 
+    def _apply_audio_output(self, *, reload: bool = True) -> None:
+        from ..sound import apply_audio_output
+
+        apply_audio_output(
+            self.engine, self.cfg.audio_device, self.cfg.audio_exclusive, reload=reload,
+        )
+
+    def set_audio_device(self, device_id: str) -> None:
+        from ..sound import AUTO_AUDIO_DEVICE
+
+        dev = str(device_id or AUTO_AUDIO_DEVICE)
+        self.cfg.set("audio_device", dev)
+        self._apply_audio_output(reload=True)
+
+    def set_audio_exclusive(self, enabled: bool) -> None:
+        self.cfg.set("audio_exclusive", bool(enabled))
+        self._apply_audio_output(reload=True)
+
+    def _sync_live_bitrate_timer(self) -> None:
+        want = (
+            bool(self.cfg.audio_live_bitrate)
+            and self.current_path is not None
+            and not self._paused
+            and not self._closing
+        )
+        if want:
+            if not self._live_bitrate_timer.isActive():
+                self._live_bitrate_timer.start()
+        else:
+            self._live_bitrate_timer.stop()
+
     def _apply_audio_settings(self):
+        from ..marquee import set_marquee_fps
+
+        set_marquee_fps(self.cfg.audio_marquee_fps)
         self._apply_cover_layout()
         self._audio_bindings = shortcuts.load(audio=True)
         self._shortcuts = self._build_shortcuts()
         self._apply_saved_playlists()
+        self._apply_audio_output(reload=True)
         self.queue_panel.set_autohide_scrollbar(
             self.cfg.audio_autohide_scrollbar, animations=self.cfg.animations,
         )
@@ -990,9 +1011,16 @@ class AudioWindow(QWidget):
         if self.replay.mode != mode:
             self.replay.select(self.current_path, self._upcoming_tracks(),
                                mode, queue=self.playlist.ordered_queue)
-        marquee = bool(self.cfg.audio_marquee)
-        self.title_lbl.set_marquee_enabled(marquee)
-        self.mini_pane.title_lbl.set_marquee_enabled(marquee)
+        title_marquee = bool(self.cfg.animations and self.cfg.audio_marquee)
+        queue_marquee = bool(self.cfg.animations and self.cfg.audio_queue_marquee)
+        self.title_lbl.set_marquee_enabled(title_marquee)
+        self.mini_pane.title_lbl.set_marquee_enabled(title_marquee)
+        self.queue_panel.set_marquee_enabled(queue_marquee)
+        if getattr(self, "_titlebar", None) is not None:
+            self._titlebar.restyle()
+        self._refresh_track_labels()
+        self._refresh_tech_label()
+        self._sync_live_bitrate_timer()
         self._system_media_failed = False
         self._sync_system_media()
 
@@ -1317,18 +1345,21 @@ class AudioWindow(QWidget):
         accepted = dlg.exec()
         dlg.deleteLater()
         if accepted:
-            self._apply_audio_settings()
-            if self.cfg.audio_glass:
-                apply_backdrop(self, enabled=TRANSLUCENT, on_applied=self.update)
-            else:
-                self.backdrop = False
-                apply_backdrop(self, enabled=False, on_applied=self.update)
-            if getattr(self, "_titlebar", None) is not None:
-                self._titlebar.restyle()
-            self.update()
-            self.mini_pane.update()
-            if self.current_path is not None:
-                self._request_tags_and_cover(self.current_path)
+            self.apply_settings_change()
+
+    def apply_settings_change(self) -> None:
+        self._apply_audio_settings()
+        if self.cfg.audio_glass:
+            apply_backdrop(self, enabled=TRANSLUCENT, on_applied=self.update)
+        else:
+            self.backdrop = False
+            apply_backdrop(self, enabled=False, on_applied=self.update)
+        if getattr(self, "_titlebar", None) is not None:
+            self._titlebar.restyle()
+        self.update()
+        self.mini_pane.update()
+        if self.current_path is not None:
+            self._request_tags_and_cover(self.current_path)
 
     def minimize_from_mini(self):
         """Свернуть плеер из мини-режима: выключить Always on Top и свернуть в панель задач."""
@@ -1873,6 +1904,10 @@ class AudioWindow(QWidget):
         )
         return max(pane_w - 96, 140), max(pane_w - 44, 180)
 
+    def _subtitle_text(self, tags: AudioTags, path: Path) -> str:
+        parts = [tags.artist, tags.album] if self.cfg.audio_show_album else [tags.artist]
+        return "  ·  ".join(x for x in parts if x) or path.name
+
     def _refresh_track_labels(self):
         title_w, artist_w = self._meta_max_widths()
         self.title_lbl.set_max_text_width(title_w)
@@ -1882,8 +1917,7 @@ class AudioWindow(QWidget):
         if tags is None:
             return
         self.title_lbl.setText(tags.title or self.current_path.stem)
-        sub_parts = [x for x in (tags.artist, tags.album) if x]
-        self.artist_lbl.setText(self._elide(self.artist_lbl, "  ·  ".join(sub_parts) or self.current_path.name, artist_w))
+        self.artist_lbl.setText(self._elide(self.artist_lbl, self._subtitle_text(tags, self.current_path), artist_w))
 
     def _ensure_bg_cache(self) -> QPixmap | None:
         w, h = self.width(), self.height()
@@ -1971,6 +2005,8 @@ class AudioWindow(QWidget):
         self.play_btn.setText(theme.icon("play" if self._paused else "pause"))
         if hasattr(self, "mini_pane"):
             self.mini_pane.set_paused(self._paused)
+        if hasattr(self, "_live_bitrate_timer"):
+            self._sync_live_bitrate_timer()
         self._publish_system_media()
         self._sync_taskbar_state()
 
@@ -2510,8 +2546,7 @@ class AudioWindow(QWidget):
         self.title_lbl.set_max_text_width(title_w)
         self.title_lbl.setText(title)
         self.mini_pane.set_title(title)
-        sub_parts = [x for x in (tags.artist, tags.album) if x]
-        self.artist_lbl.setText(self._elide(self.artist_lbl, "  ·  ".join(sub_parts) or path.name, artist_w))
+        self.artist_lbl.setText(self._elide(self.artist_lbl, self._subtitle_text(tags, path), artist_w))
         self._set_track_caption(title, tags.artist)
         self._refresh_tech_label()
         self._publish_system_media()
@@ -2534,6 +2569,10 @@ class AudioWindow(QWidget):
             self._track_bitrate_kbps = None
             self._track_bitrate_path = None
             return None
+        if self.cfg.audio_live_bitrate:
+            br = self.engine.get("audio-bitrate")
+            if isinstance(br, (int, float)) and br > 0:
+                return int(round(br / 1000))
         if self._track_bitrate_path == path and self._track_bitrate_kbps is not None:
             return self._track_bitrate_kbps
 
@@ -2779,6 +2818,18 @@ class AudioWindow(QWidget):
         self._update_time_labels(t)
         self.engine.seek_to(t)
 
+    def _on_mini_scrub_start(self):
+        self._scrubbing = True
+        self._cancel_volume_gesture(immediate=True)
+        self._scrub_was_playing = not self._paused
+        if self._scrub_was_playing:
+            self.engine.set("pause", True)
+
+    def _on_mini_scrub_end(self):
+        if self._scrub_was_playing:
+            self.engine.set("pause", False)
+        self._scrubbing = False
+
     def _on_seek_release(self):
         self.engine.seek_to(self.seek.value() / 1000.0)
         if self._scrub_was_playing:
@@ -3001,18 +3052,10 @@ class AudioWindow(QWidget):
             super().keyPressEvent(e)
 
     def _audio_menu(self, *, parent=None):
+        from ..widgets.common import style_menu
+
         menu = RoundMenu(parent or self)
-        panel = theme._rgba(theme.PANEL, max(0.82, self.cfg.audio_panel_alpha))
-        accent = self._accent.name()
-        border = theme._rgba(accent, 0.6)
-        menu.setStyleSheet(
-            f"QMenu {{ background: {panel}; border: 1px solid {border}; border-radius: 10px; padding: 5px; }}"
-            f"QMenu::item:selected {{ background: {accent}; color: white; }}"
-            f"QMenu::item:checked {{ color: {self._accent.lighter(145).name()}; }}"
-            "QMenu::item:checked:selected { color: white; }"
-            f"QMenu::separator {{ background: {border}; height: 1px; margin: 4px 8px; }}"
-        )
-        return menu
+        return style_menu(menu, accent=self._accent, panel_alpha=self.cfg.audio_panel_alpha)
 
     def _action_label(self, label, action):
         keys = self._audio_bindings.get(action, [])
@@ -3031,6 +3074,19 @@ class AudioWindow(QWidget):
             m.addAction("Expand Player", self.exit_mini_mode)
             if self._system_frame:
                 m.addAction(self._action_label("Cycle Repeat", "repeat"), self._cycle_repeat)
+        out_menu = self._audio_menu(parent=m)
+        out_menu.setTitle("Audio Output")
+        from ..sound import populate_audio_output_menu
+
+        populate_audio_output_menu(
+            out_menu,
+            self.engine,
+            device_id=self.cfg.audio_device,
+            exclusive=self.cfg.audio_exclusive,
+            on_select_device=self.set_audio_device,
+            on_toggle_exclusive=self.set_audio_exclusive,
+        )
+        m.addMenu(out_menu)
         m.addSeparator()
         edit_act = m.addAction(self._action_label("Edit Tags && Cover…", "edit_tags"), lambda: self.open_tag_editor())
         edit_act.setEnabled(self.current_path is not None)
@@ -3047,7 +3103,10 @@ class AudioWindow(QWidget):
         m.addAction(self._action_label("Keyboard Shortcuts", "help"), self.show_keys)
         m.addAction(self._action_label("Close", "close"), self.close)
         m.exec(e.globalPos())
-        m.deleteLater()
+        from shiboken6 import isValid
+
+        if isValid(m):
+            m.deleteLater()
 
     def _reveal(self):
         if self.current_path is not None:

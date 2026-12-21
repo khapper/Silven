@@ -30,7 +30,6 @@ from PySide6.QtGui import (
     QColor,
     QCursor,
     QFont,
-    QFontMetricsF,
     QIcon,
     QImage,
     QMouseEvent,
@@ -62,11 +61,11 @@ from PySide6.QtWidgets import (
 
 from .. import theme
 from ..audiotags import AudioTags, find_folder_cover, read_audio_tags
+from ..marquee import measure_text_width
 from .common import (
     MARQUEE_CUR_PAUSE_S,
     MARQUEE_GAP,
     MARQUEE_HOVER_PAUSE_S,
-    MARQUEE_INTERVAL_MS,
     ROLE_ARTIST,
     ROLE_CURRENT,
     ROLE_INDEX,
@@ -78,6 +77,7 @@ from .common import (
     AudioVectorButton,
     alpha_color,
     decode_square_thumb,
+    MarqueeTickHandle,
     draw_marquee_text,
     format_track_entry,
     load_cached_thumb,
@@ -90,6 +90,59 @@ THUMB_DISPLAY_PX = 32
 THUMB_DECODE_PX = 64
 MAX_CACHED_THUMBS = 200
 MAX_CACHED_FOLDER_THUMBS = 24
+
+
+_silven_mark_paths: tuple[QPainterPath, QPainterPath, QPainterPath] | None = None
+
+
+def _get_silven_mark_paths() -> tuple[QPainterPath, QPainterPath, QPainterPath]:
+    """Закэшированные контуры знака Silven (не пересчитываем subtracted() каждый кадр)."""
+    global _silven_mark_paths
+    if _silven_mark_paths is not None:
+        return _silven_mark_paths
+    outer = QPainterPath()
+    outer.addEllipse(QPointF(-1.0, 0.0), 9.8, 9.8)
+    cut = QPainterPath()
+    cut.addEllipse(QPointF(2.9, -1.6), 7.8, 7.8)
+    crescent = outer.subtracted(cut)
+
+    def _star(sx: float, sy: float, r_out: float, r_in: float) -> QPainterPath:
+        sp = QPainterPath()
+        sp.moveTo(sx, sy - r_out)
+        sp.quadTo(sx + r_in * 0.55, sy - r_in * 0.55, sx + r_out, sy)
+        sp.quadTo(sx + r_in * 0.55, sy + r_in * 0.55, sx, sy + r_out)
+        sp.quadTo(sx - r_in * 0.55, sy + r_in * 0.55, sx - r_out, sy)
+        sp.quadTo(sx - r_in * 0.55, sy - r_in * 0.55, sx, sy - r_out)
+        sp.closeSubpath()
+        return sp
+
+    _silven_mark_paths = (crescent, _star(3.0, -1.0, 5.2, 1.45), _star(8.4, -6.6, 1.9, 0.55))
+    return _silven_mark_paths
+
+
+def _draw_silven_mark(painter: QPainter, rect: QRectF, color: QColor) -> None:
+    """Тонкий контурный силуэт знака Silven (полумесяц и 4-лучевые звёзды) без заливки."""
+    side = min(rect.width(), rect.height()) * 0.72
+    if side < 8.0:
+        return
+    cx, cy = rect.center().x(), rect.center().y()
+    s = side / 24.0
+    crescent, big_star, small_star = _get_silven_mark_paths()
+    painter.save()
+    painter.translate(cx, cy)
+    painter.scale(s, s)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    pen = QPen(color, 0.85 / s)
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.NoBrush)
+    painter.drawPath(crescent)
+    painter.drawPath(big_star)
+    pen.setWidthF(0.68 / s)
+    painter.setPen(pen)
+    painter.drawPath(small_star)
+    painter.restore()
 
 
 class MarqueeItemDelegate(QStyledItemDelegate):
@@ -117,9 +170,16 @@ class MarqueeItemDelegate(QStyledItemDelegate):
         self._hovered_row = -1
         self._remove_hovered_row = -1
         self._current_row = -1
-        self._timer = QTimer(self, interval=MARQUEE_INTERVAL_MS)
-        self._timer.setTimerType(Qt.PreciseTimer)
-        self._timer.timeout.connect(self._on_tick)
+        self._marquee_enabled = True
+        self._fonts_cache: tuple[str, QFont, QFont] | None = None
+        self._timer = MarqueeTickHandle(self, self._on_tick)
+
+    def set_marquee_enabled(self, enabled: bool) -> None:
+        self._marquee_enabled = bool(enabled)
+        self.sync()
+        vp = self._view.viewport()
+        if vp is not None:
+            vp.update()
 
     def set_context(self, *, total_count: int, current_row: int):
         if current_row != self._current_row:
@@ -162,6 +222,8 @@ class MarqueeItemDelegate(QStyledItemDelegate):
 
     def _fonts(self, base: QFont) -> tuple[QFont, QFont]:
         fam = theme.UI_FAMILY or base.family()
+        if self._fonts_cache is not None and self._fonts_cache[0] == fam:
+            return self._fonts_cache[1], self._fonts_cache[2]
         f_title = QFont(fam)
         f_title.setPointSizeF(9.5)
         # Используем встроенный Inter SemiBold, чтобы FreeType не перебирал шрифты Windows
@@ -172,6 +234,7 @@ class MarqueeItemDelegate(QStyledItemDelegate):
         f_artist.setPointSizeF(8.25)
         f_artist.setWeight(QFont.Normal)
         f_artist.setHintingPreference(QFont.PreferNoHinting)
+        self._fonts_cache = (fam, f_title, f_artist)
         return f_title, f_artist
 
     def _columns(self, item_rect: QRect, *, has_remove: bool = False) -> tuple[QRect, QRect, int]:
@@ -201,12 +264,12 @@ class MarqueeItemDelegate(QStyledItemDelegate):
         if bool(idx.data(ROLE_MISSING)) and not artist:
             artist = "Missing file"
         return bool(
-            (title and QFontMetricsF(f_title).horizontalAdvance(title) > text_w)
-            or (artist and QFontMetricsF(f_artist).horizontalAdvance(artist) > text_w)
+            (title and measure_text_width(title, f_title) > text_w)
+            or (artist and measure_text_width(artist, f_artist) > text_w)
         )
 
     def _needs_animation(self) -> bool:
-        if not self._view.isVisible() or self._view.window().isMinimized():
+        if not self._marquee_enabled or not self._view.isVisible() or self._view.window().isMinimized():
             return False
         if self._row_has_overflow(self._current_row):
             return True
@@ -237,7 +300,14 @@ class MarqueeItemDelegate(QStyledItemDelegate):
             if now - start >= pause:
                 vr = self._view.visualRect(self._view.model().index(row, 0))
                 if vr.isValid() and vp.rect().intersects(vr):
-                    vp.update(vr)
+                    # Обновляем только область текста, не перерисовывая обложку, рамку и силуэт.
+                    has_remove = self._show_remove_on_hover and row == self._hovered_row
+                    _, thumb_rect, text_w = self._columns(vr, has_remove=has_remove)
+                    if text_w > 0:
+                        text_rect = QRect(thumb_rect.right() + 10, vr.top() + 1, text_w, max(1, vr.height() - 2))
+                        vp.update(text_rect)
+                    else:
+                        vp.update(vr)
         if not active:
             self._timer.stop()
 
@@ -268,11 +338,9 @@ class MarqueeItemDelegate(QStyledItemDelegate):
             painter.drawText(thumb_rect, Qt.AlignCenter, "!" if is_missing else "\u266b")
 
         if is_current and not is_missing:
-            painter.fillRect(rf, QColor(0, 0, 0, 120))
-            ic_font = theme.icon_font(9.5)
-            painter.setFont(ic_font if ic_font is not None else QFont(theme.UI_FAMILY, 9))
-            painter.setPen(QColor("#ffffff") if is_sel else QColor(theme.ACCENT_HI))
-            painter.drawText(thumb_rect, Qt.AlignCenter, theme.icon("play"))
+            painter.fillRect(rf, QColor(0, 0, 0, 96))
+            col = QColor(255, 255, 255, 198) if is_sel else alpha_color(theme.ACCENT_HI, 192)
+            _draw_silven_mark(painter, rf, col)
         painter.restore()
 
         if is_current and not is_missing:
@@ -318,7 +386,7 @@ class MarqueeItemDelegate(QStyledItemDelegate):
         artist = str(index.data(ROLE_ARTIST) or "")
         if is_missing:
             artist = f"{artist} · Missing" if artist else "Missing file · Click to locate"
-        animate = is_current or (row == self._hovered_row)
+        animate = self._marquee_enabled and (is_current or (row == self._hovered_row))
         t0 = self._cur_t0 if is_current else self._hover_t0
         pause_s = self.CUR_PAUSE_S if is_current else self.HOVER_PAUSE_S
 
@@ -583,7 +651,6 @@ class OverlayScrollBarController(QObject):
 
         self.overlay = QueueScrollBar(self._host, width=QueueScrollBar.OVERLAY_WIDTH)
         self.overlay.setObjectName("AudioOverlayScrollBar")
-        self.overlay.setStyleSheet("QScrollBar:vertical { background: transparent; border: none; margin: 0px; }")
         self.overlay.set_opacity(0.0)
         self.overlay.hide()
 
@@ -800,15 +867,6 @@ class _SidebarTabs(QFrame):
         super().__init__(parent)
         self.setObjectName("AudioSidebarTabs")
         self.setFixedHeight(28)
-        self.setStyleSheet(
-            "QFrame#AudioSidebarTabs { background: rgba(255, 255, 255, 13); "
-            "border: 1px solid rgba(255, 255, 255, 18); border-radius: 8px; }"
-            "QFrame#AudioSidebarTabs QPushButton { background: transparent; border: none; border-radius: 6px; "
-            f"color: {theme.SECONDARY}; font-size: 11.5px; font-weight: 600; padding: 2px 6px; }}"
-            f"QFrame#AudioSidebarTabs QPushButton:hover:!checked {{ color: {theme.TEXT}; background: rgba(255, 255, 255, 12); }}"
-            f"QFrame#AudioSidebarTabs QPushButton:checked {{ background: {theme._rgba(theme.ACCENT, 0.34)}; "
-            f"border: 1px solid {theme._rgba(theme.ACCENT, 0.55)}; color: #ffffff; }}"
-        )
         row = QHBoxLayout(self)
         row.setContentsMargins(2, 2, 2, 2)
         row.setSpacing(2)
@@ -851,17 +909,8 @@ class QueueSidebar(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("AudioQueueSidebar")
-        self.setMinimumWidth(210)
+        self.setMinimumWidth(225)
         self.setMaximumWidth(640)
-        self.setStyleSheet(
-            f"#AudioQueueSidebar {{ background: transparent; border: none; }}"
-            f"#AudioQueueSidebar QLineEdit {{ background: rgba(255, 255, 255, 14); "
-            f"border: 1px solid rgba(255, 255, 255, 22); border-radius: 8px; "
-            f"padding: 6px 10px; color: {theme.TEXT}; font-size: 12px; }}"
-            f"#AudioQueueSidebar QLineEdit:focus {{ border-color: {theme.ACCENT}; background: rgba(255, 255, 255, 22); }}"
-            f"#AudioQueueSidebar QListWidget {{ background: transparent; border: none; outline: none; color: {theme.TEXT}; }}"
-            f"#AudioQueueSidebar QScrollBar:vertical {{ width: {QueueScrollBar.BAR_WIDTH}px; background: transparent; border: none; margin: 0px; }}"
-        )
         self._items: list[Path] = []
         self._current = -1
         self._tags: dict[Path, AudioTags] = {}
@@ -869,12 +918,14 @@ class QueueSidebar(QFrame):
         self._tabs_enabled = False
         self._autohide_scrollbar = False
         self._animations_enabled = True
+        self._marquee_enabled = True
         self._playlists_pane = None
         self._last_counts = (0, 0, False)
 
         # Ограниченный по памяти LRU-кэш миниатюр 64×64: даже 1000+ треков не раздувают ОЗУ
         self._thumbs: OrderedDict[Path, QPixmap] = OrderedDict()
         self._playlist_thumbs: OrderedDict[Path, QPixmap] = OrderedDict()
+        self._thumb_sigs: dict[Path, tuple[int, int]] = {}
         self._folder_thumbs: OrderedDict[Path, QPixmap] = OrderedDict()
         self._no_cover: set[Path] = set()
         self._pending_thumbs: set[Path] = set()
@@ -910,7 +961,7 @@ class QueueSidebar(QFrame):
         hdr.setContentsMargins(2, 0, 0, 0)
         hdr.setSpacing(6)
         self.header = QLabel("Queue  (0)")
-        self.header.setStyleSheet(f"color: {theme.SECONDARY}; font-size: 12px; font-weight: 600;")
+        self.header.setObjectName("AudioQueueHeader")
         self.folder_btn = AudioVectorButton("folder", fixed=(26, 24), parent=self)
         self.folder_btn.setAccessibleName("Select Playlist Folder")
         self.folder_btn.clicked.connect(self.folder_requested)
@@ -977,6 +1028,12 @@ class QueueSidebar(QFrame):
             )
         self._delegate.sync()
 
+    def set_marquee_enabled(self, enabled: bool) -> None:
+        self._marquee_enabled = bool(enabled)
+        self._delegate.set_marquee_enabled(self._marquee_enabled)
+        if self._playlists_pane is not None:
+            self._playlists_pane.set_marquee_enabled(self._marquee_enabled)
+
     def _update_header_text(self, shown: int, total: int, has_query: bool):
         self._last_counts = (shown, total, has_query)
         if self._tabs_enabled:
@@ -992,6 +1049,7 @@ class QueueSidebar(QFrame):
         if pane is not None:
             self._playlists_pane = pane
             pane.set_autohide_scrollbar(self._autohide_scrollbar, animations=self._animations_enabled)
+            pane.set_marquee_enabled(self._marquee_enabled)
         if enabled and pane is not None and self._sidebar_pages.indexOf(pane) < 0:
             self._sidebar_pages.addWidget(pane)
         self._tabs_wrap.setVisible(enabled)
@@ -1013,7 +1071,28 @@ class QueueSidebar(QFrame):
         if index == 1 and self._sidebar_pages.count() > 1:
             self._sidebar_pages.currentWidget().refresh_overview()
 
+    @staticmethod
+    def _file_sig(path: Path) -> tuple[int, int] | None:
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def _evict_thumb_path(self, path: Path) -> None:
+        self._thumbs.pop(path, None)
+        self._playlist_thumbs.pop(path, None)
+        self._thumb_sigs.pop(path, None)
+        self._no_cover.discard(path)
+
     def playlist_preview_pixmap(self, path: Path, *, fetch: bool = True) -> QPixmap | None:
+        sig = self._file_sig(path)
+        if sig is None:
+            self._evict_thumb_path(path)
+            return None
+        if path in self._thumbs or path in self._playlist_thumbs:
+            if self._thumb_sigs.get(path) != sig:
+                self._evict_thumb_path(path)
         pm = self._thumbs.get(path)
         if pm is not None:
             return pm
@@ -1033,6 +1112,8 @@ class QueueSidebar(QFrame):
     def clear_thumbs(self):
         self._thumb_gen += 1
         self._thumbs.clear()
+        self._playlist_thumbs.clear()
+        self._thumb_sigs.clear()
         self._folder_thumbs.clear()
         self._no_cover.clear()
         self._pending_thumbs.clear()
@@ -1045,13 +1126,29 @@ class QueueSidebar(QFrame):
         if ex is not None:
             ex.shutdown(wait=False, cancel_futures=True)
 
-    def _put_thumb_pixmap(self, path: Path, pm: QPixmap, *, cache: OrderedDict[Path, QPixmap] | None = None, cap: int = MAX_CACHED_THUMBS):
+    def _put_thumb_pixmap(
+        self,
+        path: Path,
+        pm: QPixmap,
+        *,
+        cache: OrderedDict[Path, QPixmap] | None = None,
+        cap: int = MAX_CACHED_THUMBS,
+        sig: tuple[int, int] | None = None,
+    ):
         target = self._thumbs if cache is None else cache
         if path in target:
             target.move_to_end(path)
         target[path] = pm
+        if target is not self._folder_thumbs and sig is not None:
+            self._thumb_sigs[path] = sig
         while len(target) > cap:
-            target.popitem(last=False)
+            evicted, _ = target.popitem(last=False)
+            if (
+                target is not self._folder_thumbs
+                and evicted not in self._thumbs
+                and evicted not in self._playlist_thumbs
+            ):
+                self._thumb_sigs.pop(evicted, None)
 
     def cache_thumb_image(self, path: Path, img: QImage | None):
         """Сохранить миниатюру для трека из уже декодированного QImage."""
@@ -1060,10 +1157,11 @@ class QueueSidebar(QFrame):
         sq = square_thumb_image(img, THUMB_DECODE_PX)
         if sq.isNull():
             return
+        sig = self._file_sig(path)
         pm = QPixmap.fromImage(sq)
         self._no_cover.discard(path)
-        self._put_thumb_pixmap(path, pm)
-        self._put_thumb_pixmap(path, pm, cache=self._playlist_thumbs)
+        self._put_thumb_pixmap(path, pm, sig=sig)
+        self._put_thumb_pixmap(path, pm, cache=self._playlist_thumbs, sig=sig)
         self._repaint_path_row(path)
         self.thumb_updated.emit(path)
 
@@ -1101,15 +1199,16 @@ class QueueSidebar(QFrame):
         cached_folders = set(self._folder_thumbs.keys())
 
         def worker():
-            res: list[tuple[Path, QImage | None, Path | None]] = []
+            res: list[tuple[Path, QImage | None, Path | None, tuple[int, int] | None]] = []
             folder_cov_cache: dict[Path, Path | None] = {}
             for p in batch:
                 if self._closing or gen != self._thumb_gen:
                     return res
+                p_sig = self._file_sig(p)
                 p_key = thumb_cache_key(p, THUMB_DECODE_PX)
                 cached_img = load_cached_thumb(p, THUMB_DECODE_PX)
                 if cached_img is not None:
-                    res.append((p, cached_img, None))
+                    res.append((p, cached_img, None, p_sig))
                     continue
                 t = read_audio_tags(p, ffmpeg=None, include_folder_cover=False, include_cover=True)
                 img: QImage | None = None
@@ -1142,7 +1241,7 @@ class QueueSidebar(QFrame):
                                         save_cached_thumb(fcov, THUMB_DECODE_PX, img, expected_key=f_key)
                                 except OSError:
                                     img = None
-                res.append((p, img, folder_key))
+                res.append((p, img, folder_key, p_sig))
             return res
 
         fut = self._thumb_exec.submit(worker)
@@ -1163,22 +1262,22 @@ class QueueSidebar(QFrame):
                 return
             changed = False
             updated_paths: list[Path] = []
-            for p, img, folder_key in rows:
+            for p, img, folder_key, p_sig in rows:
                 if folder_key is not None:
                     fpm = self._folder_thumbs.get(folder_key)
                     if fpm is None and img is not None and not img.isNull():
                         fpm = QPixmap.fromImage(img)
                         self._put_thumb_pixmap(folder_key, fpm, cache=self._folder_thumbs, cap=MAX_CACHED_FOLDER_THUMBS)
                     if fpm is not None:
-                        self._put_thumb_pixmap(p, fpm)
-                        self._put_thumb_pixmap(p, fpm, cache=self._playlist_thumbs)
+                        self._put_thumb_pixmap(p, fpm, sig=p_sig)
+                        self._put_thumb_pixmap(p, fpm, cache=self._playlist_thumbs, sig=p_sig)
                         updated_paths.append(p)
                         changed = True
                         continue
                 if img is not None and not img.isNull():
                     pm = QPixmap.fromImage(img)
-                    self._put_thumb_pixmap(p, pm)
-                    self._put_thumb_pixmap(p, pm, cache=self._playlist_thumbs)
+                    self._put_thumb_pixmap(p, pm, sig=p_sig)
+                    self._put_thumb_pixmap(p, pm, cache=self._playlist_thumbs, sig=p_sig)
                     updated_paths.append(p)
                     changed = True
                 else:

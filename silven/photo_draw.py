@@ -842,7 +842,7 @@ def _text_rows(box):
 def text_position(box, point):
     local = box.transform().inverted()[0].map(point)
     position = 0
-    for _, origin, height, offset, line, layout in _text_rows(box):
+    for _, origin, height, offset, line, _layout in _text_rows(box):
         position = offset + line.xToCursor(local.x() - origin.x())
         if local.y() < origin.y() + height:
             break
@@ -997,9 +997,9 @@ class CanvasTextEdit(QTextEdit):
         self.setAcceptRichText(False)
         self.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
         self.document().setDocumentMargin(0.0)
+        self.setObjectName("PhotoTextEditor")
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.viewport().setAutoFillBackground(False)
-        self.setStyleSheet("QTextEdit { background: transparent; border: none; }")
         self.textChanged.connect(self.content_changed)
         if parent is not None:
             self.cursorPositionChanged.connect(parent.update)

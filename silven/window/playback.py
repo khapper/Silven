@@ -41,6 +41,7 @@ class PlaybackController:
         self._jitter_logged: str | None = None
         self._speed_cache_key: Any = None
         self._speed_cache_pieces: list[Any] = []
+        self._frame_step_until = 0.0
 
     def invalidate_speed(self) -> None:
         self._in_slow = None
@@ -175,6 +176,7 @@ class PlaybackController:
 
     def toggle_pause(self) -> None:
         h = self.host
+        self._frame_step_until = 0.0
         st = h.edit_state
         if h.idle:
             h.open_dialog()
@@ -218,6 +220,10 @@ class PlaybackController:
     def frame_step(self, back: bool = False) -> None:
         h = self.host
         if not h.idle:
+            # mpv на каждом frame-step кратковременно снимает паузу — удерживаем
+            # отображаемый статус паузы, чтобы кнопка Play/Pause не мигала при зажатии.
+            self._frame_step_until = time.monotonic() + 0.25
+            h.bar.set_paused(True)
             h.player.frame_step(back=back)
 
     def change_volume(self, delta: int) -> None:

@@ -8,6 +8,7 @@ from PySide6.QtGui import (
     QColor,
     QPainter,
     QPainterPath,
+    QPen,
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -34,6 +35,50 @@ def restore_minimized(window) -> None:
         window.setWindowState(window.windowState() & ~Qt.WindowMinimized)
 
 
+def menu_qss(
+    accent: str | QColor | None = None,
+    *,
+    panel_alpha: float | None = None,
+) -> str:
+    """Единый QSS для скруглённых полупрозрачных меню во всех режимах Silven."""
+    acc = QColor(accent or theme.ACCENT)
+    if not acc.isValid():
+        acc = QColor(theme.ACCENT)
+    acc_hex = acc.name()
+    acc_hi = acc.lighter(145).name()
+    alpha = max(0.84, float(theme.PANEL_ALPHA if panel_alpha is None else panel_alpha))
+    panel = theme._rgba(theme.PANEL, alpha)
+    border = theme._rgba(acc_hex, 0.58)
+    return (
+        f"QMenu {{ background: {panel}; color: {theme.TEXT}; border: 1px solid {border}; "
+        "border-radius: 10px; padding: 5px; }"
+        "QMenu::item { padding: 6px 26px 6px 12px; border-radius: 6px; margin: 1px 0; }"
+        f"QMenu::item:selected {{ background: {acc_hex}; color: #ffffff; }}"
+        f"QMenu::item:disabled {{ color: {theme.TERTIARY}; background: transparent; }}"
+        f"QMenu::item:checked {{ color: {acc_hi}; font-weight: 600; }}"
+        "QMenu::item:checked:selected { color: #ffffff; }"
+        "QMenu::indicator { width: 0; }"
+        f"QMenu::separator {{ background: {border}; height: 1px; margin: 5px 8px; }}"
+    )
+
+
+def style_menu(
+    menu: QMenu,
+    *,
+    accent: str | QColor | None = None,
+    panel_alpha: float | None = None,
+    qss: str | None = None,
+) -> QMenu:
+    """Применить единый стиль Silven к меню и всем его существующим подменю."""
+    sheet = qss if qss is not None else menu_qss(accent=accent, panel_alpha=panel_alpha)
+    menu.setStyleSheet(sheet)
+    for act in menu.actions():
+        sub = act.menu()
+        if sub is not None:
+            style_menu(sub, qss=sheet)
+    return menu
+
+
 def fmt_time(seconds: float | None, ms: bool = False) -> str:
     if seconds is None or math.isnan(seconds) or seconds < 0:
         seconds = 0.0
@@ -48,6 +93,31 @@ def fmt_time(seconds: float | None, ms: bool = False) -> str:
 def fmt_percent(speed: float) -> str:
     """Скорость воспроизведения в процентах: 0.35 → «35%»."""
     return f"{round(speed * 100)}%"
+
+
+def paint_expand_player_icon(
+    painter: QPainter,
+    rect: QRectF,
+    color: QColor | None = None,
+    accent: QColor | None = None,
+) -> None:
+    """Векторная иконка «развернуть мини-плеер в полное окно» (не зависит от системного шрифта)."""
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    side = min(rect.width(), rect.height())
+    scale = side / 28.0
+    painter.translate(rect.center().x() - 14.0 * scale, rect.center().y() - 14.0 * scale)
+    painter.scale(scale, scale)
+    painter.setBrush(Qt.NoBrush)
+    pen = QPen(color if color is not None else QColor(theme.TEXT), 1.4)
+    pen.setCapStyle(Qt.RoundCap)
+    painter.setPen(pen)
+    painter.drawRoundedRect(QRectF(5.5, 6.5, 17, 15), 2, 2)
+    painter.drawLine(QPointF(9, 10), QPointF(13, 10))
+    painter.drawLine(QPointF(9, 10), QPointF(9, 14))
+    painter.drawLine(QPointF(9, 10), QPointF(14, 15))
+    painter.fillRect(QRectF(15, 15, 5, 4), accent if accent is not None else QColor(theme.ACCENT_HI))
+    painter.restore()
 
 
 class PlaybackButton(QToolButton):
@@ -151,11 +221,25 @@ class RoundMenu(QMenu):
         # хватает места, и вверх — если нет, то есть по-разному при разном масштабе.
         self.open_up = False
         self.anchor = None
+        self.anchor_gap = 4
+        self._closed_at = 0.0
+        self.setStyleSheet(menu_qss())
+
+    def hideEvent(self, e):
+        import time
+
+        self._closed_at = time.monotonic()
+        super().hideEvent(e)
 
     def showEvent(self, e):
         super().showEvent(e)  # окно ещё не на экране — сдвиг не будет виден как скачок
         if self.open_up:
             self._place_above()
+        elif isinstance(self.parentWidget(), QMenu):
+            # Небольшой горизонтальный отступ, чтобы вложенное подменю не слипалось с родителем.
+            self.move(self.x() + 4, self.y())
+        elif self.anchor is not None and self.anchor_gap > 0:
+            self.move(self.x(), self.y() + self.anchor_gap)
 
     def _place_above(self):
         parent = self.parentWidget()
@@ -163,7 +247,7 @@ class RoundMenu(QMenu):
             item = parent.actionGeometry(self.menuAction())
             y = parent.mapToGlobal(item.bottomLeft()).y() + 1 - self.height()
         elif self.anchor is not None:
-            y = self.anchor.mapToGlobal(QPoint(0, 0)).y() - self.height() - 4
+            y = self.anchor.mapToGlobal(QPoint(0, 0)).y() - self.height() - self.anchor_gap
         else:
             return
         if y >= self.screen().availableGeometry().top():  # сверху не влезает — как решил Qt
@@ -172,6 +256,8 @@ class RoundMenu(QMenu):
     def addMenu(self, *args):
         if len(args) == 1 and isinstance(args[0], str):  # подменю — тоже скруглённое
             sub = RoundMenu(args[0], self)
+            if self.styleSheet():
+                sub.setStyleSheet(self.styleSheet())
             super().addMenu(sub)
             return sub
         return super().addMenu(*args)

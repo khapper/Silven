@@ -47,6 +47,7 @@ from ..widgets import (
 )
 from ..winintegration import reveal_in_explorer
 from .common import pick_open_file, timer_ctx_of
+from .edit_state import merge_cuts
 
 if TYPE_CHECKING:
     from .ports import EditHost, PreviewPlaybackActions
@@ -636,7 +637,7 @@ class EditController:
         m.addSeparator()
         act_settings = m.addAction("Settings for new inserts…")
         btn = self.edit.insert_button()
-        pos = btn.mapToGlobal(QPoint(0, btn.height())) if btn.isVisible() else QCursor.pos()
+        pos = btn.mapToGlobal(QPoint(0, btn.height() + 4)) if btn.isVisible() else QCursor.pos()
         chosen = m.exec(pos)
         if chosen is act_file:
             self.insert_file(t)
@@ -753,10 +754,32 @@ class EditController:
         st.pending_cut = None
         if b - a < 0.05:
             h.player.osd("Part is too short")
+        elif self._cut_leaves_tiny_speed_piece(st, a, b):
+            h.player.osd(f"Cut would leave a speed segment shorter than {MIN_SPEED_PIECE:.2f} s")
         else:
             st.add_cut(a, b)
             h.player.osd(f"Cut {fmt_time(a, ms=True)} – {fmt_time(b, ms=True)}")
         self._commit_edit()
+
+    @staticmethod
+    def _cut_leaves_tiny_speed_piece(st: Any, a: float, b: float) -> bool:
+        """True, если вырезка дробит существующий участок скорости на остаток короче MIN_SPEED_PIECE."""
+        if not st.slows:
+            return False
+        cuts = merge_cuts([(a, b)] + list(st.cuts))
+        for s in st.slows:
+            if b <= s.start or a >= s.end:
+                continue
+            cursor = s.start
+            for ca, cb in cuts:
+                if cb <= s.start or ca >= s.end:
+                    continue
+                if ca > cursor and 1e-4 <= ca - cursor < MIN_SPEED_PIECE:
+                    return True
+                cursor = max(cursor, cb)
+            if s.end > cursor and 1e-4 <= s.end - cursor < MIN_SPEED_PIECE:
+                return True
+        return False
 
     def _cut_remove(self, i: int) -> None:
         h = self.host

@@ -424,25 +424,44 @@ def _run_hub(
     from .hub import HubWindow
 
     win = HubWindow(cfg)
-    win.launch_batches_requested.connect(lambda *_: app.quit())
+    state: dict[str, HubWindow] = {"win": win}
 
     def _on_ipc_paths(paths: list[str]) -> None:
+        cur = state["win"]
         if paths:
-            win._open_files(paths)
+            cur._open_files(paths)
             return
         from .widgets.common import restore_minimized
 
-        restore_minimized(win)
-        win.raise_()
-        win.activateWindow()
+        restore_minimized(cur)
+        cur.raise_()
+        cur.activateWindow()
+
+    def _recreate_hub() -> None:
+        old = state["win"]
+        new_win = HubWindow(cfg)
+        new_win.restore_window_state_from(old)
+        new_win.set_recreate_handler(_recreate_hub)
+        new_win.launch_batches_requested.connect(lambda *_: app.quit())
+        state["win"] = new_win
+        old._recreating = True
+        new_win.show()
+        new_win.raise_()
+        new_win.activateWindow()
+        old.close()
+        old.deleteLater()
+
+    win.set_recreate_handler(_recreate_hub)
+    win.launch_batches_requested.connect(lambda *_: app.quit())
 
     router.attach(_on_ipc_paths)
     win.show()
     if startup is not None:
         startup.mark("window_show")
     code = app.exec()
-    batches = list(win.chosen_batches)
-    win.deleteLater()
+    cur = state["win"]
+    batches = list(cur.chosen_batches)
+    cur.deleteLater()
     if not batches:
         return code
 

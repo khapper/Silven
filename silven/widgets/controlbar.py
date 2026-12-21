@@ -444,9 +444,9 @@ class ControlBar(QWidget):
         b = QToolButton(objectName="FrameButton", text=text)
         b.setToolTip(tip)
         b.setFocusPolicy(Qt.NoFocus)
-        b.setAutoRepeat(True)  # зажатая кнопка листает кадры
-        b.setAutoRepeatDelay(400)
-        b.setAutoRepeatInterval(120)
+        b.setAutoRepeat(True)  # зажатая кнопка листает кадры с фиксированной скоростью
+        b.setAutoRepeatDelay(350)
+        b.setAutoRepeatInterval(round(1000 / 12))
         b.clicked.connect(signal)
         return b
 
@@ -525,12 +525,10 @@ class ControlBar(QWidget):
         self.mute.setText(theme.icon("mute" if muted else "volume"))
 
     def set_seek_step(self, seconds: float):
-        # A tap always advances one frame. A hold repeats at 2 fps per
-        # configured second, bounded to keep reverse decoding responsive.
-        fps = min(20.0, max(2.0, seconds * 2))
+        # Скорость покадровой прокрутки зажатием фиксирована (12 fps) и не зависит от шага стрелок ← →.
         for button, label in ((self.frame_back, "Previous frame (,)"), (self.frame_fwd, "Next frame (.)")):
-            button.setAutoRepeatInterval(round(1000 / fps))
-            button.setToolTip(f"{label} · Hold to repeat at up to {fps:g} fps")
+            button.setAutoRepeatInterval(round(1000 / 12))
+            button.setToolTip(f"{label} · Hold to scrub frames (12 fps)")
         for button, direction in ((self.skip_back, "Back"), (self.skip_fwd, "Forward")):
             tip = f"{direction} {seconds:g} s"
             button.setToolTip(tip)

@@ -503,26 +503,29 @@ class PercentSlider(QWidget):
 
 class SettingsDialog(QDialog):
     MODES = ("general", "video", "audio", "photo")
+    _SECTION_TITLES = {
+        "general": "General",
+        "video": "Video",
+        "audio": "Audio",
+        "photo": "Photo",
+    }
     _update_checked = Signal(object, object)
 
     def __init__(self, settings: Settings, parent=None, *, mode: str = "video"):
         super().__init__(parent)
         self.s = settings
-        self.mode = mode if mode in self.MODES else "video"
+        self._initial_mode = mode if mode in self.MODES else "video"
+        self.mode = self._initial_mode
         self.setObjectName("SettingsDialog")
         from . import __version__
 
-        titles = {
-            "general": f"Settings — General  ·  v{__version__}",
-            "video": f"Settings — Video  ·  v{__version__}",
-            "audio": f"Settings — Audio  ·  v{__version__}",
-            "photo": f"Settings — Photo  ·  v{__version__}",
-        }
+        self._version = __version__
+        self._video_encoders_started = False
         self.resize(700, 740)
         self._titlebar = attach_window_chrome(
             self,
             frame_mode=settings.window_frame_mode,
-            title=titles[self.mode],
+            title=self._title_for(self.mode),
             translucent=False,
             accept_drops=False,
             init_attrs=False,
@@ -533,32 +536,55 @@ class SettingsDialog(QDialog):
         self._titlebar.compact_bar.max_btn.hide()
         self._titlebar.compact_bar._on_toggle_max = lambda: None
 
-        body = QWidget()
-        col = QVBoxLayout(body)
-        col.setContentsMargins(20, 8, 20, 18)
-        col.setSpacing(6)
+        # Строим отдельные страницы для каждого раздела: General (Appearance + System),
+        # Video, Audio, Photo (последние три — с собственной вкладкой Shortcuts).
+        self._scrolls: dict[str, QScrollArea] = {}
+        self._mode_stacks: dict[str, QStackedWidget] = {}
+        self.shortcuts_pages: dict[str, ShortcutsPage] = {}
+        self._initial_bindings: dict[str, dict[str, list[str]]] = {}
 
-        if self.mode == "video":
-            self._build_controls_section(self._add_section(col, "Playback & Controls"), settings)
-            self._build_clips_section(self._add_section(col, "Saving clips"), settings)
-            self._build_compress_section(self._add_section(col, "Compressing to a size limit"), settings)
-            self._build_slow_section(self._add_section(col, "Speed segments"), settings)
-            self._build_screenshots_section(self._add_section(col, "Screenshots"), settings)
-        elif self.mode == "audio":
-            self._build_audio_section(self._add_section(col, "Audio playback"), settings)
-        elif self.mode == "photo":
-            self._build_photo_section(self._add_section(col, "Photo viewing & saving"), settings)
-        self._build_appearance_section(self._add_section(col, "Appearance"), settings)
-        self._build_player_section(self._add_section(col, "System"), settings)
+        general_scroll, general_col = self._make_scroll_page()
+        self._build_appearance_section(self._add_section(general_col, "Appearance"), settings)
+        self._build_player_section(self._add_section(general_col, "System"), settings)
+        general_col.addStretch(1)
+        self._scrolls["general"] = general_scroll
 
-        col.addStretch(1)
+        video_scroll, video_col = self._make_scroll_page()
+        self._build_controls_section(self._add_section(video_col, "Playback & Controls"), settings)
+        self._build_clips_section(self._add_section(video_col, "Saving clips"), settings)
+        self._build_compress_section(self._add_section(video_col, "Compressing to a size limit"), settings)
+        self._build_slow_section(self._add_section(video_col, "Speed segments"), settings)
+        self._build_screenshots_section(self._add_section(video_col, "Screenshots"), settings)
+        video_col.addStretch(1)
+        self._scrolls["video"] = video_scroll
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(body)
-        scroll.setFrameShape(QFrame.NoFrame)
-        align_with_scrollbar(scroll, col)
-        self.general_scroll = scroll
+        audio_scroll, audio_col = self._make_scroll_page()
+        self._build_audio_section(self._add_section(audio_col, "Audio playback"), settings)
+        self._build_audio_display_section(self._add_section(audio_col, "Animations & Live Info"), settings)
+        audio_col.addStretch(1)
+        self._scrolls["audio"] = audio_scroll
+
+        photo_scroll, photo_col = self._make_scroll_page()
+        self._build_photo_section(self._add_section(photo_col, "Photo viewing & saving"), settings)
+        photo_col.addStretch(1)
+        self._scrolls["photo"] = photo_scroll
+
+        # Общий шаг громкости колесом на вкладках Video и Audio синхронизируется в обе стороны.
+        self.video_wheel.valueChanged.connect(lambda v: self._sync_wheel(self.audio_wheel, v))
+        self.audio_wheel.valueChanged.connect(lambda v: self._sync_wheel(self.video_wheel, v))
+
+        self.section_stack = QStackedWidget()
+        for m in self.MODES:
+            stack = QStackedWidget()
+            stack.setContentsMargins(0, 0, 8, 0)
+            stack.addWidget(self._scrolls[m])
+            if m in ("video", "audio", "photo"):
+                sp = ShortcutsPage(mode=m)
+                self.shortcuts_pages[m] = sp
+                self._initial_bindings[m] = {k: list(v) for k, v in sp.bindings.items()}
+                stack.addWidget(sp)
+            self._mode_stacks[m] = stack
+            self.section_stack.addWidget(stack)
 
         cancel = QPushButton("Cancel")
         cancel.clicked.connect(self.reject)
@@ -566,11 +592,8 @@ class SettingsDialog(QDialog):
         done.setProperty("primary", True)
         done.setDefault(True)
         done.clicked.connect(self._save)
-        if self.mode == "video":
-            self.encoder_choices.changed.connect(
-                lambda: done.setEnabled(self.encoder_choices.valid or self.encoder_choices.scan_failed)
-            )
-            self.encoder_choices.refresh()
+        self._done_btn = done
+
         footer = QFrame(objectName="SettingsFooter")
         buttons = QHBoxLayout(footer)
         buttons.setContentsMargins(20, 12, 20, 14)
@@ -583,45 +606,149 @@ class SettingsDialog(QDialog):
         for b in (cancel, done):
             b.setMinimumWidth(96)
 
-        # У видео, аудио и фото отдельные наборы назначений.
-        self.pages = QStackedWidget()
-        self.pages.setContentsMargins(0, 0, 8, 0)
-        self.pages.addWidget(scroll)
+        # Верхний переключатель разделов: General | Video | Audio | Photo
+        section_bar = QHBoxLayout()
+        section_bar.setContentsMargins(20, 12, 20, 4)
+        section_bar.addStretch(1)
+        sec_seg = QWidget(objectName="Segmented")
+        sec_seg.setAttribute(Qt.WA_StyledBackground)
+        sec_h = QHBoxLayout(sec_seg)
+        sec_h.setContentsMargins(2, 2, 2, 2)
+        sec_h.setSpacing(2)
+        self.section_group = QButtonGroup(self)
+        self._section_buttons: dict[str, QPushButton] = {}
+        for i, m in enumerate(self.MODES):
+            b = QPushButton(self._SECTION_TITLES[m], objectName="SegmentButton")
+            b.setCheckable(True)
+            b.setChecked(m == self.mode)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setMinimumWidth(96)
+            self.section_group.addButton(b, i)
+            self._section_buttons[m] = b
+            sec_h.addWidget(b)
+        self.section_group.idClicked.connect(lambda idx: self.set_section(self.MODES[idx]))
+        section_bar.addWidget(sec_seg)
+        section_bar.addStretch(1)
+
+        # Подпереключатель Settings | Shortcuts (виден на Video / Audio / Photo)
+        self.subtabs_wrap = QWidget()
+        sub_row = QHBoxLayout(self.subtabs_wrap)
+        sub_row.setContentsMargins(20, 4, 20, 4)
+        sub_row.addStretch(1)
+        sub_seg = QWidget(objectName="SubSegmented")
+        sub_seg.setAttribute(Qt.WA_StyledBackground)
+        sub_h = QHBoxLayout(sub_seg)
+        sub_h.setContentsMargins(2, 2, 2, 2)
+        sub_h.setSpacing(2)
+        self.tab_group = QButtonGroup(self)
+        for i, name in enumerate(("Settings", "Shortcuts")):
+            b = QPushButton(name, objectName="SegmentButton")
+            b.setCheckable(True)
+            b.setChecked(i == 0)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setMinimumWidth(104)
+            self.tab_group.addButton(b, i)
+            sub_h.addWidget(b)
+        self.tab_group.idClicked.connect(self._switch_tab)
+        sub_row.addWidget(sub_seg)
+        sub_row.addStretch(1)
+
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addWidget(self._titlebar.compact_bar)
-        if self.mode in ("video", "audio", "photo"):
-            self.shortcuts_page = ShortcutsPage(mode=self.mode)
-            self.pages.addWidget(self.shortcuts_page)
-            tabs = QHBoxLayout()
-            tabs.setContentsMargins(20, 12, 20, 6)
-            tabs.addStretch(1)
-            seg = QWidget(objectName="Segmented")
-            seg.setAttribute(Qt.WA_StyledBackground)
-            sh = QHBoxLayout(seg)
-            sh.setContentsMargins(2, 2, 2, 2)
-            sh.setSpacing(2)
-            self.tab_group = QButtonGroup(self)
-            for i, name in enumerate(("General", "Shortcuts")):
-                b = QPushButton(name, objectName="SegmentButton")
-                b.setCheckable(True)
-                b.setChecked(i == 0)
-                b.setFocusPolicy(Qt.NoFocus)
-                b.setMinimumWidth(110)
-                self.tab_group.addButton(b, i)
-                sh.addWidget(b)
-            self.tab_group.idClicked.connect(self._switch_tab)
-            tabs.addWidget(seg)
-            tabs.addStretch(1)
-            lay.addLayout(tabs)
-        lay.addWidget(self.pages, 1)
+        lay.addLayout(section_bar)
+        lay.addWidget(self.subtabs_wrap)
+        lay.addWidget(self.section_stack, 1)
         lay.addWidget(footer)
 
+        self.set_section(self.mode)
+
+    @staticmethod
+    def _make_scroll_page() -> tuple[QScrollArea, QVBoxLayout]:
+        body = QWidget()
+        col = QVBoxLayout(body)
+        col.setContentsMargins(20, 8, 20, 18)
+        col.setSpacing(6)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(body)
+        scroll.setFrameShape(QFrame.NoFrame)
+        align_with_scrollbar(scroll, col)
+        return scroll, col
+
+    @staticmethod
+    def _sync_wheel(target: QSpinBox, value: int) -> None:
+        if target.value() != value:
+            target.blockSignals(True)
+            target.setValue(value)
+            target.blockSignals(False)
+
+    @property
+    def wheel(self) -> QSpinBox:
+        return self.audio_wheel if self.mode == "audio" else self.video_wheel
+
+    @property
+    def pages(self) -> QStackedWidget:
+        return self._mode_stacks[self.mode]
+
+    @property
+    def general_scroll(self) -> QScrollArea:
+        return self._scrolls[self.mode]
+
+    @property
+    def shortcuts_page(self) -> ShortcutsPage:
+        return self.shortcuts_pages.get(self.mode, self.shortcuts_pages["video"])
+
+    def _title_for(self, mode: str) -> str:
+        return f"Settings — {self._SECTION_TITLES.get(mode, 'Video')}  ·  v{self._version}"
+
+    def set_section(self, mode: str) -> None:
+        if mode not in self.MODES:
+            return
+        self.mode = mode
+        btn = self._section_buttons.get(mode)
+        if btn is not None and not btn.isChecked():
+            btn.setChecked(True)
+        stack = self._mode_stacks[mode]
+        self.section_stack.setCurrentWidget(stack)
+        self.setWindowTitle(self._title_for(mode))
+        has_subtabs = mode in ("video", "audio", "photo")
+        self.subtabs_wrap.setVisible(has_subtabs)
+        if has_subtabs:
+            idx = stack.currentIndex()
+            sub_btn = self.tab_group.button(idx)
+            if sub_btn is not None:
+                sub_btn.setChecked(True)
+            if idx == 1:
+                self.shortcuts_pages[mode].ensure_built()
+        if mode == "video":
+            self._ensure_video_encoders_ready()
+
+    def _ensure_video_encoders_ready(self) -> None:
+        if self._video_encoders_started:
+            return
+        self._video_encoders_started = True
+        self.encoder_choices.changed.connect(self._sync_done_enabled)
+        self.encoder_choices.refresh()
+        self._sync_done_enabled()
+
+    def _sync_done_enabled(self) -> None:
+        self._done_btn.setEnabled(
+            not self._video_encoders_started
+            or self.encoder_choices.valid
+            or self.encoder_choices.scan_failed
+        )
+
     def _switch_tab(self, index: int) -> None:
-        if index == 1 and hasattr(self, "shortcuts_page"):
-            self.shortcuts_page.ensure_built()
-        self.pages.setCurrentIndex(index)
+        if self.mode not in ("video", "audio", "photo"):
+            return
+        if index == 1:
+            self.shortcuts_pages[self.mode].ensure_built()
+        self._mode_stacks[self.mode].setCurrentIndex(index)
+        sub_btn = self.tab_group.button(index)
+        if sub_btn is not None and not sub_btn.isChecked():
+            sub_btn.setChecked(True)
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -645,11 +772,54 @@ class SettingsDialog(QDialog):
         return card
 
     # --- секции вкладки General -----------------------------------------------
+    @staticmethod
+    def _audio_device_combo(backend, saved_id: str) -> _NoWheelCombo:
+        from .sound import audio_output_choices
+
+        cb = _NoWheelCombo()
+        cb.setFixedWidth(CONTROL_WIDTH)
+        cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        cb.setMinimumContentsLength(14)
+        for dev_id, label in audio_output_choices(backend, saved_id):
+            cb.addItem(label, dev_id)
+        idx = cb.findData(saved_id)
+        cb.setCurrentIndex(max(0, idx))
+        cb.setToolTip(cb.currentText())
+        cb.currentIndexChanged.connect(lambda: cb.setToolTip(cb.currentText()))
+        return cb
+
+    def _mpv_audio_backend(self, preferred: str):
+        """Найти живой экземпляр libmpv (player или engine) для списка аудиоустройств."""
+        parent = self.parent()
+        first = getattr(parent, preferred, None)
+        if first is not None:
+            return first
+        other = "engine" if preferred == "player" else "player"
+        second = getattr(parent, other, None)
+        if second is not None:
+            return second
+        app = QApplication.instance()
+        host = getattr(app, "_silven_resident_host", None) if app is not None else None
+        if host is None:
+            return None
+        vwin = getattr(host, "_video_win", None)
+        if vwin is not None and getattr(vwin, "player", None) is not None:
+            return vwin.player
+        aapp = getattr(host, "_audio_app", None)
+        awin = getattr(aapp, "window", None) if aapp is not None else None
+        if awin is not None and getattr(awin, "engine", None) is not None:
+            return awin.engine
+        return None
+
     def _build_controls_section(self, card: Card, settings: Settings):
         from .sound import VIDEO_SOUND
 
         self.video_sound = _combo(VIDEO_SOUND, settings.video_sound)
-        self.wheel = _spin(1, 25, settings.wheel_volume_step, " %")
+        self.video_audio_device = self._audio_device_combo(
+            self._mpv_audio_backend("player"), settings.video_audio_device,
+        )
+        self.video_audio_exclusive = Switch(settings.video_audio_exclusive)
+        self.video_wheel = _spin(1, 25, settings.wheel_volume_step, " %")
         self.keys = _spin(1, 25, settings.key_volume_step, " %")
         self.seek = _NoWheelDoubleSpin(
             minimum=0.5,
@@ -668,7 +838,14 @@ class SettingsDialog(QDialog):
         self.show_osd = Switch(settings.show_osd)
 
         card.add_row("Playback sound", self.video_sound)
-        card.add_row("Volume with mouse wheel", self.wheel, "Step per wheel notch")
+        card.add_row("Audio output", self.video_audio_device, "Separate output device for video playback")
+        if wi.IS_WIN:
+            card.add_row(
+                "WASAPI exclusive mode",
+                self.video_audio_exclusive,
+                "Bypass Windows mixer for lower latency (mutes other apps while playing)",
+            )
+        card.add_row("Volume with mouse wheel", self.video_wheel, "Step per wheel notch")
         card.add_row("Volume with ↑ ↓ keys", self.keys)
         card.add_row("Seek with ← → keys", self.seek, "Shift — 1 s, Ctrl — 60 s")
         card.add_row(
@@ -835,17 +1012,28 @@ class SettingsDialog(QDialog):
         from .sound import REPLAY_GAIN
 
         self.replaygain = _combo(REPLAY_GAIN, settings.audio_replaygain)
-        self.wheel = _spin(1, 25, settings.wheel_volume_step, " %")
+        self.audio_device = self._audio_device_combo(
+            self._mpv_audio_backend("engine"), settings.audio_device,
+        )
+        self.audio_exclusive = Switch(settings.audio_exclusive)
+        self.audio_wheel = _spin(1, 25, settings.wheel_volume_step, " %")
         self.audio_start_paused = Switch(settings.audio_start_paused)
         self.audio_resume_playback = Switch(settings.audio_resume_playback)
         self.audio_large_cover = Switch(settings.audio_large_cover)
+        self.audio_show_album = Switch(settings.audio_show_album)
         self.audio_folder_cover = Switch(settings.audio_folder_cover)
-        self.audio_marquee = Switch(settings.audio_marquee)
         self.audio_saved_playlists = Switch(settings.audio_saved_playlists)
         self.audio_autohide_scrollbar = Switch(settings.audio_autohide_scrollbar)
 
         card.add_row("Normalize volume", self.replaygain, "Analyzes untagged tracks individually in the background")
-        card.add_row("Wheel volume step", self.wheel, "Per mouse wheel notch")
+        card.add_row("Audio output", self.audio_device, "Separate output device for music playback")
+        if wi.IS_WIN:
+            card.add_row(
+                "WASAPI exclusive mode",
+                self.audio_exclusive,
+                "Bypass Windows mixer for direct output (mutes other apps while playing)",
+            )
+        card.add_row("Wheel volume step", self.audio_wheel, "Per mouse wheel notch")
         card.add_row(
             "Start paused on player launch",
             self.audio_start_paused,
@@ -858,14 +1046,14 @@ class SettingsDialog(QDialog):
         )
         card.add_row("Show large cover", self.audio_large_cover, "Hide the cover to reduce the window height")
         card.add_row(
+            "Show album name",
+            self.audio_show_album,
+            "Show album after the artist name under the track title",
+        )
+        card.add_row(
             "Folder cover fallback",
             self.audio_folder_cover,
             "Use cover.jpg / folder.jpg if track tags have no embedded art",
-        )
-        card.add_row(
-            "Scrolling track title",
-            self.audio_marquee,
-            "Animate long track names in the main and mini audio player",
         )
         card.add_row("Saved playlists", self.audio_saved_playlists,
                      "Create named playlists from tracks in different folders")
@@ -878,6 +1066,38 @@ class SettingsDialog(QDialog):
             self.audio_windows_media_controls = Switch(settings.audio_windows_media_controls)
             card.add_row("Windows media controls", self.audio_windows_media_controls,
                          "Show the current track in Windows and support media keys on headsets and keyboards")
+
+    def _build_audio_display_section(self, card: Card, settings: Settings) -> None:
+        from .marquee import MARQUEE_FPS_CHOICES
+
+        self.audio_marquee = Switch(settings.audio_marquee)
+        self.audio_queue_marquee = Switch(settings.audio_queue_marquee)
+        self.audio_marquee_fps = _combo(
+            [(f"{fps} fps", fps) for fps in MARQUEE_FPS_CHOICES],
+            settings.audio_marquee_fps,
+        )
+        self.audio_live_bitrate = Switch(settings.audio_live_bitrate)
+
+        card.add_row(
+            "Scroll track title",
+            self.audio_marquee,
+            "Scroll long track names under the cover, in the audio title bar, and mini player (requires Animations)",
+        )
+        card.add_row(
+            "Scroll queue & playlist tracks",
+            self.audio_queue_marquee,
+            "Scroll long names on the current and hovered track rows (requires Animations)",
+        )
+        card.add_row(
+            "Scrolling frame rate",
+            self.audio_marquee_fps,
+            "Higher FPS looks smoother and uses slightly more CPU while text is scrolling",
+        )
+        card.add_row(
+            "Live bitrate (kbps)",
+            self.audio_live_bitrate,
+            "Poll real-time bitrate from mpv every second while playing instead of showing the track average",
+        )
 
     def _build_photo_section(self, card: Card, settings: Settings) -> None:
         self.photo_loop = Switch(settings.photo_loop)
@@ -934,14 +1154,36 @@ class SettingsDialog(QDialog):
             "Drag & drop overlays a picture on top instead of opening it separately (Shift+Drop always overlays)",
         )
 
+    @staticmethod
+    def _glass_hint_for(scope: str) -> str:
+        if scope in ("audio", "photo"):
+            return "Blurred desktop behind the window. Takes effect immediately."
+        return "Blurred desktop behind the panels. Video takes effect after restarting the player."
+
     def _build_appearance_section(self, card: Card, settings: Settings):
-        self.glass = Switch(settings.is_glass(self.mode))
-        glass_hint = (
-            "Blurred desktop behind the panels. Takes effect after restarting the player."
-            if self.mode in ("video", "general")
-            else "Blurred desktop behind the window. Takes effect immediately."
+        self._look_orig: dict[str, dict] = {m: dict(settings.look(m)) for m in ("video", "audio", "photo")}
+        self._look_edits: dict[str, dict] = {m: dict(self._look_orig[m]) for m in ("video", "audio", "photo")}
+        self._glass_orig: dict[str, bool] = {m: settings.is_glass(m) for m in ("video", "audio", "photo")}
+        self._glass_edits: dict[str, bool] = dict(self._glass_orig)
+        self._look_scope_val = "all" if self._initial_mode == "general" else self._initial_mode
+        base_mode = "video" if self._look_scope_val == "all" else self._look_scope_val
+
+        self.look_scope = _combo(
+            [
+                ("All modes", "all"),
+                ("Video", "video"),
+                ("Audio", "audio"),
+                ("Photo", "photo"),
+            ],
+            self._look_scope_val,
         )
-        self._glass_row = card.add_row("Translucent window", self.glass, glass_hint)
+        card.add_row(
+            "Transparency profile",
+            self.look_scope,
+            "Apply glass and opacity to all modes or customize a single player",
+        )
+        self.glass = Switch(self._glass_edits[base_mode])
+        self._glass_row = card.add_row("Translucent window", self.glass, self._glass_hint_for(self._look_scope_val))
         self.window_frame_mode = _combo(
             [
                 ("Classic borderless (0px)", "legacy"),
@@ -956,12 +1198,11 @@ class SettingsDialog(QDialog):
             "Applies to all modes after restart. Windows title bars disable window transparency.",
         )
         self.animations = Switch(settings.animations)
-        anim_hint = (
-            "The editing panel fades in, title bar scrolls, fullscreen controls fade in and out"
-            if self.mode == "video"
-            else "Title bar scrolls long names and overlays fade smoothly"
+        card.add_row(
+            "Animations",
+            self.animations,
+            "Master switch for UI fades, transitions, background motion, and scrolling titles across all modes",
         )
-        card.add_row("Animations", self.animations, anim_hint)
         self.show_tooltips = Switch(settings.show_tooltips)
         card.add_row(
             "Show tooltips",
@@ -975,14 +1216,19 @@ class SettingsDialog(QDialog):
             "Your own picture is copied into the program’s folder, so it stays "
             "even if the original is moved or deleted",
         )
-        self._look0 = settings.look(self.mode)  # что вернуть при «Cancel»
+        self._look0 = dict(self._look_orig[base_mode])  # что вернуть при «Cancel»
         look = self._look0
-        self._applied_look = look
+        self._applied_look = dict(look)
         self.accent = ColorPicker(ACCENT_PRESETS, look["accent"], "Accent color")
         self.tint = ColorPicker(TINT_PRESETS, look["tint"], "Background tint")
         self.panel = ColorPicker(PANEL_PRESETS, look["panel"], "Panel color")
         self.tint_alpha = PercentSlider(20, 100, look["tint_alpha"])
         self.panel_alpha = PercentSlider(50, 100, look["panel_alpha"])
+        self._scope_loaded = (
+            self.glass.isChecked(),
+            self.tint_alpha.value(),
+            self.panel_alpha.value(),
+        )
         card.add_row("Accent color", self.accent, "Buttons, highlights and sliders")
         card.add_row("Panel color", self.panel)
         self._alpha_rows = [
@@ -1002,6 +1248,7 @@ class SettingsDialog(QDialog):
             w.changed.connect(self._schedule_preview)
         for w in (self.tint_alpha, self.panel_alpha):
             w.changed.connect(self._schedule_preview)
+        self.look_scope.currentIndexChanged.connect(self._on_look_scope_changed)
         self.window_frame_mode.currentIndexChanged.connect(self._update_alpha_rows)
         self.glass.toggled.connect(self._update_alpha_rows)
         self._update_alpha_rows()
@@ -1042,14 +1289,16 @@ class SettingsDialog(QDialog):
         card.add_row("Default media player", box, hint)
         card.add_row("Status", self.default_status)
         if wi.IS_WIN:
-            shortcut_labels = {
-                "video": "Video player shortcut",
-                "audio": "Audio player shortcut",
-                "photo": "Photo viewer shortcut",
-            }
-            shortcut = QPushButton("Create desktop shortcut")
-            shortcut.clicked.connect(self._create_mode_shortcut)
-            card.add_row(shortcut_labels.get(self.mode, "Desktop shortcut"), shortcut)
+            sc_box = QWidget()
+            sc_box.setFixedWidth(CONTROL_WIDTH)
+            sc_h = QHBoxLayout(sc_box)
+            sc_h.setContentsMargins(0, 0, 0, 0)
+            sc_h.setSpacing(6)
+            for sc_mode, sc_label in (("video", "Video"), ("audio", "Audio"), ("photo", "Photo")):
+                btn = QPushButton(sc_label, objectName="CompactBtn")
+                btn.clicked.connect(lambda _=False, m=sc_mode: self._create_mode_shortcut(m))
+                sc_h.addWidget(btn, 1)
+            card.add_row("Desktop shortcuts", sc_box, "Create a shortcut on your desktop for any mode")
 
         self._refresh_default()
         if not wi.IS_WIN:
@@ -1119,14 +1368,15 @@ class SettingsDialog(QDialog):
         if ans == QMessageBox.Yes:
             open_releases_page(info)
 
-    def _create_mode_shortcut(self):
+    def _create_mode_shortcut(self, target_mode: str | None = None):
         from .winintegration.shell import create_desktop_shortcut
 
+        mode = target_mode or (self.mode if self.mode in ("video", "audio", "photo") else "video")
         try:
             desktop = QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)
             if not desktop:
                 raise OSError("The Windows desktop folder is unavailable.")
-            path = create_desktop_shortcut(Path(desktop), self.mode)
+            path = create_desktop_shortcut(Path(desktop), mode)
         except OSError as exc:
             QMessageBox.warning(self, APP_NAME, f"Could not create the desktop shortcut.\n\n{exc}")
             return
@@ -1138,7 +1388,10 @@ class SettingsDialog(QDialog):
         self.default_status.setText(
             f"{APP_NAME} is registered with Windows" if registered else "Not registered"
         )
-        self.default_status.setStyleSheet("color: #30d158;" if registered else "color: #98989d;")
+        self.default_status.setObjectName("DefaultStatus")
+        self.default_status.setProperty("registered", bool(registered))
+        self.default_status.style().unpolish(self.default_status)
+        self.default_status.style().polish(self.default_status)
         self.default_btn.setText("Open Default apps…" if registered else "Register and open Settings…")
         self.default_btn.setProperty("primary", not registered)
         self.default_btn.style().unpolish(self.default_btn)
@@ -1169,6 +1422,47 @@ class SettingsDialog(QDialog):
         self._refresh_default()
 
     # --- внешний вид ----------------------------------------------------------
+    def _commit_scope_edits(self, *, only_changed: bool = False) -> None:
+        """Зафиксировать текущие значения glass / прозрачности в буфере активного профиля."""
+        scope = self._look_scope_val
+        targets = ("video", "audio", "photo") if scope == "all" else (scope,)
+        g_cur = self.glass.isChecked()
+        ta_cur = self.tint_alpha.value()
+        pa_cur = self.panel_alpha.value()
+        g_prev, ta_prev, pa_prev = self._scope_loaded
+        for m in targets:
+            if not only_changed or g_cur != g_prev:
+                self._glass_edits[m] = g_cur
+            if not only_changed or abs(ta_cur - ta_prev) > 1e-6:
+                self._look_edits[m]["tint_alpha"] = ta_cur
+            if not only_changed or abs(pa_cur - pa_prev) > 1e-6:
+                self._look_edits[m]["panel_alpha"] = pa_cur
+        for m in ("video", "audio", "photo"):
+            self._look_edits[m]["accent"] = self.accent.color
+            self._look_edits[m]["tint"] = self.tint.color
+            self._look_edits[m]["panel"] = self.panel.color
+        self._scope_loaded = (g_cur, ta_cur, pa_cur)
+
+    def _on_look_scope_changed(self, *_):
+        new_scope = self.look_scope.currentData()
+        if new_scope == self._look_scope_val:
+            return
+        self._commit_scope_edits(only_changed=True)
+        self._look_scope_val = new_scope
+        src = "video" if new_scope == "all" else new_scope
+        self.glass.blockSignals(True)
+        self.glass.setChecked(self._glass_edits[src])
+        self.glass.blockSignals(False)
+        self.tint_alpha.set_value(self._look_edits[src]["tint_alpha"])
+        self.panel_alpha.set_value(self._look_edits[src]["panel_alpha"])
+        self._scope_loaded = (
+            self.glass.isChecked(),
+            self.tint_alpha.value(),
+            self.panel_alpha.value(),
+        )
+        self._glass_row.hint.setText(self._glass_hint_for(new_scope))
+        self._update_alpha_rows()
+
     def _current_look(self) -> dict:
         return {
             "accent": self.accent.color,
@@ -1181,8 +1475,7 @@ class SettingsDialog(QDialog):
     def _schedule_preview(self, *_):
         self._preview_timer.start()
 
-    def _preview(self):
-        look = self._current_look()
+    def _apply_look(self, look: dict) -> None:
         if (
             look == self._applied_look
             and theme.ACCENT == look["accent"]
@@ -1193,7 +1486,7 @@ class SettingsDialog(QDialog):
         ):
             return
         theme.customize(**look)
-        self._applied_look = look
+        self._applied_look = dict(look)
         theme.restyle(QApplication.instance())
         if getattr(self, "_titlebar", None) is not None:
             self._titlebar.restyle()
@@ -1201,6 +1494,9 @@ class SettingsDialog(QDialog):
             w.update()
         for s in (self.tint_alpha, self.panel_alpha):
             s.set_fill(theme.ACCENT)
+
+    def _preview(self):
+        self._apply_look(self._current_look())
 
     def _update_alpha_rows(self, *_):
         # прозрачность имеет смысл только у «стеклянного» окна (Windows)
@@ -1223,6 +1519,7 @@ class SettingsDialog(QDialog):
             self.tint.set_color(d["tint"])
             self.tint_alpha.set_value(d["tint_alpha"])
             self.panel_alpha.set_value(d["panel_alpha"])
+        self._commit_scope_edits(only_changed=False)
         self._preview()
 
     def reject(self):
@@ -1232,67 +1529,80 @@ class SettingsDialog(QDialog):
             theme.restyle(QApplication.instance())
             if getattr(self, "_titlebar", None) is not None:
                 self._titlebar.restyle()
-            self._applied_look = self._look0
+            self._applied_look = dict(self._look0)
         super().reject()
 
     # --- сохранение -----------------------------------------------------------
     def _save(self):
         s = self.s
-        if self.mode == "video":
-            if not (self.encoder_choices.valid or self.encoder_choices.scan_failed):
-                return
-            s.set("wheel_volume_step", self.wheel.value())
-            s.set("video_sound", self.video_sound.currentData())
-            s.set("key_volume_step", self.keys.value())
-            s.set("seek_step", self.seek.value())
-            s.set("show_osd", self.show_osd.isChecked())
-            s.set("video_resume_playback", self.video_resume_playback.isChecked())
-            s.set("video_fit_window", self.video_fit_window.isChecked())
-            s.set("video_lock_aspect", self.video_lock_aspect.isChecked())
-            s.set("video_autohide_bar", self.video_autohide_bar.isChecked())
-            s.set("clips_dir", self.clips.path)
-            s.set("auto_number", self.auto_number.isChecked())
-            s.set("reveal_after_save", self.reveal.isChecked())
-            s.set("crf", self.quality.currentData())
-            s.set("preset", self.preset.currentData())
-            s.set("fast_trim", self.fast_trim.isChecked())
-            if self.encoder_choices.valid:
-                s.set("codec", self.codec.currentData())
-                s.set("h264_encoder", self.h264_encoder.currentData())
-                s.set("export_ten_bit", self.export_ten_bit.isChecked())
-            s.set("fit_priority", self.fit_priority.currentData())
-            s.set("fit_fps", self.fit_fps.currentData())
-            s.set("fit_speed", self.fit_speed.currentData())
-            s.set("fit_single_pass", self.fit_single_pass.isChecked())
-            s.set("fit_audio_kbps", self.fit_audio.currentData())
-            s.set("confirm_replace", self.confirm.isChecked())
-            s.set("slow_speed", self.slow_speed.currentData())
-            s.set("slow_audio", self.slow_audio.currentData())
-            s.set("screenshots_dir", self.shots.path)
-            s.set("screenshot_format", self.shot_format.currentData())
-        elif self.mode == "audio":
-            s.set("wheel_volume_step", self.wheel.value())
-            s.set("audio_folder_cover", self.audio_folder_cover.isChecked())
-            s.set("audio_large_cover", self.audio_large_cover.isChecked())
-            s.set("audio_saved_playlists", self.audio_saved_playlists.isChecked())
-            s.set("audio_autohide_scrollbar", self.audio_autohide_scrollbar.isChecked())
-            if wi.IS_WIN:
-                s.set("audio_windows_media_controls", self.audio_windows_media_controls.isChecked())
-            s.set("audio_replaygain", self.replaygain.currentData())
-            s.set("audio_marquee", self.audio_marquee.isChecked())
-            s.set("audio_start_paused", self.audio_start_paused.isChecked())
-            s.set("audio_resume_playback", self.audio_resume_playback.isChecked())
-        elif self.mode == "photo":
-            s.set("photo_loop", self.photo_loop.isChecked())
-            s.set("photo_fit_window", self.photo_fit_window.isChecked())
-            s.set("photo_lock_aspect", self.photo_lock_aspect.isChecked())
-            s.set("photo_drag_window", self.photo_drag_window.isChecked())
-            s.set("photo_autohide_bar", self.photo_autohide_bar.isChecked())
-            s.set("photo_sort", self.photo_sort.currentData())
-            s.set("photo_jpeg_quality", round(self.photo_jpeg_quality.value() * 100))
-            s.set("photo_pure_fullscreen", self.photo_pure_fullscreen.isChecked())
-            s.set("photo_drop_as_layer", self.photo_drop_as_layer.isChecked())
+        if self._video_encoders_started and not (self.encoder_choices.valid or self.encoder_choices.scan_failed):
+            return
 
+        # Video
+        s.set("wheel_volume_step", self.video_wheel.value())
+        s.set("video_sound", self.video_sound.currentData())
+        s.set("video_audio_device", self.video_audio_device.currentData())
+        if wi.IS_WIN:
+            s.set("video_audio_exclusive", self.video_audio_exclusive.isChecked())
+        s.set("key_volume_step", self.keys.value())
+        s.set("seek_step", self.seek.value())
+        s.set("show_osd", self.show_osd.isChecked())
+        s.set("video_resume_playback", self.video_resume_playback.isChecked())
+        s.set("video_fit_window", self.video_fit_window.isChecked())
+        s.set("video_lock_aspect", self.video_lock_aspect.isChecked())
+        s.set("video_autohide_bar", self.video_autohide_bar.isChecked())
+        s.set("clips_dir", self.clips.path)
+        s.set("auto_number", self.auto_number.isChecked())
+        s.set("reveal_after_save", self.reveal.isChecked())
+        s.set("crf", self.quality.currentData())
+        s.set("preset", self.preset.currentData())
+        s.set("fast_trim", self.fast_trim.isChecked())
+        if self._video_encoders_started and self.encoder_choices.valid:
+            s.set("codec", self.codec.currentData())
+            s.set("h264_encoder", self.h264_encoder.currentData())
+            s.set("export_ten_bit", self.export_ten_bit.isChecked())
+        s.set("fit_priority", self.fit_priority.currentData())
+        s.set("fit_fps", self.fit_fps.currentData())
+        s.set("fit_speed", self.fit_speed.currentData())
+        s.set("fit_single_pass", self.fit_single_pass.isChecked())
+        s.set("fit_audio_kbps", self.fit_audio.currentData())
+        s.set("confirm_replace", self.confirm.isChecked())
+        s.set("slow_speed", self.slow_speed.currentData())
+        s.set("slow_audio", self.slow_audio.currentData())
+        s.set("screenshots_dir", self.shots.path)
+        s.set("screenshot_format", self.shot_format.currentData())
+
+        # Audio
+        s.set("audio_folder_cover", self.audio_folder_cover.isChecked())
+        s.set("audio_large_cover", self.audio_large_cover.isChecked())
+        s.set("audio_show_album", self.audio_show_album.isChecked())
+        s.set("audio_saved_playlists", self.audio_saved_playlists.isChecked())
+        s.set("audio_autohide_scrollbar", self.audio_autohide_scrollbar.isChecked())
+        if wi.IS_WIN:
+            s.set("audio_windows_media_controls", self.audio_windows_media_controls.isChecked())
+        s.set("audio_replaygain", self.replaygain.currentData())
+        s.set("audio_device", self.audio_device.currentData())
+        if wi.IS_WIN:
+            s.set("audio_exclusive", self.audio_exclusive.isChecked())
+        s.set("audio_marquee", self.audio_marquee.isChecked())
+        s.set("audio_queue_marquee", self.audio_queue_marquee.isChecked())
+        s.set("audio_marquee_fps", self.audio_marquee_fps.currentData())
+        s.set("audio_live_bitrate", self.audio_live_bitrate.isChecked())
+        s.set("audio_start_paused", self.audio_start_paused.isChecked())
+        s.set("audio_resume_playback", self.audio_resume_playback.isChecked())
+
+        # Photo
+        s.set("photo_loop", self.photo_loop.isChecked())
+        s.set("photo_fit_window", self.photo_fit_window.isChecked())
+        s.set("photo_lock_aspect", self.photo_lock_aspect.isChecked())
+        s.set("photo_drag_window", self.photo_drag_window.isChecked())
+        s.set("photo_autohide_bar", self.photo_autohide_bar.isChecked())
+        s.set("photo_sort", self.photo_sort.currentData())
+        s.set("photo_jpeg_quality", round(self.photo_jpeg_quality.value() * 100))
+        s.set("photo_pure_fullscreen", self.photo_pure_fullscreen.isChecked())
+        s.set("photo_drop_as_layer", self.photo_drop_as_layer.isChecked())
+
+        # General / System / Appearance
         s.set("single_instance", self.single.isChecked())
         s.set("check_updates", self.check_updates.isChecked())
         prev_warmup = s.background_warmup
@@ -1307,14 +1617,19 @@ class SettingsDialog(QDialog):
                 QMessageBox.warning(self, APP_NAME, f"Couldn’t update Windows autostart: {exc}")
         app = QApplication.instance()
         host = getattr(app, "_silven_resident_host", None) if app is not None else None
-        if host is not None:
-            host.set_enabled(warmup_on)
-        elif app is not None and not isolated:
-            app.setProperty("_silven_spawn_warmup_on_quit", bool(warmup_on))
-        glass_on = self.glass.isChecked()
-        target_modes = ("video", "audio", "photo") if self.mode == "general" else (self.mode,)
-        for m in target_modes:
-            s.set_glass(m, glass_on)
+
+        self._commit_scope_edits(only_changed=True)
+        for m in ("video", "audio", "photo"):
+            if self._glass_edits[m] != self._glass_orig[m]:
+                s.set_glass(m, self._glass_edits[m])
+            ta_key, pa_key = s.look_keys(m)
+            if abs(self._look_edits[m]["tint_alpha"] - self._look_orig[m]["tint_alpha"]) > 1e-6:
+                s.set(ta_key, self._look_edits[m]["tint_alpha"])
+            if abs(self._look_edits[m]["panel_alpha"] - self._look_orig[m]["panel_alpha"]) > 1e-6:
+                s.set(pa_key, self._look_edits[m]["panel_alpha"])
+        for k in ("accent", "tint", "panel"):
+            s.set(k, self._look_edits["video"][k])
+
         s.set("window_frame_mode", self.window_frame_mode.currentData())
         s.set("animations", self.animations.isChecked())
         show_tips = self.show_tooltips.isChecked()
@@ -1326,19 +1641,20 @@ class SettingsDialog(QDialog):
             except OSError as exc:
                 QMessageBox.warning(self, APP_NAME, f"Couldn’t set the background picture: {exc}")
         self._preview_timer.stop()
-        self._preview()
-        look = self._current_look()
-        for m in target_modes:
-            ta_key, pa_key = s.look_keys(m)
-            s.set(ta_key, look["tint_alpha"])
-            s.set(pa_key, look["panel_alpha"])
-        for k, v in look.items():
-            if k not in ("tint_alpha", "panel_alpha"):
-                s.set(k, v)
-        if self.mode in ("video", "audio", "photo"):
-            from . import shortcuts
+        active_look_mode = "video" if self._initial_mode == "general" else self._initial_mode
+        self._apply_look(self._look_edits[active_look_mode])
 
-            shortcuts.save(self.shortcuts_page.bindings, mode=self.mode)
+        from . import shortcuts
+
+        for m, page in self.shortcuts_pages.items():
+            if page.bindings != self._initial_bindings[m]:
+                shortcuts.save(page.bindings, mode=m)
+        if host is not None and hasattr(host, "apply_settings_to_open_windows"):
+            host.apply_settings_to_open_windows(exclude=self.parent())
+        if host is not None:
+            host.set_enabled(warmup_on)
+        elif app is not None and not isolated:
+            app.setProperty("_silven_spawn_warmup_on_quit", bool(warmup_on))
         self.accept()
 
 

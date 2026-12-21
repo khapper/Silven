@@ -46,7 +46,10 @@ class ClickOverlay(QWidget):
     hovered = Signal()
 
     def __init__(self, owner: QWidget):
-        super().__init__(owner, Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        super().__init__(
+            owner,
+            Qt.Tool | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus | Qt.NoDropShadowWindowHint,
+        )
         self.setObjectName("ClickOverlay")
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
@@ -113,10 +116,34 @@ class ClickOverlay(QWidget):
         self._owner.activateWindow()  # клавиатура остаётся у главного окна
 
     def _can_drag_window(self) -> bool:
-        if self._owner.isFullScreen():
+        from PySide6.QtWidgets import QApplication
+
+        if self._owner.isFullScreen() or self._owner.isMaximized():
+            return False
+        if not getattr(self._owner, "video_mini_active", False):
+            active_win = QApplication.activeWindow()
+            if active_win is not None and active_win is not self._owner:
+                return False
+        if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
             return False
         crop_ctrl = getattr(self._owner, "crop_ctrl", None)
         return not getattr(crop_ctrl, "cropping", False)
+
+    def leaveEvent(self, event):
+        if self._drag_origin is not None:
+            self._drag_origin = None
+        super().leaveEvent(event)
+
+    def focusOutEvent(self, event):
+        self.cancel_pointer()
+        super().focusOutEvent(event)
+
+    def event(self, event):
+        from PySide6.QtCore import QEvent
+
+        if event.type() in (QEvent.WindowDeactivate, QEvent.UngrabMouse):
+            self.cancel_pointer()
+        return super().event(event)
 
     def mousePressEvent(self, e):
         self._wake_cursor()
@@ -147,10 +174,12 @@ class ClickOverlay(QWidget):
 
     def mouseMoveEvent(self, e):
         self._wake_cursor()
-        if (self._drag_origin is not None and (e.buttons() & Qt.LeftButton)
-                and self._can_drag_window()):
+        if self._drag_origin is not None:
             from PySide6.QtWidgets import QApplication
-            if (e.globalPosition().toPoint() - self._drag_origin).manhattanLength() >= QApplication.startDragDistance():
+
+            if not (e.buttons() & Qt.LeftButton) or not self._can_drag_window():
+                self._drag_origin = None
+            elif (e.globalPosition().toPoint() - self._drag_origin).manhattanLength() >= QApplication.startDragDistance():
                 self._drag_origin = None
                 self._click_timer.stop()
                 from ..titlebar import start_system_drag

@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 
 from .. import APP_NAME, theme
 from ..paths import ASSETS_DIR
+from ..titlebar import install_body_drag
 from .magic import MagicBackdrop
 
 
@@ -71,10 +72,8 @@ class RecentRow(QFrame):
         v = QVBoxLayout(self)
         v.setContentsMargins(12, 7, 12, 7)
         v.setSpacing(1)
-        name = QLabel(p.name)
-        name.setStyleSheet(f"color: {theme.TEXT};")
-        folder = QLabel()
-        folder.setStyleSheet(f"color: {theme.SECONDARY}; font-size: 11px;")
+        name = QLabel(p.name, objectName="RecentItemName")
+        folder = QLabel(objectName="RecentItemFolder")
         folder.setText(folder.fontMetrics().elidedText(str(p.parent), Qt.ElideMiddle, 400))
         for lbl in (name, folder):
             lbl.setTextFormat(Qt.PlainText)
@@ -125,8 +124,7 @@ class Placeholder(QWidget):
         self.recent_layout.setContentsMargins(5, 5, 5, 5)
         self.recent_layout.setSpacing(0)
 
-        keys = QLabel("F1 — keyboard shortcuts", objectName="Hint", alignment=Qt.AlignCenter)
-        keys.setStyleSheet(f"color: {theme.TERTIARY}; font-size: 11px;")
+        keys = QLabel("F1 — keyboard shortcuts", objectName="KeysHint", alignment=Qt.AlignCenter)
         self.keys_hint = keys
 
         self.logo = AppLogo(88)
@@ -154,6 +152,7 @@ class Placeholder(QWidget):
         lay.addWidget(keys)
         lay.addSpacing(14)
         self.set_recent([])
+        install_body_drag(self, ignore_pred=lambda w: isinstance(w, RecentRow))
 
     def set_error(self, text: str):
         self.error.setText(text)

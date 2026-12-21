@@ -59,6 +59,7 @@ class FullscreenController:
         self._mini_poll = QTimer(ctx, interval=80)
         self._mini_poll.timeout.connect(self._poll_mini_cursor)
         self._mini_last_pos: QPoint | None = None
+        self._mini_hud_cache: tuple[tuple[int, int, int, bool], tuple[int, int, int, int]] | None = None
         self._window_hud: bool = False
         self._win_poll = QTimer(ctx, interval=80)
         self._win_poll.timeout.connect(self._poll_window_cursor)
@@ -204,17 +205,21 @@ class FullscreenController:
             return
         vf = h.video_frame  # вся область видео, вместе с полями
         vf_tl = vf.mapTo(h, QPoint(0, 0))
-        place_tool_overlay(h, ov, vf_tl.x(), vf_tl.y(), vf.width(), vf.height())
+        _, resized = place_tool_overlay(h, ov, vf_tl.x(), vf_tl.y(), vf.width(), vf.height())
+        just_shown = False
         if not ov.isVisible():
+            just_shown = True
             ov.show()
             ov._wake_cursor()
             place_tool_overlay(h, ov, vf_tl.x(), vf_tl.y(), vf.width(), vf.height())
         if h._system_frame:
             h._titlebar.compact_bar.place_actions(vf.width())
-        if (h.isFullScreen() or h.video_mini_active or self._window_hud) and self._hud_shown():
-            self.hud_win.raise_()  # плавающая панель — поверх слоя
-        if getattr(h, "_titlebar", None) is not None:
-            h._titlebar.raise_overlay_if_shown()
+        # При чистом переносе (SWP_NOZORDER) Z-порядок не меняется — не дёргаем raise_() на каждый пиксель.
+        if just_shown or resized:
+            if (h.isFullScreen() or h.video_mini_active or self._window_hud) and self._hud_shown():
+                self.hud_win.raise_()  # плавающая панель — поверх слоя
+            if getattr(h, "_titlebar", None) is not None:
+                h._titlebar.raise_overlay_if_shown()
 
     # ======================================================================
     # Полный экран
@@ -620,6 +625,7 @@ class FullscreenController:
         h.bottom.show()
         self.hud_win.hide()
         self._mini_last_pos = None
+        self._mini_hud_cache = None
         self._mini_poll.start()
 
     def exit_mini_hud(self) -> None:
@@ -627,6 +633,7 @@ class FullscreenController:
         self.hide_timer.stop()
         self._mini_poll.stop()
         self._mini_last_pos = None
+        self._mini_hud_cache = None
         if self._hud_anim is not None:
             self._hud_anim.stop()
         self._hud_offset = 0
@@ -650,6 +657,7 @@ class FullscreenController:
         h = self.host
         w = max(180, h.width() - 16)
         h.bar.fit_mini(w, h.height())
+        h.bar._update_responsive(w)
         h._bottom_layout.invalidate()
         h_px = max(h.bottom.heightForWidth(w), h.bottom.sizeHint().height(), 40)
         h_px = min(h_px, max(40, h.height() - 40))
@@ -659,13 +667,25 @@ class FullscreenController:
         h = self.host
         if self.hud_win is None:
             return
+        key = (h.width(), h.height(), self._hud_offset, h.bar.mini_inline)
+        if self._mini_hud_cache is not None and self._mini_hud_cache[0] == key and self.hud_win.isVisible():
+            rx, ry, rw, rh = self._mini_hud_cache[1]
+            _, resized = place_tool_overlay(h, self.hud_win, rx, ry, rw, rh)
+            if resized:
+                self._mini_hud_cache = None
+                h.bar._update_responsive(max(1, self.hud_win.width()))
+                flush_overlay_resize(self.hud_win)
+            return
         self.hud_win.setMinimumSize(0, 0)
         self.hud_win.setMaximumSize(16777215, 16777215)
         rx, ry, rw, rh = self._mini_hud_layout()
         _, resized = place_tool_overlay(h, self.hud_win, rx, ry, rw, rh)
         if resized:
+            self._mini_hud_cache = None
             h.bar._update_responsive(max(1, self.hud_win.width()))
             flush_overlay_resize(self.hud_win)
+        else:
+            self._mini_hud_cache = ((h.width(), h.height(), self._hud_offset, h.bar.mini_inline), (rx, ry, rw, rh))
 
     def sync_mini_overlays(self) -> None:
         h = self.host
@@ -771,7 +791,8 @@ class FullscreenController:
         if not was_visible:
             self._sync_mini_hud_box()
         if tb is not None and not h.bar.mini_inline:
-            tb.show_overlay()
+            # Скрываем капсулу и нижнюю панель одним общим hide_timer (1200 мс), без рассинхрона.
+            tb.show_overlay(auto_hide=False)
 
     def _hide_mini_hud(self, *, animate: bool = True) -> None:
         h = self.host

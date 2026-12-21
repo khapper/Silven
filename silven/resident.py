@@ -76,6 +76,8 @@ class ResidentHost(QObject):
         self._photo_app = None
         self._audio_app = None
         self._hub_win = None
+        self._hub_gen = 0
+        self._handoff_gen: dict[str, int] = {}
         self._settings_dlg = None
 
         app.setProperty("_silven_resident", True)
@@ -147,6 +149,7 @@ class ResidentHost(QObject):
                 srv = wi.InstanceServer(self, mode=mode)
                 if not srv.server.isListening():
                     log.warning("Resident server %s could not listen: %s", mode, srv.server.errorString())
+                    wi.release_primary(mode)
                     srv.deleteLater()
                     continue
                 srv.files_received.connect(handler)
@@ -273,13 +276,37 @@ class ResidentHost(QObject):
         from .hub import HubWindow
         from .settings import Settings
 
+        self._hub_gen += 1
+        gen = self._hub_gen
         win = HubWindow(Settings())
         win.setAttribute(Qt.WA_DeleteOnClose, True)
+        win.set_recreate_handler(self._recreate_hub)
         win.launch_batches_requested.connect(self._on_hub_launch_batches)
-        win.destroyed.connect(self._on_hub_destroyed)
+        win.destroyed.connect(lambda _obj=None, g=gen: self._on_hub_destroyed(g))
         self._hub_win = win
         win.show()
         self._bring_to_front(win)
+
+    def _recreate_hub(self) -> None:
+        old = self._hub_win
+        if old is None:
+            return
+        from .hub import HubWindow
+        from .settings import Settings
+
+        self._hub_gen += 1
+        gen = self._hub_gen
+        new_win = HubWindow(Settings())
+        new_win.setAttribute(Qt.WA_DeleteOnClose, True)
+        new_win.restore_window_state_from(old)
+        new_win.set_recreate_handler(self._recreate_hub)
+        new_win.launch_batches_requested.connect(self._on_hub_launch_batches)
+        new_win.destroyed.connect(lambda _obj=None, g=gen: self._on_hub_destroyed(g))
+        self._hub_win = new_win
+        old._recreating = True
+        new_win.show()
+        self._bring_to_front(new_win)
+        old.close()
 
     def _on_hub_launch_batches(self, batches: list[tuple[str, list[str]]]) -> None:
         handlers = {wi.VIDEO: self.open_video, wi.AUDIO: self.open_audio, wi.PHOTO: self.open_photo}
@@ -288,7 +315,9 @@ class ResidentHost(QObject):
             if handler is not None:
                 QTimer.singleShot(0, self, lambda h=handler, f=list(files): h(f))
 
-    def _on_hub_destroyed(self, *_args) -> None:
+    def _on_hub_destroyed(self, gen: int | None = None) -> None:
+        if gen is not None and gen != self._hub_gen:
+            return
         self._hub_win = None
         if self._exit_pending:
             self._finish_exit()
@@ -304,12 +333,14 @@ class ResidentHost(QObject):
         if not Settings().single_instance:
             return False
         handler = {wi.VIDEO: self.open_video, wi.PHOTO: self.open_photo, wi.AUDIO: self.open_audio}[mode]
+        gen = self._handoff_gen.get(mode, 0) + 1
+        self._handoff_gen[mode] = gen
         deadline = time.monotonic() + 10.0
 
         def route() -> bool:
-            if self._exit_pending:
+            if self._exit_pending or gen != self._handoff_gen.get(mode):
                 return True
-            if mode in self._servers:
+            if mode in self._servers or not Settings().single_instance:
                 return False
             status = wi.acquire_or_hand_off(files, mode, wait_s=0)
             if status == "handed_off":
@@ -327,6 +358,8 @@ class ResidentHost(QObject):
             return True
 
         def resume() -> None:
+            if gen != self._handoff_gen.get(mode):
+                return
             if not route():
                 handler(files)
 
@@ -346,28 +379,34 @@ class ResidentHost(QObject):
             if not self._mpv_ready:
                 return
         if self._video_win is not None:
-            if files:
-                # Пачка файлов из Проводника приходит почти одновременно:
-                # в первые 1.5 с добавляем видео в плейлист без перезапуска первого файла,
-                # но через штатный request_open (с маршрутизацией фото/аудио и проверками).
-                now = time.monotonic()
-                in_burst = (
-                    now - self._video_opened_at < 1.5
-                    and not self._video_win._has_unsaved()
-                )
-                self._video_opened_at = now
-                if not in_burst:
-                    self._video_batch = list(files)
-                self._video_win.files.request_open(
-                    files,
-                    append_videos=in_burst,
-                    seen=self._video_batch if in_burst else None,
-                )
+            try:
+                if files:
+                    # Пачка файлов из Проводника приходит почти одновременно:
+                    # в первые 1.5 с добавляем видео в плейлист без перезапуска первого файла,
+                    # но через штатный request_open (с маршрутизацией фото/аудио и проверками).
+                    now = time.monotonic()
+                    in_burst = (
+                        now - self._video_opened_at < 1.5
+                        and not self._video_win._has_unsaved()
+                    )
+                    self._video_opened_at = now
+                    if not in_burst:
+                        self._video_batch = list(files)
+                    self._video_win.files.request_open(
+                        files,
+                        append_videos=in_burst,
+                        seen=self._video_batch if in_burst else None,
+                    )
+                else:
+                    self._bring_to_front(self._video_win)
+            except RuntimeError:
+                # Старое окно успело удалиться между close() и сигналом destroyed — создаём новое.
+                self._video_win = None
+                self._video_batch = []
             else:
-                self._bring_to_front(self._video_win)
-            timer.mark("window_reuse")
-            QTimer.singleShot(0, lambda: (timer.mark("event_loop"), timer.flush("video")))
-            return
+                timer.mark("window_reuse")
+                QTimer.singleShot(0, self, lambda: (timer.mark("event_loop"), timer.flush("video")))
+                return
         log.debug("Resident open_video importing MainWindow")
         from .window import MainWindow
 
@@ -453,7 +492,36 @@ class ResidentHost(QObject):
 
     def _settings_closed(self, *_args):
         self._settings_dlg = None
-        self._schedule_memory_trim()
+        if not self._enabled or self._exit_pending:
+            self._finish_exit()
+        else:
+            self._schedule_memory_trim()
+
+    def apply_settings_to_open_windows(self, *, exclude=None) -> None:
+        """Обновить все уже открытые окна после сохранения единого окна настроек."""
+        candidates = [
+            self._hub_win,
+            self._video_win,
+            self._audio_app.window if self._audio_app is not None else None,
+        ]
+        if self._photo_app is not None:
+            candidates.extend(list(self._photo_app.windows))
+        for win in candidates:
+            if win is None or win is exclude:
+                continue
+            if exclude is not None and getattr(win, "display_window", None) is not None:
+                try:
+                    if win.display_window() is exclude:
+                        continue
+                except RuntimeError:
+                    continue
+            apply_fn = getattr(win, "apply_settings_change", None)
+            if apply_fn is None:
+                continue
+            try:
+                apply_fn()
+            except RuntimeError:
+                continue
 
     def set_enabled(self, enabled: bool) -> None:
         """Синхронизация с переключателем background_warmup из настроек."""
@@ -469,13 +537,18 @@ class ResidentHost(QObject):
         self._server_retry.stop()
         if self.tray is not None:
             self.tray.hide()
-        if self._has_open_windows():
+        if self._has_open_windows() or self._settings_dlg is not None:
             self._shutdown_timer.start()
         else:
             self._finish_exit()
 
     def exit_app(self) -> None:
         """Полный выход из фонового режима по команде из трея."""
+        if self._settings_dlg is not None:
+            try:
+                self._settings_dlg.reject()
+            except RuntimeError:
+                self._settings_dlg = None
         windows = [
             self._hub_win,
             self._video_win,
@@ -499,13 +572,13 @@ class ResidentHost(QObject):
                     continue
                 return
         self._exit_pending = True
-        if deferred or self._has_open_windows():
+        if deferred or self._has_open_windows() or self._settings_dlg is not None:
             self._shutdown_timer.start()
         else:
             self._finish_exit()
 
     def _finish_exit(self) -> None:
-        if self._has_open_windows():
+        if self._has_open_windows() or self._settings_dlg is not None:
             return
         self._exit_pending = False
         self._enabled = False
@@ -519,6 +592,8 @@ class ResidentHost(QObject):
             except (RuntimeError, TypeError):
                 pass
         self.app.setProperty("_silven_resident", False)
+        if getattr(self.app, "_silven_resident_host", None) is self:
+            self.app._silven_resident_host = None
         if self.tray is not None:
             self.tray.hide()
         self.app.quit()

@@ -38,6 +38,7 @@ from .settings import Settings
 from .titlebar import (
     apply_backdrop,
     attach_window_chrome,
+    install_body_drag,
     sync_titlebar_on_show,
 )
 from .widgets.home import AppLogo
@@ -147,13 +148,8 @@ class _RecentChip(QPushButton):
         name = Path(path).name
         if len(name) > 20:
             name = name[:19] + "…"
+        self.setObjectName("RecentChip")
         self.setText(" " + name)
-        self.setStyleSheet(
-            f"QPushButton {{ background: rgba(24, 26, 36, 185); "
-            "border: 1px solid rgba(255, 255, 255, 22); border-radius: 10px; "
-            f"padding: 0 12px; color: {theme.TEXT}; font-size: 12px; text-align: left; }}"
-            f"QPushButton:hover {{ background: rgba(255, 255, 255, 24); border-color: {theme.ACCENT}; }}"
-        )
 
 
 class HubWindow(QWidget):
@@ -161,6 +157,7 @@ class HubWindow(QWidget):
 
     launch_requested = Signal(str, list)  # (mode, files)
     launch_batches_requested = Signal(list)  # list[tuple[str, list[str]]]
+    recreate_requested = Signal()
 
     def __init__(self, settings: Settings | None = None, parent=None):
         super().__init__(parent)
@@ -168,14 +165,19 @@ class HubWindow(QWidget):
         self.setObjectName("SilvenHub")
         self._drop = False
         self._launched = False
+        self._recreating = False
+        self._recreate_cb = None
         self.chosen_launch: tuple[str, list[str]] | None = None
         self.chosen_batches: list[tuple[str, list[str]]] = []
 
-        glass = bool(self.cfg.is_glass("video") and theme.TRANSLUCENT)
+        frame_mode = self.cfg.window_frame_mode
+        glass = bool(self.cfg.is_glass("video") and theme.TRANSLUCENT and frame_mode != "system")
+        self._initial_glass = glass
+        self._initial_frame_mode = frame_mode
         self.resize(860, 560)
         self._titlebar = attach_window_chrome(
             self,
-            frame_mode=self.cfg.window_frame_mode,
+            frame_mode=frame_mode,
             title=APP_NAME,
             translucent=glass,
             accept_drops=True,
@@ -187,6 +189,7 @@ class HubWindow(QWidget):
         )
 
         self._magic = MagicBackdrop(self, animations=lambda: self.cfg.animations)
+        install_body_drag(self)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -203,18 +206,12 @@ class HubWindow(QWidget):
         # Hero
         self.logo = AppLogo(84, content)
         self.title_lbl = QLabel(APP_NAME, objectName="Title", alignment=Qt.AlignCenter)
-        self.title_lbl.setStyleSheet(f"color: {theme.TEXT}; font-size: 28px; font-weight: 700; background: transparent;")
         self.hint_lbl = QLabel("Drop video, audio, or photo anywhere", objectName="Hint", alignment=Qt.AlignCenter)
-        self.hint_lbl.setStyleSheet(f"color: {theme.SECONDARY}; font-size: 13px; background: transparent;")
 
         # Glass Dock with 3 symmetric mode tiles
         self.dock = QFrame(content)
         self.dock.setObjectName("HubDock")
         self.dock.setFixedHeight(112)
-        self.dock.setStyleSheet(
-            "QFrame#HubDock { background: rgba(24, 26, 36, 200); "
-            "border: 1px solid rgba(255, 255, 255, 26); border-radius: 20px; }"
-        )
         dock_lay = QHBoxLayout(self.dock)
         dock_lay.setContentsMargins(12, 12, 12, 12)
         dock_lay.setSpacing(10)
@@ -234,10 +231,8 @@ class HubWindow(QWidget):
         rh.setSpacing(8)
         rh.addStretch(1)
         self.recent_lbl = QLabel("RECENT", objectName="RecentHeader")
-        self.recent_lbl.setStyleSheet(
-            f"color: {theme.SECONDARY}; font-size: 11px; font-weight: 600; letter-spacing: 0.6px; background: transparent;"
-        )
         self.open_folder_btn = QToolButton(self.recent_header_row)
+        self.open_folder_btn.setObjectName("HubOpenBtn")
         self.open_folder_btn.setCursor(Qt.PointingHandCursor)
         self.open_folder_btn.setFocusPolicy(Qt.NoFocus)
         self.open_folder_btn.setFixedSize(26, 24)
@@ -246,11 +241,6 @@ class HubWindow(QWidget):
         icf = theme.icon_font(11.5)
         if icf is not None:
             self.open_folder_btn.setFont(icf)
-        self.open_folder_btn.setStyleSheet(
-            f"QToolButton {{ color: {theme.SECONDARY}; background: rgba(255, 255, 255, 10); "
-            "border: 1px solid rgba(255, 255, 255, 18); border-radius: 6px; padding: 0; }}"
-            f"QToolButton:hover {{ color: {theme.TEXT}; background: rgba(255, 255, 255, 22); border-color: {theme.ACCENT}; }}"
-        )
         self.open_folder_btn.clicked.connect(self._open_file_dialog)
         rh.addWidget(self.recent_lbl, 0, Qt.AlignVCenter)
         rh.addWidget(self.open_folder_btn, 0, Qt.AlignVCenter)
@@ -265,9 +255,9 @@ class HubWindow(QWidget):
 
         self.keys_hint = QLabel(
             "Video: Ctrl+1  ·  Audio: Ctrl+2  ·  Photo: Ctrl+3  ·  Open: Ctrl+O",
+            objectName="KeysHint",
             alignment=Qt.AlignCenter,
         )
-        self.keys_hint.setStyleSheet(f"color: {theme.TERTIARY}; font-size: 11px; background: transparent;")
 
         col.addStretch(3)
         col.addWidget(self.logo, 0, Qt.AlignHCenter)
@@ -373,6 +363,23 @@ class HubWindow(QWidget):
         if paths:
             self._open_files(paths)
 
+    def needs_chrome_recreate(self) -> bool:
+        """True, если сменилось стекло или режим рамки и требуется пересоздать HWND."""
+        want_frame = self.cfg.window_frame_mode
+        want_glass = bool(self.cfg.is_glass("video") and theme.TRANSLUCENT and want_frame != "system")
+        return want_glass != self._initial_glass or want_frame != self._initial_frame_mode
+
+    def restore_window_state_from(self, other: "HubWindow") -> None:
+        """Перенести геометрию и состояние разворачивания с предыдущего экземпляра хаба."""
+        if other.isMaximized():
+            self.setGeometry(other.normalGeometry())
+            self.setWindowState(self.windowState() | Qt.WindowMaximized)
+        else:
+            self.setGeometry(other.geometry())
+
+    def set_recreate_handler(self, callback) -> None:
+        self._recreate_cb = callback
+
     def _open_settings(self) -> None:
         from .settings_ui import SettingsDialog
 
@@ -380,9 +387,31 @@ class HubWindow(QWidget):
         accepted = dlg.exec()
         dlg.deleteLater()
         if accepted:
-            self._titlebar.restyle()
-            self._magic.sync()
-            self.update()
+            self.apply_settings_change()
+
+    def apply_settings_change(self) -> None:
+        self._apply_settings_change()
+
+    def _apply_settings_change(self) -> None:
+        if self.needs_chrome_recreate():
+            if self._recreate_cb is not None:
+                self.recreate_requested.emit()
+                self._recreate_cb()
+                return
+            self.recreate_requested.emit()
+            # Локальный откат, если хаб открыт без внешнего контроллера пересоздания.
+            want_glass = bool(
+                self.cfg.is_glass("video") and theme.TRANSLUCENT and self.cfg.window_frame_mode != "system"
+            )
+            if want_glass and not getattr(self, "backdrop", False):
+                apply_backdrop(self, enabled=True, on_applied=self.update)
+            elif not want_glass:
+                self.backdrop = False
+        self._titlebar.restyle()
+        for tile in (self.video_tile, self.audio_tile, self.photo_tile):
+            tile._apply_style()
+        self._magic.sync()
+        self.update()
 
     # --- Drag & Drop ---
     def dragEnterEvent(self, e):
@@ -450,5 +479,5 @@ class HubWindow(QWidget):
         self._magic.stop()
         super().closeEvent(e)
         app = QApplication.instance()
-        if app is not None and not self._launched and not app.property("_silven_resident"):
+        if app is not None and not self._launched and not self._recreating and not app.property("_silven_resident"):
             app.quit()

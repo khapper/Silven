@@ -231,41 +231,22 @@ class _ElidedLabel(QLabel):
         p.end()
 
 
-def _dark_dialog_style() -> str:
-    return (
-        f"QDialog {{ background: {theme.SURFACE}; color: {theme.TEXT}; }}"
-        f"QLabel {{ color: {theme.TEXT}; background: transparent; }}"
-        f"QLineEdit {{ background: rgba(255, 255, 255, 16); border: 1px solid rgba(255, 255, 255, 28); "
-        f"border-radius: 8px; padding: 7px 10px; color: {theme.TEXT}; font-size: 12.5px; }}"
-        f"QLineEdit:focus {{ border-color: {theme.ACCENT}; background: rgba(255, 255, 255, 22); }}"
-        f"QPushButton {{ background: rgba(255, 255, 255, 16); border: 1px solid rgba(255, 255, 255, 22); "
-        f"border-radius: 8px; padding: 6px 14px; color: {theme.TEXT}; font-size: 12px; font-weight: 600; }}"
-        f"QPushButton:hover {{ background: rgba(255, 255, 255, 26); }}"
-        f"QPushButton[role='primary'] {{ background: {theme.ACCENT}; border-color: {theme.ACCENT_HI}; color: #ffffff; }}"
-        f"QPushButton[role='primary']:hover {{ background: {theme.ACCENT_HI}; }}"
-        f"QPushButton[role='primary']:disabled {{ background: rgba(255, 255, 255, 14); "
-        f"border-color: rgba(255, 255, 255, 12); color: {theme.TERTIARY}; }}"
-        f"QPushButton[role='danger'] {{ background: {theme.DANGER}; border-color: {theme.DANGER}; color: #ffffff; }}"
-        f"QPushButton[role='danger']:hover {{ background: #ff6961; }}"
-    )
-
-
 class _NameDialog(QDialog):
     """Компактный тёмный диалог для создания или переименования плейлиста."""
 
     def __init__(self, title: str, *, initial: str = "", ok_text: str = "Save", parent=None):
         super().__init__(parent)
+        self.setObjectName("AudioDarkDialog")
         self.setWindowTitle(title)
         self.setModal(True)
         self.setFixedWidth(310)
-        self.setStyleSheet(_dark_dialog_style())
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
 
         lbl = QLabel(title, self)
-        lbl.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {theme.TEXT};")
+        lbl.setObjectName("AudioDialogTitle")
         lay.addWidget(lbl)
 
         self.edit = QLineEdit(initial, self)
@@ -310,23 +291,23 @@ class _ConfirmDialog(QDialog):
 
     def __init__(self, title: str, message: str, *, ok_text: str = "Delete", parent=None):
         super().__init__(parent)
+        self.setObjectName("AudioDarkDialog")
         self.setWindowTitle(title)
         self.setModal(True)
         self.setFixedWidth(316)
-        self.setStyleSheet(_dark_dialog_style())
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
 
         head = QLabel(title, self)
-        head.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {theme.TEXT};")
+        head.setObjectName("AudioDialogTitle")
         lay.addWidget(head)
 
         body = QLabel(message, self)
+        body.setObjectName("AudioDialogBody")
         body.setTextFormat(Qt.PlainText)
         body.setWordWrap(True)
-        body.setStyleSheet(f"font-size: 12px; color: {theme.SECONDARY};")
         lay.addWidget(body)
 
         row = QHBoxLayout()
@@ -914,6 +895,7 @@ class SavedPlaylistsPane(QWidget):
         self._cover_cache: OrderedDict[tuple[str, int], QPixmap] = OrderedDict()
         self._tag_exec: ThreadPoolExecutor | None = None
         self._tag_gen = 0
+        self._expand_exec: ThreadPoolExecutor | None = None
         self._closing = False
 
         if parent is not None and hasattr(parent, "thumb_updated"):
@@ -939,6 +921,9 @@ class SavedPlaylistsPane(QWidget):
         self._detail_scroll.set_enabled(enabled, animations=animations)
         self._tracks_delegate.sync()
 
+    def set_marquee_enabled(self, enabled: bool) -> None:
+        self._tracks_delegate.set_marquee_enabled(enabled)
+
     # --- построение страниц -------------------------------------------------
     def _build_overview_page(self):
         page = QWidget(self)
@@ -950,7 +935,7 @@ class SavedPlaylistsPane(QWidget):
         hdr.setContentsMargins(2, 0, 0, 0)
         hdr.setSpacing(4)
         self._overview_title = _ElidedLabel("Playlists  (0)", self)
-        self._overview_title.setStyleSheet(f"color: {theme.SECONDARY}; font-size: 12px; font-weight: 600;")
+        self._overview_title.setObjectName("AudioPaneTitle")
         self._new_btn = AudioVectorButton("plus", fixed=(26, 24), parent=self)
         self._new_btn.setAccessibleName("New playlist")
         self._new_btn.clicked.connect(lambda: self._create())
@@ -992,28 +977,20 @@ class SavedPlaylistsPane(QWidget):
         eb.setSpacing(10)
         eb.addStretch(1)
         self._empty_lbl = QLabel("No playlists yet", self._empty_box)
+        self._empty_lbl.setObjectName("AudioEmptyTitle")
         self._empty_lbl.setAlignment(Qt.AlignCenter)
         self._empty_lbl.setWordWrap(True)
-        self._empty_lbl.setStyleSheet(f"color: {theme.SECONDARY}; font-size: 12.5px; font-weight: 600;")
         self._empty_hint = QLabel("Create a playlist or drop audio files here", self._empty_box)
+        self._empty_hint.setObjectName("AudioEmptyHint")
         self._empty_hint.setAlignment(Qt.AlignCenter)
         self._empty_hint.setWordWrap(True)
-        self._empty_hint.setStyleSheet(f"color: {theme.TERTIARY}; font-size: 11px;")
         self._empty_new = QPushButton("New Playlist", self._empty_box)
+        self._empty_new.setObjectName("AudioEmptyPrimaryBtn")
         self._empty_new.setFocusPolicy(Qt.NoFocus)
-        self._empty_new.setStyleSheet(
-            f"QPushButton {{ background: {theme.ACCENT}; border: none; border-radius: 8px; "
-            "padding: 7px 14px; color: #ffffff; font-size: 12px; font-weight: 600; }}"
-            f"QPushButton:hover {{ background: {theme.ACCENT_HI}; }}"
-        )
         self._empty_new.clicked.connect(lambda: self._create())
         self._empty_save_q = QPushButton("Save Current Queue", self._empty_box)
+        self._empty_save_q.setObjectName("AudioEmptySecondaryBtn")
         self._empty_save_q.setFocusPolicy(Qt.NoFocus)
-        self._empty_save_q.setStyleSheet(
-            f"QPushButton {{ background: rgba(255, 255, 255, 16); border: 1px solid rgba(255, 255, 255, 22); "
-            f"border-radius: 8px; padding: 6px 12px; color: {theme.TEXT}; font-size: 11.5px; font-weight: 600; }}"
-            "QPushButton:hover { background: rgba(255, 255, 255, 24); }"
-        )
         self._empty_save_q.clicked.connect(lambda: self._create(self._queue_paths()))
         eb.addWidget(self._empty_lbl)
         eb.addWidget(self._empty_hint)
@@ -1039,7 +1016,7 @@ class SavedPlaylistsPane(QWidget):
         self._back_btn.setAccessibleName("Back to playlists")
         self._back_btn.clicked.connect(self.refresh)
         self._detail_title = _ElidedLabel("", self)
-        self._detail_title.setStyleSheet(f"color: {theme.TEXT}; font-size: 12px; font-weight: 600;")
+        self._detail_title.setObjectName("AudioDetailTitle")
         self._play_btn = AudioVectorButton("play", fixed=(26, 24), parent=self)
         self._play_btn.setAccessibleName("Play playlist")
         self._play_btn.clicked.connect(lambda: self._play_selected(False))
@@ -1091,6 +1068,34 @@ class SavedPlaylistsPane(QWidget):
         ex, self._tag_exec = self._tag_exec, None
         if ex is not None:
             ex.shutdown(wait=False, cancel_futures=True)
+        ex_exp, self._expand_exec = self._expand_exec, None
+        if ex_exp is not None:
+            ex_exp.shutdown(wait=False, cancel_futures=True)
+
+    def _expand_async(self, raw_paths: list[str | Path], on_done: Callable[[list[Path]], None]) -> None:
+        """Развернуть папки и M3U в рабочем потоке, чтобы не блокировать UI на сетевых дисках."""
+        paths = list(raw_paths)
+        if not paths or self._closing:
+            return
+        if self._expand_exec is None:
+            self._expand_exec = ThreadPoolExecutor(max_workers=1)
+
+        fut: Future = self._expand_exec.submit(expand_audio_inputs, paths)
+
+        def poll():
+            if self._closing:
+                return
+            if not fut.done():
+                QTimer.singleShot(20, self, poll)
+                return
+            try:
+                tracks = fut.result()
+            except Exception:
+                return
+            if not self._closing:
+                on_done(tracks)
+
+        QTimer.singleShot(10, self, poll)
 
     def _track_thumb(self, path: Path) -> QPixmap | None:
         if self._thumb_provider is not None:
@@ -1547,8 +1552,23 @@ class SavedPlaylistsPane(QWidget):
             self.playlist_changed.emit(self._selected)
         self._show_playlist(self._selected)
 
+    def _insert_into_playlist(self, playlist_id: str, paths, index: int | None = None):
+        """Вставить треки в конкретный playlist_id, защищаясь от смены или удаления плейлиста."""
+        if not playlist_id or not paths or self.store.get(playlist_id) is None:
+            return
+        saved, added = self._store_change(self.store.insert_tracks, playlist_id, paths, index=index)
+        if not saved:
+            return
+        if added:
+            self.playlist_changed.emit(playlist_id)
+        if self._pages.currentIndex() == 1 and self._selected == playlist_id:
+            self._show_playlist(playlist_id)
+        elif self._pages.currentIndex() == 0:
+            self.refresh()
+
     def _add_files(self):
-        if not self._selected:
+        playlist_id = self._selected
+        if not playlist_id:
             return
         extensions = " ".join(f"*.{ext}" for ext in sorted(AUDIO_EXTS | PLAYLIST_EXTS))
         paths, _ = QFileDialog.getOpenFileNames(
@@ -1559,17 +1579,22 @@ class SavedPlaylistsPane(QWidget):
         )
         if paths:
             self._remember_dialog_dir(paths[0])
-            self._insert_and_refresh(expand_audio_inputs(paths))
+            self._expand_async(
+                paths,
+                lambda tracks, pid=playlist_id: self._insert_into_playlist(pid, tracks),
+            )
 
     def _add_folder(self):
-        if not self._selected:
+        playlist_id = self._selected
+        if not playlist_id:
             return
         folder = QFileDialog.getExistingDirectory(self, "Add Folder to Playlist", self._dialog_dir())
         if folder:
             self._remember_dialog_dir(folder)
-            tracks = expand_audio_inputs([folder])
-            if tracks:
-                self._insert_and_refresh(tracks)
+            self._expand_async(
+                [folder],
+                lambda tracks, pid=playlist_id: self._insert_into_playlist(pid, tracks),
+            )
 
     def _pick_m3u_tracks(self, title: str = "Import M3U Playlist") -> tuple[Path, list[Path]] | None:
         chosen, _ = QFileDialog.getOpenFileName(
@@ -1698,26 +1723,39 @@ class SavedPlaylistsPane(QWidget):
         self._play_btn.setEnabled(bool(tracks))
 
     def _on_overview_drop(self, playlist_id: str, raw_paths: list[str]):
-        tracks = expand_audio_inputs(raw_paths)
-        if not tracks:
-            return
-        if playlist_id:
-            saved, added = self._store_change(self.store.insert_tracks, playlist_id, tracks)
-            if saved and added:
-                self.playlist_changed.emit(playlist_id)
-                self.refresh()
-        else:
-            self._create(tracks, open_after=False)
+        def apply(tracks: list[Path]) -> None:
+            if not tracks:
+                return
+            if playlist_id:
+                if self.store.get(playlist_id) is None:
+                    return
+                saved, added = self._store_change(self.store.insert_tracks, playlist_id, tracks)
+                if saved and added:
+                    self.playlist_changed.emit(playlist_id)
+                    if self._pages.currentIndex() == 0:
+                        self.refresh()
+                    elif self._selected == playlist_id:
+                        self._show_playlist(playlist_id)
+            else:
+                self._create(tracks, open_after=False)
+
+        self._expand_async(raw_paths, apply)
 
     def _on_detail_drop(self, raw_paths: list[str], insert_at: int):
-        if not self._selected:
+        playlist_id = self._selected
+        if not playlist_id:
             return
-        tracks = expand_audio_inputs(raw_paths)
-        if not tracks:
-            return
-        if self._track_search.text().strip():
-            insert_at = None
-        self._insert_and_refresh(tracks, index=insert_at)
+        filtered = bool(self._track_search.text().strip())
+        idx = None if filtered else insert_at
+
+        def apply(tracks: list[Path]) -> None:
+            if not tracks:
+                return
+            # Если пользователь переключился или включил поиск, добавляем в конец нужного плейлиста.
+            effective_idx = idx if (self._selected == playlist_id and not self._track_search.text().strip()) else None
+            self._insert_into_playlist(playlist_id, tracks, index=effective_idx)
+
+        self._expand_async(raw_paths, apply)
 
     def _play_selected(self, shuffle: bool):
         if self._selected:

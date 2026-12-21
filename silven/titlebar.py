@@ -33,6 +33,7 @@ from PySide6.QtGui import (
     QPen,
 )
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QApplication,
     QFrame,
     QHBoxLayout,
@@ -453,7 +454,7 @@ def sync_maximized_margins(window: QWidget) -> None:
         lay.activate()
 
 
-def _restore_system_mouse_release(window: QWidget) -> None:
+def _restore_system_mouse_release(window: QWidget, _retries: int = 200) -> None:
     """Вернуть Qt пропущенный отпуск ЛКМ после системного перемещения или ресайза."""
     if not window.isVisible() or QApplication.activePopupWidget() is not None:
         return
@@ -467,6 +468,10 @@ def _restore_system_mouse_release(window: QWidget) -> None:
     # GetAsyncKeyState читает физические кнопки, учитываем обмен кнопок в настройках Windows.
     left, right = (0x02, 0x01) if user32.GetSystemMetrics(23) else (0x01, 0x02)
     if user32.GetAsyncKeyState(left) & 0x8000:
+        # Кнопка ещё удерживается (например, системное перетаскивание завершилось досрочно);
+        # ждём реального отпускания, иначе Qt навсегда останется с LeftButton и убьёт hover/клики.
+        if _retries > 0 and isinstance(window, QObject):
+            QTimer.singleShot(30, window, lambda: _restore_system_mouse_release(window, _retries - 1))
         return
     hwnd = window.effectiveWinId()
     if not hwnd:
@@ -499,9 +504,10 @@ def start_system_drag(window: QWidget, *, source: QWidget | None = None) -> None
         release_window = source.window() if source is not None else window
         window._system_drag_active = True
         try:
+            user32 = ctypes.windll.user32
+            started = False
             try:
                 hwnd = int(window.winId())
-                user32 = ctypes.windll.user32
                 cursor = wintypes.POINT()
                 if user32.GetCursorPos(ctypes.byref(cursor)):
                     # WM_NCLBUTTONDOWN ждёт экранные координаты, в том числе при
@@ -513,14 +519,12 @@ def start_system_drag(window: QWidget, *, source: QWidget | None = None) -> None
                         wintypes.LPARAM(position),
                     )
                     started = True
-                else:
-                    started = False
             except Exception:
                 started = False
             if not started:
                 wh = window.windowHandle()
                 started = wh is not None and wh.startSystemMove()
-            if started:
+            if started or (QApplication.mouseButtons() & Qt.LeftButton):
                 _queue_system_mouse_release(release_window)
         finally:
             window._system_drag_active = False
@@ -528,6 +532,74 @@ def start_system_drag(window: QWidget, *, source: QWidget | None = None) -> None
     wh = window.windowHandle()
     if wh is not None:
         wh.startSystemMove()
+
+
+class _BodyDragFilter(QObject):
+    """Перетаскивание окна за пустую область виджета (после порога startDragDistance)."""
+
+    def __init__(self, widget: QWidget, *, ignore_pred: Callable[[QWidget], bool] | None = None):
+        super().__init__(widget)
+        self._host = widget
+        self._ignore_pred = ignore_pred
+        self._origin: QPoint | None = None
+
+    def _is_interactive_at(self, pos: QPoint) -> bool:
+        cur = self._host.childAt(pos)
+        while cur is not None and cur is not self._host:
+            if isinstance(cur, QAbstractButton):
+                return True
+            if self._ignore_pred is not None and self._ignore_pred(cur):
+                return True
+            cur = cur.parentWidget()
+        return False
+
+    def _blocked(self, win: QWidget) -> bool:
+        return (
+            win.isFullScreen()
+            or QApplication.activePopupWidget() is not None
+            or QApplication.activeModalWidget() is not None
+        )
+
+    def eventFilter(self, watched, event):
+        if watched is not self._host:
+            return False
+        kind = event.type()
+        if kind in (QEvent.Hide, QEvent.UngrabMouse, QEvent.MouseButtonDblClick):
+            self._origin = None
+            return False
+        if kind == QEvent.MouseButtonPress:
+            if event.button() == Qt.LeftButton:
+                win = self._host.window()
+                if not self._blocked(win) and not self._is_interactive_at(event.position().toPoint()):
+                    self._origin = event.globalPosition().toPoint()
+                    return True
+            self._origin = None
+            return False
+        if kind == QEvent.MouseMove and self._origin is not None:
+            win = self._host.window()
+            if not (event.buttons() & Qt.LeftButton) or self._blocked(win):
+                self._origin = None
+                return False
+            if (event.globalPosition().toPoint() - self._origin).manhattanLength() >= QApplication.startDragDistance():
+                self._origin = None
+                start_system_drag(win, source=self._host)
+                return True
+            return False
+        if kind == QEvent.MouseButtonRelease and self._origin is not None:
+            self._origin = None
+            return True
+        return False
+
+
+def install_body_drag(
+    widget: QWidget,
+    *,
+    ignore_pred: Callable[[QWidget], bool] | None = None,
+) -> _BodyDragFilter:
+    """Включить перетаскивание окна за пустое пространство виджета (хабы/заставки)."""
+    filt = _BodyDragFilter(widget, ignore_pred=ignore_pred)
+    widget.installEventFilter(filt)
+    return filt
 
 
 def snap_compact_window(window: QWidget) -> None:
@@ -923,13 +995,13 @@ def fit_window_aspect_preserving_size(
     had_flag = hasattr(window, "_programmatic_move")
     prev_flag = getattr(window, "_programmatic_move", False)
     if had_flag:
-        setattr(window, "_programmatic_move", True)
+        window._programmatic_move = True
     try:
         window.resize(new_w, new_h)
         clamp_window_to_screen(window, screen)
     finally:
         if had_flag:
-            setattr(window, "_programmatic_move", prev_flag)
+            window._programmatic_move = prev_flag
     return True
 
 
@@ -1081,6 +1153,25 @@ def sync_titlebar_on_show(window: QWidget, *, mini_mode: bool = False) -> None:
 # ==========================================================================
 # Виджет содержимого шапки (используется и в compact, и внутри TitleOverlay)
 # ==========================================================================
+class _PipMiniButton(QToolButton):
+    """Кнопка возврата из PiP: в капсуле системной рамки рисует ту же векторную иконку, что и аудио мини-плеер."""
+
+    def paintEvent(self, event):
+        if not self.property("expandIcon"):
+            super().paintEvent(event)
+            return
+        from .widgets.common import paint_expand_player_icon
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        if self.isDown() or self.underMouse():
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 42 if self.isDown() else 22))
+            painter.drawRoundedRect(QRectF(self.rect()), 5, 5)
+        paint_expand_player_icon(painter, QRectF(self.rect()), QColor(theme.TEXT), QColor(theme.ACCENT_HI))
+        painter.end()
+
+
 class _PipCloseButton(QToolButton):
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -1088,7 +1179,7 @@ class _PipCloseButton(QToolButton):
         if self.isDown() or self.underMouse():
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor("#a3241d" if self.isDown() else "#c42b1c"))
-            painter.drawRoundedRect(QRectF(self.rect()), 7, 7)
+            painter.drawRoundedRect(QRectF(self.rect()), 5, 5)
         painter.setPen(QPen(QColor("#ffffff" if self.underMouse() else theme.TEXT),
                             1.4, Qt.SolidLine, Qt.RoundCap))
         painter.translate(self.width() / 2, self.height() / 2)
@@ -1107,6 +1198,7 @@ class TitleBarContent(QFrame):
         floating: bool = False,
         tooltips: bool = True,
         highlight_active: bool = False,
+        marquee_enabled: Callable[[], bool] | None = None,
         on_drag: Callable[[], None] | None = None,
         on_toggle_max: Callable[[], None] | None = None,
         on_pin: Callable[[], None] | None = None,
@@ -1123,6 +1215,7 @@ class TitleBarContent(QFrame):
         self._tooltips = tooltips
         self._highlight_active = highlight_active
         self._highlighted = False
+        self._marquee_enabled_cb = marquee_enabled
         self._on_drag = on_drag
         self._on_toggle_max = on_toggle_max
         self._on_pin = on_pin
@@ -1192,15 +1285,26 @@ class TitleBarContent(QFrame):
         self.close_btn = self._make_btn("win_close", "Close", 9.5, danger=True)
         self.close_btn.clicked.connect(target.close)
 
+        btn_lay = QHBoxLayout()
+        btn_lay.setContentsMargins(0, 0, 0, 0)
+        btn_lay.setSpacing(0)
         for b in (self.queue_btn, self.settings_btn, self.mini_btn, self.pin_btn, self.min_btn, self.max_btn, self.close_btn):
-            lay.addWidget(b)
+            btn_lay.addWidget(b)
+        lay.addLayout(btn_lay)
 
         self.sync_from_target()
         self.restyle()
 
     def _make_btn(self, icon_name: str, tip: str, size: float, *, checkable: bool = False, danger: bool = False) -> QToolButton:
-        b = _PipCloseButton() if danger and self._floating else QToolButton()
+        if danger and self._floating:
+            b: QToolButton = _PipCloseButton()
+        elif icon_name == "mini" and self._floating:
+            b = _PipMiniButton()
+        else:
+            b = QToolButton()
+        b.setObjectName("TitleBarBtn")
         b.setProperty("tbDanger", danger)
+        b.setProperty("tbAccent", checkable)
         f = theme.icon_font(size)
         if f is not None:
             b.setFont(f)
@@ -1222,7 +1326,8 @@ class TitleBarContent(QFrame):
         if self._floating:
             self.queue_btn.hide()
             self.settings_btn.hide()
-            self.mini_btn.setText(theme.icon("back"))
+            self.mini_btn.setProperty("expandIcon", True)
+            self.mini_btn.setText("")
             self.mini_btn.setCheckable(False)
             self.mini_btn.setToolTip("Return to player")
             self.mini_btn.setAccessibleName("Return to player")
@@ -1250,37 +1355,38 @@ class TitleBarContent(QFrame):
             self.move(max(0, pw - self.width() - 12), 12)
             self.raise_()
 
-    def restyle(self) -> None:
+    def _marquee_enabled(self) -> bool:
+        if self._marquee_enabled_cb is not None:
+            return bool(self._marquee_enabled_cb())
         from .settings import Settings
 
+        return bool(Settings().animations)
+
+    def restyle(self) -> None:
         color = "#ffffff" if self._highlighted else theme.SECONDARY
         self.title_lbl.set_color(color)
-        self.title_lbl.set_marquee_enabled(Settings().animations)
-        base_btn = (
-            "QToolButton { background: transparent; border: none; border-radius: 0; color: %s; }"
-            "QToolButton:hover { background: %s; color: %s; }"
-            "QToolButton:pressed { background: rgba(255, 255, 255, 42); }"
-        )
-        if self._floating or self._actions_only:
-            base_btn = base_btn.replace("border-radius: 0", "border-radius: 7px")
-        if self._actions_only:
-            color = theme.TEXT
-            base_btn += "QToolButton { padding: 0; min-width: 0; } QToolButton:disabled { color: rgba(255,255,255,75); }"
-        normal = base_btn % (color, "rgba(255, 255, 255, 22)", color if self._highlighted else theme.TEXT)
-        danger = base_btn % (color, "#c42b1c", "#ffffff")
-        for b in (self.queue_btn, self.settings_btn, self.min_btn, self.max_btn):
-            b.setStyleSheet(normal)
-        checked = f"color: {theme.ACCENT};"
-        if self._actions_only:
-            checked = f"background: {theme._rgba(theme.ACCENT, .22)}; color: {theme.ACCENT_HI};"
-        pin_style = (
-            normal
-            + f"QToolButton:checked {{ {checked} }}"
-            + f"QToolButton:checked:hover {{ background: rgba(255, 255, 255, 22); color: {theme.ACCENT_HI}; }}"
-        )
-        self.pin_btn.setStyleSheet(pin_style)
-        self.mini_btn.setStyleSheet(pin_style)
-        self.close_btn.setStyleSheet(danger)
+        self.title_lbl.set_marquee_enabled(self._marquee_enabled())
+        highlighted = bool(self._highlighted)
+        floating = bool(self._floating)
+        actions_only = bool(self._actions_only)
+        self.setProperty("highlighted", highlighted)
+        self.setProperty("floating", floating)
+        self.setProperty("actionsOnly", actions_only)
+        for b in (
+            self.queue_btn,
+            self.settings_btn,
+            self.pin_btn,
+            self.mini_btn,
+            self.min_btn,
+            self.max_btn,
+            self.close_btn,
+        ):
+            b.setProperty("tbHighlighted", highlighted)
+            b.setProperty("tbFloating", floating)
+            b.setProperty("tbActionsOnly", actions_only)
+            st = b.style()
+            st.unpolish(b)
+            st.polish(b)
         self.update()
 
     def _handle_toggle_max(self) -> None:
@@ -1300,10 +1406,8 @@ class TitleBarContent(QFrame):
         if not ic.isNull() and ic.cacheKey() != self._icon_key:
             self._icon_key = ic.cacheKey()
             self.icon_lbl.setPixmap(ic.pixmap(16, 16))
-        from .settings import Settings
-
         title = self._target.windowTitle() or APP_NAME
-        self.title_lbl.set_marquee_enabled(Settings().animations)
+        self.title_lbl.set_marquee_enabled(self._marquee_enabled())
         self.title_lbl.setText(title)
         is_max = self._target.isMaximized()
         self.max_btn.setText(theme.icon("win_restore" if is_max else "win_max"))
@@ -1350,8 +1454,10 @@ class TitleBarContent(QFrame):
             self._lay.setContentsMargins(9, 0, 4, 0)
         self._lay.setSpacing(2 if tight else (4 if compact else 6))
         self.mini_btn.setVisible(self._on_mini is not None)
-        self.mini_btn.setText(theme.icon("back" if pip else "mini"))
+        self.mini_btn.setProperty("expandIcon", pip)
+        self.mini_btn.setText("" if pip else theme.icon("mini"))
         self.mini_btn.setCheckable(not pip)
+        self.mini_btn.update()
         label = "Return to player" if pip else "Mini player"
         self.mini_btn.setAccessibleName(label)
         if self._tooltips:
@@ -1386,7 +1492,7 @@ class TitleBarContent(QFrame):
             p.setRenderHint(QPainter.Antialiasing)
             p.setBrush(QColor(18, 19, 24, 219))
             p.setPen(QColor(255, 255, 255, 41))
-            p.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 12, 12)
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 8, 8)
             p.end()
             return
         p.fillRect(self.rect(), bg)
@@ -1414,7 +1520,8 @@ class TitleOverlay(QWidget):
 
     def __init__(self, target: QWidget, *, tooltips: bool = True, on_pin: Callable[[], None] | None = None,
                  on_queue: Callable[[], None] | None = None, on_mini: Callable[[], None] | None = None,
-                 on_settings: Callable[[], None] | None = None, highlight_active: bool = False):
+                 on_settings: Callable[[], None] | None = None, highlight_active: bool = False,
+                 marquee_enabled: Callable[[], bool] | None = None):
         super().__init__(
             target,
             Qt.Tool | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus | Qt.NoDropShadowWindowHint,
@@ -1426,6 +1533,7 @@ class TitleOverlay(QWidget):
             target,
             floating=True,
             highlight_active=highlight_active,
+            marquee_enabled=marquee_enabled,
             tooltips=tooltips,
             on_drag=lambda: start_system_drag(target, source=self),
             on_pin=on_pin,
@@ -1460,6 +1568,7 @@ class WindowTitleController(QObject):
         mode: str = MODE_COMPACT,
         tooltips: bool = True,
         animations: Callable[[], bool] | None = None,
+        marquee_enabled: Callable[[], bool] | None = None,
         on_pin: Callable[[], None] | None = None,
         on_queue: Callable[[], None] | None = None,
         on_mini: Callable[[], None] | None = None,
@@ -1475,6 +1584,7 @@ class WindowTitleController(QObject):
         self.mode = mode if mode in VALID_MODES else MODE_COMPACT
         self._tooltips = tooltips
         self._animations = animations or (lambda: True)
+        self._marquee_enabled = marquee_enabled
         self._on_pin = on_pin
         self._on_queue = on_queue
         self._on_mini = on_mini
@@ -1495,6 +1605,7 @@ class WindowTitleController(QObject):
             floating=False,
             tooltips=tooltips,
             highlight_active=highlight_active,
+            marquee_enabled=marquee_enabled,
             on_pin=on_pin,
             on_queue=on_queue,
             on_mini=on_mini,
@@ -1509,6 +1620,7 @@ class WindowTitleController(QObject):
         self._overlay: TitleOverlay | None = None
         self._overlay_anim: QVariantAnimation | None = None
         self._overlay_offset = 0
+        self._overlay_layout_key: tuple | None = None
 
         self._poll_timer = QTimer(self, interval=70)
         self._poll_timer.timeout.connect(self._poll_cursor)
@@ -1735,7 +1847,8 @@ class WindowTitleController(QObject):
         if self._overlay is None:
             self._overlay = TitleOverlay(self.win, tooltips=self._tooltips, on_pin=self._on_pin,
                                          on_queue=self._on_queue, on_mini=self._on_mini,
-                                         on_settings=self._on_settings, highlight_active=self._highlight_active)
+                                         on_settings=self._on_settings, highlight_active=self._highlight_active,
+                                         marquee_enabled=self._marquee_enabled)
             if self._system_frame:
                 self._overlay.bar.use_actions()
             self._overlay.bar.sync_from_target()
@@ -1750,20 +1863,29 @@ class WindowTitleController(QObject):
             return
         ov = self._ensure_overlay()
         _, w = self._top_origin()
-        inset = 8 if getattr(self.win, "video_mini_active", False) else 0
-        ov.setMinimumSize(1, TITLEBAR_HEIGHT)
-        ov.setMaximumSize(16777215, TITLEBAR_HEIGHT)
+        pip = bool(getattr(self.win, "video_mini_active", False))
+        inset = 8 if pip else 0
         if self._system_frame:
             width = ov.bar.width()
             x = w - width - inset
         else:
-            ov.bar.setMinimumWidth(1)
-            ov.bar.setMaximumWidth(16777215)
             width = w - 2 * inset
             x = inset
-        _, resized = place_tool_overlay(
-            self.win, ov, x, inset if inset else self._overlay_offset, width, TITLEBAR_HEIGHT
-        )
+        y = inset if inset else self._overlay_offset
+        key = (w, width, x, y, self._system_frame, pip)
+        if self._overlay_layout_key == key and ov.isVisible():
+            _, resized = place_tool_overlay(self.win, ov, x, y, width, TITLEBAR_HEIGHT)
+            if resized:
+                ov.bar._adapt_floating_layout(ov.width())
+                flush_overlay_resize(ov)
+            return
+        self._overlay_layout_key = key
+        ov.setMinimumSize(1, TITLEBAR_HEIGHT)
+        ov.setMaximumSize(16777215, TITLEBAR_HEIGHT)
+        if not self._system_frame:
+            ov.bar.setMinimumWidth(1)
+            ov.bar.setMaximumWidth(16777215)
+        _, resized = place_tool_overlay(self.win, ov, x, y, width, TITLEBAR_HEIGHT)
         ov.bar._adapt_floating_layout(ov.width())
         if resized and ov.isVisible():
             flush_overlay_resize(ov)
@@ -1800,7 +1922,7 @@ class WindowTitleController(QObject):
         if self._trigger_wanted():
             self.show_overlay()
 
-    def show_overlay(self) -> None:
+    def show_overlay(self, *, auto_hide: bool = True) -> None:
         if self._suppressed or self.mode != MODE_PIP or self.win.isFullScreen():
             return
         ov = self._ensure_overlay()
@@ -1827,7 +1949,10 @@ class WindowTitleController(QObject):
             # После первого показа Tool-окна Qt на Windows может сдвинуть HWND — поправляем безусловно
             self._position_overlay()
             QTimer.singleShot(0, self._position_overlay)
-        self._hide_timer.start()
+        if auto_hide:
+            self._hide_timer.start()
+        else:
+            self._hide_timer.stop()
 
     def hide_overlay(self, *, animate: bool = True) -> None:
         if not self.overlay_shown():
@@ -1861,7 +1986,7 @@ class WindowTitleController(QObject):
         a.stop()
         a.setStartValue(float(ov.windowOpacity()))
         a.setEndValue(1.0 if show else 0.0)
-        a.setDuration(140 if show else 130)
+        a.setDuration(140 if show else 160)
         a.setEasingCurve(QEasingCurve.OutCubic)
         a.start()
 

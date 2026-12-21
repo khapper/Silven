@@ -338,7 +338,7 @@ class ReplayGain(QObject):
         self.cache = Path(QStandardPaths.writableLocation(QStandardPaths.CacheLocation)) / "r128-v2.sqlite"
         self._cache_path = None
         self._known = {}
-        self._load_cache()
+        self._resolved_keys: dict[str, str] = {}
         self._ramp = QTimer(self, interval=25)
         self._ramp.timeout.connect(self._step_gain)
         self._result.connect(self._received)
@@ -346,34 +346,50 @@ class ReplayGain(QObject):
     def _load_cache(self):
         if self._cache_path == self.cache:
             return
-        self._cache_path = self.cache
         self._known.clear()
-        if self.cache.is_file():
-            try:
-                url = self.cache.absolute().as_uri() + "?mode=ro"
-                with closing(sqlite3.connect(url, uri=True, timeout=0.5)) as db:
-                    self._known.update(
-                        (path, (size, mtime, gain)) for path, size, mtime, gain
-                        in db.execute("SELECT path, bytes, mtime, db FROM gain")
-                    )
-            except sqlite3.Error:
-                log.debug("Could not preload loudness cache", exc_info=True)
+        if not self.cache.is_file():
+            self._cache_path = self.cache
+            return
+        try:
+            url = self.cache.absolute().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(url, uri=True, timeout=0.5)) as db:
+                self._known.update(
+                    (path, (size, mtime, gain)) for path, size, mtime, gain
+                    in db.execute("SELECT path, bytes, mtime, db FROM gain")
+                )
+            self._cache_path = self.cache
+        except sqlite3.Error:
+            log.debug("Could not preload loudness cache", exc_info=True)
+
+    def _norm_key(self, path: Path) -> str:
+        raw = str(path)
+        hit = self._resolved_keys.get(raw)
+        if hit is not None:
+            return hit
+        resolved = _norm_resolved(path)
+        if len(self._resolved_keys) >= MAX_CACHE_ENTRIES:
+            self._resolved_keys.clear()
+        self._resolved_keys[raw] = resolved
+        return resolved
 
     def _update_initial_gain(self):
         # Небольшая выборка из всей очереди: старт не ждёт массовой проверки файлов.
-        candidates = [path for path in self.queue if _norm_resolved(path) in self._known]
+        candidates = [path for path in self.queue if self._norm_key(path) in self._known]
         if len(candidates) > 15:
             candidates = [candidates[i * (len(candidates) - 1) // 14] for i in range(15)]
         values = [gain for path in candidates if (gain := self._cached_gain(path)) is not None]
         self.initial_gain = min(0.0, median(values)) if len(values) >= 2 else 0.0
 
     def _cached_gain(self, path):
+        name = self._norm_key(path)
+        entry = self._known.get(name)
+        if entry is None:
+            return None
         try:
-            name, size, mtime = _file_key(path)
+            stat = path.stat()
         except OSError:
             return None
-        entry = self._known.get(name)
-        return entry[2] if entry is not None and entry[:2] == (size, mtime) else None
+        return entry[2] if entry[:2] == (stat.st_size, stat.st_mtime_ns) else None
 
     def discard_track(self):
         self.current = None

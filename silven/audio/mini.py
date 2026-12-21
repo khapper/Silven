@@ -142,6 +142,8 @@ class _MiniCoverThumb(QWidget):
     BORDER_HIT_PX = 5.0
 
     seek_fraction = Signal(float)
+    scrub_started = Signal()
+    scrub_finished = Signal()
     repeat_clicked = Signal()
 
     expand_requested = Signal()
@@ -150,7 +152,6 @@ class _MiniCoverThumb(QWidget):
         super().__init__(parent)
         self.expand_only = expand_only
         if expand_only:
-            self.setToolTip("Double-click to expand player")
             self.setCursor(Qt.PointingHandCursor)
         self.setFixedSize(size, size)
         self.setMouseTracking(True)
@@ -190,7 +191,7 @@ class _MiniCoverThumb(QWidget):
         if self._scrubbing:
             return
         frac = max(0.0, min(1.0, float(pos) / float(duration))) if duration > 0 else 0.0
-        if abs(frac - self._progress) >= 0.002 or (frac == 0.0 and self._progress != 0.0):
+        if abs(frac - self._progress) >= 0.01 or (frac == 0.0 and self._progress != 0.0):
             self._progress = frac
             self.update()
 
@@ -218,15 +219,14 @@ class _MiniCoverThumb(QWidget):
         self.seek_fraction.emit(frac)
 
     def mouseDoubleClickEvent(self, e):
-        if self.expand_only and e.button() == Qt.LeftButton:
-            e.accept()
-            self.expand_requested.emit()
-            return
         super().mouseDoubleClickEvent(e)
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
             if self.expand_only:
+                self._scrubbing = False
+                self._clicking_repeat = True
+                self._press_pos = e.position()
                 e.accept()
                 return
             box, radius = self._track_box()
@@ -237,6 +237,7 @@ class _MiniCoverThumb(QWidget):
                 self._press_pos = None
                 self._progress = frac
                 self.update()
+                self.scrub_started.emit()
                 self.seek_fraction.emit(frac)
             else:
                 self._scrubbing = False
@@ -260,6 +261,7 @@ class _MiniCoverThumb(QWidget):
         if self._scrubbing and e.button() == Qt.LeftButton:
             self._emit_seek_at(e.position())
             self._scrubbing = False
+            self.scrub_finished.emit()
             e.accept()
             return
         if self._clicking_repeat and e.button() == Qt.LeftButton:
@@ -313,18 +315,22 @@ class _MiniCoverThumb(QWidget):
             )
             paint_repeat_icon(p, pill.center().x(), pill.center().y() - 0.8, icon_col, self._repeat_hint)
 
-        # Постоянная видимая рамка-дорожка прямо на обложке, по которой едет прогресс-бар
-        p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QColor(0, 0, 0, 125), 3.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.drawRoundedRect(box, radius, radius)
-        p.setPen(QPen(QColor(255, 255, 255, 64), 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.drawRoundedRect(box, radius, radius)
-
-        if not self.expand_only and self._progress > 0.0:
-            prog_path = _rounded_perimeter_path(box, radius, self._progress)
-            pen = QPen(QColor(theme.ACCENT_HI), 2.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-            p.setPen(pen)
-            p.drawPath(prog_path)
+        if not self.expand_only:
+            # Постоянная видимая рамка-дорожка прямо на обложке, по которой едет прогресс-бар
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(0, 0, 0, 125), 3.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawRoundedRect(box, radius, radius)
+            p.setPen(QPen(QColor(255, 255, 255, 64), 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawRoundedRect(box, radius, radius)
+            if self._progress > 0.0:
+                prog_path = _rounded_perimeter_path(box, radius, self._progress)
+                pen = QPen(QColor(theme.ACCENT_HI), 2.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+                p.setPen(pen)
+                p.drawPath(prog_path)
+        else:
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
+            p.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
         p.end()
 
 
@@ -340,20 +346,14 @@ class _ExpandPlayerButton(QToolButton):
         self.setToolTip("Return to full player")
 
     def paintEvent(self, event):
+        from ..widgets.common import paint_expand_player_icon
+
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(255, 255, 255, 40 if self.isDown() else 26 if self.underMouse() else 12))
         p.drawRoundedRect(QRectF(self.rect()), 8, 8)
-        p.setBrush(Qt.NoBrush)
-        pen = QPen(QColor(theme.TEXT), 1.4)
-        pen.setCapStyle(Qt.RoundCap)
-        p.setPen(pen)
-        p.drawRoundedRect(QRectF(5.5, 6.5, 17, 15), 2, 2)
-        p.drawLine(QPointF(9, 10), QPointF(13, 10))
-        p.drawLine(QPointF(9, 10), QPointF(9, 14))
-        p.drawLine(QPointF(9, 10), QPointF(14, 15))
-        p.fillRect(QRectF(15, 15, 5, 4), QColor(theme.ACCENT_HI))
+        paint_expand_player_icon(p, QRectF(self.rect()), QColor(theme.TEXT), QColor(theme.ACCENT_HI))
         p.end()
 
 
@@ -370,6 +370,8 @@ class MiniPlayerBar(QWidget):
     next_clicked = Signal()
     repeat_clicked = Signal()
     seek_fraction_requested = Signal(float)
+    scrub_started = Signal()
+    scrub_finished = Signal()
     mute_clicked = Signal()
     volume_changed = Signal(int)
 
@@ -395,6 +397,8 @@ class MiniPlayerBar(QWidget):
 
         self.cover = _MiniCoverThumb(46 if single_row else 58, self, expand_only=single_row)
         self.cover.seek_fraction.connect(self.seek_fraction_requested)
+        self.cover.scrub_started.connect(self.scrub_started)
+        self.cover.scrub_finished.connect(self.scrub_finished)
         self.cover.repeat_clicked.connect(self.repeat_clicked)
 
         self.title_lbl = MarqueeLabel(
@@ -421,9 +425,9 @@ class MiniPlayerBar(QWidget):
         if pf is not None:
             self.play_btn.setFont(pf)
         self.play_btn.setText(theme.icon("play"))
+        self.play_btn.setObjectName("AudioPlayBtn")
         self.play_btn.setFixedSize(30, 30)
         self.play_btn.setFocusPolicy(Qt.NoFocus)
-        self.play_btn.setStyleSheet(theme.playback_button_style(30))
         self.play_btn.clicked.connect(self.play_clicked)
 
         self.next_btn = self._icon_btn("next_file", 11.5, 26)
@@ -438,11 +442,6 @@ class MiniPlayerBar(QWidget):
         self.separator = QFrame(self)
         self.separator.setObjectName("MiniSep")
         self.separator.setFixedSize(1, 52)
-        self.separator.setStyleSheet(
-            "background: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-            "stop:0 rgba(255,255,255,0), stop:0.22 rgba(255,255,255,38), "
-            "stop:0.78 rgba(255,255,255,38), stop:1 rgba(255,255,255,0)); border: none;"
-        )
 
         self.min_btn = self._chrome_btn("win_min", danger=False)
         self.min_btn.clicked.connect(self.minimize_clicked)
@@ -465,28 +464,38 @@ class MiniPlayerBar(QWidget):
         vol_row.addWidget(self.mute_btn, 0, Qt.AlignVCenter)
         vol_row.addWidget(self.vol, 0, Qt.AlignVCenter)
         if single_row:
-            self.cover.expand_requested.connect(self.restore_clicked)
             self.title_lbl.hide()
             self.min_btn.hide()
             self.close_btn.hide()
             self.separator.setFixedHeight(24)
             ctrl.setSpacing(6)
-            grid.setContentsMargins(8, 5, 8, 0)
-            grid.setHorizontalSpacing(6)
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setHorizontalSpacing(0)
             grid.setVerticalSpacing(0)
-            grid.addWidget(self.cover, 0, 0)
-            grid.addLayout(ctrl, 0, 1)
-            grid.setColumnStretch(1, 1)
-            grid.addWidget(self.separator, 0, 2)
-            grid.addLayout(vol_row, 0, 3)
-            grid.addWidget(self.restore_btn, 0, 4)
+            # Выравниваем видимые края на 10 px: у cover встроенный отступ 2 px,
+            # у progress pad=8 px (запас под ручку 7.5 px с тенью без обрезки).
+            top_row = QHBoxLayout()
+            top_row.setContentsMargins(8, 5, 10, 0)
+            top_row.setSpacing(6)
+            top_row.addWidget(self.cover)
+            top_row.addLayout(ctrl, 1)
+            top_row.addWidget(self.separator)
+            top_row.addLayout(vol_row)
+            top_row.addWidget(self.restore_btn)
+            grid.addLayout(top_row, 0, 0)
             self.progress = AppleSlider(track=3, fill=theme.ACCENT_HI, parent=self)
             self.progress.setAccessibleName("Playback position")
-            self.progress.setFixedHeight(14)
-            self.progress.pad = 2
+            self.progress.setFixedHeight(18)
+            self.progress.pad = 8
             self.progress.setRange(0, 10000)
+            self.progress.sliderPressed.connect(self.scrub_started)
+            self.progress.sliderReleased.connect(self.scrub_finished)
             self.progress.valueChanged.connect(lambda value: self.seek_fraction_requested.emit(value / 10000))
-            grid.addWidget(self.progress, 1, 0, 1, 5)
+            prog_row = QHBoxLayout()
+            prog_row.setContentsMargins(2, 0, 2, 2)
+            prog_row.setSpacing(0)
+            prog_row.addWidget(self.progress)
+            grid.addLayout(prog_row, 1, 0)
         else:
             grid.addWidget(self.cover, 0, 0, 2, 1, Qt.AlignCenter)
             grid.addWidget(self.title_lbl, 0, 2, Qt.AlignVCenter)
@@ -512,36 +521,27 @@ class MiniPlayerBar(QWidget):
     @staticmethod
     def _icon_btn(icon_name: str, size: float, fixed: int) -> QToolButton:
         b = QToolButton()
+        b.setObjectName("AudioMiniIconBtn")
+        b.setProperty("btnSize", str(fixed))
         f = theme.icon_font(size)
         if f is not None:
             b.setFont(f)
         b.setText(theme.icon(icon_name))
         b.setFixedSize(fixed, fixed)
         b.setFocusPolicy(Qt.NoFocus)
-        b.setStyleSheet(
-            f"QToolButton {{ background: transparent; border: none; border-radius: {fixed // 2}px; color: {theme.TEXT}; }}"
-            f"QToolButton:hover {{ background: rgba(255, 255, 255, 28); }}"
-            f"QToolButton:pressed {{ background: rgba(255, 255, 255, 45); }}"
-            f"QToolButton:disabled {{ color: {theme.TERTIARY}; }}"
-        )
         return b
 
     @staticmethod
     def _chrome_btn(icon_name: str, *, danger: bool) -> QToolButton:
         b = QToolButton()
+        b.setObjectName("AudioMiniChromeBtn")
+        b.setProperty("danger", bool(danger))
         f = theme.icon_font(8.5)
         if f is not None:
             b.setFont(f)
         b.setText(theme.icon(icon_name))
         b.setFixedSize(24, 22)
         b.setFocusPolicy(Qt.NoFocus)
-        hover_bg = "#c42b1c" if danger else "rgba(255, 255, 255, 26)"
-        hover_fg = "#ffffff" if danger else theme.TEXT
-        b.setStyleSheet(
-            f"QToolButton {{ background: transparent; border: none; border-radius: 5px; color: {theme.SECONDARY}; }}"
-            f"QToolButton:hover {{ background: {hover_bg}; color: {hover_fg}; }}"
-            f"QToolButton:pressed {{ background: rgba(255, 255, 255, 42); }}"
-        )
         return b
 
     def set_title(self, text: str):

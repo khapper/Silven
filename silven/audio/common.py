@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import QBuffer, QEasingCurve, QVariantAnimation, QIODevice, QMimeData, QPointF, QRectF, QSize, QStandardPaths, Qt
-from PySide6.QtGui import QColor, QImage, QImageReader, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QImage, QImageReader, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QFileDialog, QMessageBox, QToolButton, QWidget
 
 from .. import APP_NAME, theme
@@ -626,6 +626,7 @@ from ..marquee import (  # noqa: F401 — re-exported for audio submodules
     MARQUEE_INTERVAL_MS,
     MARQUEE_SPEED_PX_S,
     MarqueeLabel,
+    MarqueeTickHandle,
     draw_marquee_text,
 )
 
@@ -672,17 +673,48 @@ class QueueEdgeButton(QToolButton):
         p.setRenderHint(QPainter.Antialiasing)
         hover = self._hover.currentValue() or 0.0
         active = self.isChecked()
-        box = QRectF(self.rect()).adjusted(3 - 2 * hover, 2 - hover, -.5, -2 + hover)
-        tint = QColor(16, 17, 24, 145 + round(52 * hover) + 22 * self.isDown())
-        p.setBrush(tint)
-        p.setPen(QColor(255, 255, 255, 46 + round(36 * hover)))
-        p.drawRoundedRect(box, 10, 10)
-        p.translate(box.center())
-        pen = QPen(QColor(theme.ACCENT_HI if active else "#ffffff"), 1.7)
+        rect = QRectF(self.rect())
+        w, h = rect.width(), rect.height()
+        r = min(16.0, w, h / 2.0)
+
+        # Полоса во всю высоту правого края обложки со скруглением только справа (под CoverArtCard radius=16)
+        path = QPainterPath()
+        path.moveTo(0.0, 0.0)
+        path.lineTo(w - r, 0.0)
+        path.quadTo(w, 0.0, w, r)
+        path.lineTo(w, h - r)
+        path.quadTo(w, h, w - r, h)
+        path.lineTo(0.0, h)
+        path.closeSubpath()
+
+        base_a = 42 + round(78 * hover) + 28 * self.isDown()
+        grad = QLinearGradient(0.0, 0.0, w, 0.0)
+        grad.setColorAt(0.0, QColor(14, 15, 22, round(base_a * 0.28)))
+        grad.setColorAt(1.0, QColor(14, 15, 22, base_a))
+        p.setPen(Qt.NoPen)
+        p.setBrush(grad)
+        p.drawPath(path)
+
+        # Тонкий вертикальный разделитель слева, плавно исчезающий к углам
+        sep_grad = QLinearGradient(0.0, 0.0, 0.0, h)
+        sep_a = 22 + round(44 * hover)
+        sep_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
+        sep_grad.setColorAt(0.14, QColor(255, 255, 255, sep_a))
+        sep_grad.setColorAt(0.86, QColor(255, 255, 255, sep_a))
+        sep_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.setPen(QPen(sep_grad, 1.0))
+        p.drawLine(QPointF(0.5, 4.0), QPointF(0.5, h - 4.0))
+
+        # Шеврон по центру полосы с лёгким сдвигом на hover
+        shift = (1.2 if active else -1.2) * hover
+        p.translate(w * 0.5 + shift, h * 0.5)
+        col = QColor(theme.ACCENT_HI if active else "#ffffff")
+        pen = QPen(col, 1.7)
         pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
         p.setPen(pen)
-        p.setOpacity(.84 + .16 * hover)
-        dx = 2 if active else -2
-        p.drawLine(QPointF(dx, -4), QPointF(-dx, 0))
-        p.drawLine(QPointF(-dx, 0), QPointF(dx, 4))
+        p.setOpacity(0.58 + 0.42 * hover)
+        dx = 2.2 if active else -2.2
+        p.drawLine(QPointF(dx, -4.5), QPointF(-dx, 0.0))
+        p.drawLine(QPointF(-dx, 0.0), QPointF(dx, 4.5))
         p.end()

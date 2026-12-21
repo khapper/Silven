@@ -83,6 +83,7 @@ from .titlebar import (
     apply_on_top,
     fit_window_aspect_preserving_size,
     fit_window_to_content,
+    install_body_drag,
     setup_window_chrome,
     sync_titlebar_on_show,
 )
@@ -843,27 +844,6 @@ class PhotoView(QWidget):
         if self._annotation_actions is None:
             actions = self._annotation_actions = QFrame(self)
             actions.setObjectName("TextActions")
-            actions.setStyleSheet("""
-                #TextActions {
-                    background: rgba(24, 24, 30, 155);
-                    border-radius: 10px;
-                    border: 1px solid rgba(255, 255, 255, 0.14);
-                }
-                #TextActions QToolButton {
-                    background: transparent;
-                    border: none;
-                    border-radius: 6px;
-                }
-                #TextActions QToolButton:hover {
-                    background: rgba(255, 255, 255, 0.14);
-                }
-                #TextActions QToolButton#apply {
-                    background: rgba(104, 117, 237, 190);
-                }
-                #TextActions QToolButton#apply:hover {
-                    background: rgba(118, 130, 245, 225);
-                }
-            """)
             layout = QHBoxLayout(actions)
             layout.setContentsMargins(3, 2, 3, 2)
             layout.setSpacing(2)
@@ -1616,7 +1596,13 @@ class PhotoView(QWidget):
 
     def _can_drag_window(self) -> bool:
         win = self.window()
-        if win is None or win.isFullScreen() or getattr(win, "pure_mode", False):
+        if (win is None or win.isFullScreen() or win.isMaximized()
+                or getattr(win, "pure_mode", False)):
+            return False
+        active_win = QApplication.activeWindow()
+        if active_win is not None and active_win is not win:
+            return False
+        if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
             return False
         if self.cropping or self.editing or self._space_pan or self.image.isNull():
             return False
@@ -1863,7 +1849,7 @@ class PhotoView(QWidget):
             else:
                 self._finish_transform()
         elif self._win_drag_origin is not None:
-            if not (e.buttons() & Qt.LeftButton):
+            if not (e.buttons() & Qt.LeftButton) or not self._can_drag_window():
                 self._win_drag_origin = None
             elif (e.globalPosition().toPoint() - self._win_drag_origin).manhattanLength() >= QApplication.startDragDistance():
                 self._win_drag_origin = None
@@ -2852,6 +2838,7 @@ class _PhotoHome(QWidget):
         lay.addWidget(self.recent_box, 0, Qt.AlignHCenter)
         lay.addStretch(4)
         self.set_recent(Settings().recent_photos()[:4])
+        install_body_drag(self)
 
     def _sync_logo(self, size: int):
         pm = self._icon.pixmap(size, size)
@@ -2866,15 +2853,10 @@ class _PhotoHome(QWidget):
         self._rows = []
         for raw in paths[:4]:
             p = Path(raw)
-            b = QPushButton(p.name, objectName="RecentItem")
+            b = QPushButton(p.name, objectName="PhotoRecentItem")
             b.setCursor(Qt.PointingHandCursor)
             b.setFocusPolicy(Qt.NoFocus)
             b.setToolTip(raw)
-            b.setStyleSheet(
-                f"QPushButton {{ text-align: left; padding: 7px 12px; color: {theme.TEXT}; "
-                "background: transparent; border: none; border-radius: 7px; }}"
-                "QPushButton:hover { background: rgba(255, 255, 255, 20); }"
-            )
             b.clicked.connect(lambda _=False, path=raw: self.recent_clicked.emit(path))
             self.recent_lay.addWidget(b)
             self._rows.append(b)
@@ -2910,6 +2892,18 @@ class _PhotoHome(QWidget):
 
     def paintEvent(self, e):
         p = QPainter(self)
+        win = self.window()
+        win_cfg = getattr(win, "cfg", None)
+        win_glass = bool(getattr(win_cfg, "photo_glass", True)) and not getattr(win, "_system_frame", False)
+        win_tint_alpha = getattr(win_cfg, "photo_tint_alpha", None)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        if TRANSLUCENT and win_glass and getattr(win, "backdrop", False):
+            # Единая плотность «стекла» со стартовым хабом и видео-заставкой (1.0×).
+            p.fillRect(self.rect(), theme.tint_color(1.0, tint_alpha=win_tint_alpha))
+        else:
+            bg = QColor(14, 14, 18, 190) if (TRANSLUCENT and win_glass) else QColor(theme.PANEL).darker(135)
+            p.fillRect(self.rect(), bg)
+        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
         self._magic.paint(p, self.width(), self.height(), self.devicePixelRatioF(), QColor(theme.ACCENT).lighter(125))
         p.end()
 
@@ -3048,43 +3042,63 @@ class PhotoWindow(QWidget):
         accepted = dlg.exec()
         dlg.deleteLater()
         if accepted:
-            bindings = shortcuts.load(mode="photo")
-            windows = self.viewer.windows if self in self.viewer.windows else [self, *self.viewer.windows]
-            for window in windows:
-                window._photo_bindings = bindings
-                window._photo_shortcuts = window._build_photo_shortcuts()
-            if self.cfg.photo_glass:
-                apply_backdrop(self, enabled=TRANSLUCENT, on_applied=self.view.update)
-            else:
-                self.backdrop = False
-                apply_backdrop(self, enabled=False, on_applied=self.view.update)
-            for window in windows:
-                if window.view.path is not None:
-                    window.view.files = window.view._folder_photos(window.view.path, self.cfg.photo_sort)
-                    if window.view.path not in window.view.files:
-                        window.view.files.insert(min(window.view.index, len(window.view.files)), window.view.path)
-                    window.view.index = window.view.files.index(window.view.path)
-                    near = [window.view.files[i] for i in (window.view.index + 1, window.view.index - 1)
-                            if 0 <= i < len(window.view.files)]
-                    window.view._prefetch.want(near)
-                    if window is not self:
-                        window._refresh_navigation()
-            if getattr(self, "_titlebar", None) is not None:
-                self._titlebar.restyle()
-            if (
-                (self.cfg.photo_fit_window and not fit_was_enabled)
-                or (self.cfg.photo_lock_aspect and not lock_was_enabled)
-            ):
-                self._last_fit_key = None
-                self._refresh()
-            elif not self.cfg.photo_fit_window and not self.cfg.photo_lock_aspect:
-                self._last_fit_key = None
-            self._refresh_navigation()
-            self._sync_bar_autohide(initial=True)
-            if self._empty_home is not None:
-                self._empty_home._magic.sync()
-                self._empty_home.update()
-            self.view.update()
+            self.apply_settings_change(
+                fit_was_enabled=fit_was_enabled,
+                lock_was_enabled=lock_was_enabled,
+            )
+
+    def _on_backdrop_applied(self) -> None:
+        self.view.update()
+        if self._empty_home is not None:
+            self._empty_home.update()
+
+    def apply_settings_change(
+        self,
+        *,
+        fit_was_enabled: bool | None = None,
+        lock_was_enabled: bool | None = None,
+    ) -> None:
+        if fit_was_enabled is None:
+            fit_was_enabled = bool(self.cfg.photo_fit_window)
+        if lock_was_enabled is None:
+            lock_was_enabled = bool(self.cfg.photo_lock_aspect)
+        bindings = shortcuts.load(mode="photo")
+        windows = self.viewer.windows if self in self.viewer.windows else [self, *self.viewer.windows]
+        for window in windows:
+            window._photo_bindings = bindings
+            window._photo_shortcuts = window._build_photo_shortcuts()
+        if self.cfg.photo_glass:
+            apply_backdrop(self, enabled=TRANSLUCENT, on_applied=self._on_backdrop_applied)
+        else:
+            self.backdrop = False
+            apply_backdrop(self, enabled=False, on_applied=self._on_backdrop_applied)
+        for window in windows:
+            if window.view.path is not None:
+                window.view.files = window.view._folder_photos(window.view.path, self.cfg.photo_sort)
+                if window.view.path not in window.view.files:
+                    window.view.files.insert(min(window.view.index, len(window.view.files)), window.view.path)
+                window.view.index = window.view.files.index(window.view.path)
+                near = [window.view.files[i] for i in (window.view.index + 1, window.view.index - 1)
+                        if 0 <= i < len(window.view.files)]
+                window.view._prefetch.want(near)
+                if window is not self:
+                    window._refresh_navigation()
+        if getattr(self, "_titlebar", None) is not None:
+            self._titlebar.restyle()
+        if (
+            (self.cfg.photo_fit_window and not fit_was_enabled)
+            or (self.cfg.photo_lock_aspect and not lock_was_enabled)
+        ):
+            self._last_fit_key = None
+            self._refresh()
+        elif not self.cfg.photo_fit_window and not self.cfg.photo_lock_aspect:
+            self._last_fit_key = None
+        self._refresh_navigation()
+        self._sync_bar_autohide(initial=True)
+        if self._empty_home is not None:
+            self._empty_home._magic.sync()
+            self._empty_home.update()
+        self.view.update()
 
     def display_window(self) -> QWidget:
         return self._pure_win if self._pure_win is not None else self
@@ -3524,7 +3538,7 @@ class PhotoWindow(QWidget):
 
     def showEvent(self, e):
         super().showEvent(e)
-        apply_backdrop(self, enabled=TRANSLUCENT and self.cfg.photo_glass, on_applied=self.view.update)
+        apply_backdrop(self, enabled=TRANSLUCENT and self.cfg.photo_glass, on_applied=self._on_backdrop_applied)
         sync_titlebar_on_show(self)
         self._sync_bar_autohide(initial=True)
         from .updater import schedule_update_check
@@ -3832,20 +3846,14 @@ class PhotoWindow(QWidget):
     # --- меню по правому клику ------------------------------------------------------
     def _photo_menu(self, *, parent=None):
         from .widgets import RoundMenu
+        from .widgets.common import style_menu
 
         menu = RoundMenu(parent or self.display_window())
-        panel = theme._rgba(theme.PANEL, max(0.84, float(getattr(self.cfg, "photo_panel_alpha", theme.PANEL_ALPHA))))
-        accent = theme.ACCENT
-        hi = theme.ACCENT_HI
-        border = theme._rgba(accent, 0.55)
-        menu.setStyleSheet(
-            f"QMenu {{ background: {panel}; border: 1px solid {border}; border-radius: 10px; padding: 5px; }}"
-            f"QMenu::item:selected {{ background: {accent}; color: white; }}"
-            f"QMenu::item:checked {{ color: {hi}; }}"
-            "QMenu::item:checked:selected { color: white; }"
-            f"QMenu::separator {{ background: {border}; height: 1px; margin: 4px 8px; }}"
+        return style_menu(
+            menu,
+            accent=theme.ACCENT,
+            panel_alpha=max(0.84, float(getattr(self.cfg, "photo_panel_alpha", theme.PANEL_ALPHA))),
         )
-        return menu
 
     def _action_label(self, label: str, action_id: str) -> str:
         keys = self._photo_bindings.get(action_id, [])

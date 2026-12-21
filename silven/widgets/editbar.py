@@ -408,7 +408,7 @@ class EditBar(QWidget):
         self.undo_btn = btn("↶  Undo", "Undo the last change (Ctrl+Z)", self.undo, "HeaderLink")
         self.revert_btn = btn("Reset All", "Remove all edits (Delete)", self.revert_all, "HeaderDanger")
         header = QHBoxLayout()
-        header.setContentsMargins(2, 0, 2, 0)
+        header.setContentsMargins(4, 0, 2, 0)
         header.setSpacing(14)
         self.join_link = btn("Join", "Join several clips, files and photos into one "
                              "(Ctrl+Shift+J)", self.join_open, "HeaderLink")

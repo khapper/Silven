@@ -105,13 +105,16 @@ class PieceRow(QWidget):
             h.addWidget(self.secs)
         else:
             self.length = QLabel(objectName="RowLabel")
+            self.length.setObjectName("JoinLength")
             h.addWidget(self.length)
             ed = QPushButton("Edit")
+            ed.setCursor(Qt.PointingHandCursor)
             ed.setToolTip("Open this piece in the player with its edits; then press "
                           "“Update join piece” in the edit panel")
             ed.clicked.connect(lambda: self.edit.emit(piece.id))
             h.addWidget(ed)
         rm = QToolButton(text="✕", objectName="JoinRemove")
+        rm.setCursor(Qt.PointingHandCursor)
         rm.setToolTip("Remove from the join")
         rm.clicked.connect(lambda: self.remove.emit(piece.id))
         h.addWidget(rm)

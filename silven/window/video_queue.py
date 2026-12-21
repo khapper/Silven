@@ -201,24 +201,14 @@ class VideoQueueDialog(QDialog):
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(12)
 
-        card_css = (
-            f"QFrame#QueueCard {{ background: {theme.SURFACE}; "
-            f"border: 1px solid rgba(255, 255, 255, 20); border-radius: 12px; }}"
-        )
-        list_css = (
-            "QListWidget#QueueList { background: transparent; border: none; outline: none; padding: 0px; }"
-        )
-        self.setStyleSheet(f"{card_css}\n{list_css}")
-
         # --- Верхняя статус-плашка ---
         status_card = QFrame(objectName="QueueCard")
         status_row = QHBoxLayout(status_card)
         status_row.setContentsMargins(14, 10, 12, 10)
         status_row.setSpacing(10)
-        self._status_dot = QLabel()
+        self._status_dot = QLabel(objectName="QueueStatusDot")
         self._status_dot.setFixedSize(8, 8)
-        self._status_lbl = QLabel()
-        self._status_lbl.setStyleSheet(f"color: {theme.TEXT}; font-weight: 600;")
+        self._status_lbl = QLabel(objectName="QueueStatusLabel")
         self.leave_btn = QPushButton("Exit queue")
         set_prop(self.leave_btn, "danger", "true")
         self.leave_btn.clicked.connect(self._leave_queue)
@@ -240,17 +230,15 @@ class VideoQueueDialog(QDialog):
 
         left_hdr = QHBoxLayout()
         left_hdr.setContentsMargins(4, 0, 0, 0)
-        left_title = QLabel("Branches")
-        left_title.setStyleSheet(f"color: {theme.TEXT}; font-weight: 600; font-size: 13px;")
+        left_title = QLabel("Branches", objectName="QueueSectionTitle")
         self.new_branch_btn = QPushButton("+ New")
         self.new_branch_btn.clicked.connect(self._new_branch)
         left_hdr.addWidget(left_title, 1)
         left_hdr.addWidget(self.new_branch_btn)
         left.addLayout(left_hdr)
 
-        sep_l = QFrame()
+        sep_l = QFrame(objectName="QueueSep")
         sep_l.setFixedHeight(1)
-        sep_l.setStyleSheet("background: rgba(255, 255, 255, 16);")
         left.addWidget(sep_l)
 
         self.branch_list = QListWidget(objectName="QueueList")
@@ -281,8 +269,7 @@ class VideoQueueDialog(QDialog):
         right_hdr = QHBoxLayout()
         right_hdr.setContentsMargins(4, 0, 0, 0)
         right_hdr.setSpacing(8)
-        self._items_title = QLabel("Videos")
-        self._items_title.setStyleSheet(f"color: {theme.TEXT}; font-weight: 600; font-size: 13px;")
+        self._items_title = QLabel("Videos", objectName="QueueSectionTitle")
         self.add_current_btn = QPushButton("+ Add current")
         self.add_files_btn = QPushButton("Add videos…")
         self.add_current_btn.clicked.connect(self._add_current)
@@ -292,9 +279,8 @@ class VideoQueueDialog(QDialog):
         right_hdr.addWidget(self.add_files_btn)
         right.addLayout(right_hdr)
 
-        sep_r = QFrame()
+        sep_r = QFrame(objectName="QueueSep")
         sep_r.setFixedHeight(1)
-        sep_r.setStyleSheet("background: rgba(255, 255, 255, 16);")
         right.addWidget(sep_r)
 
         self.item_list = QListWidget(objectName="QueueList")
@@ -359,11 +345,11 @@ class VideoQueueDialog(QDialog):
         if active is not None:
             total = len(active["items"])
             pos = active["current_index"] + 1 if total else 0
-            self._status_dot.setStyleSheet(f"background: {theme.ACCENT}; border-radius: 4px;")
+            set_prop(self._status_dot, "active", "true")
             self._status_lbl.setText(f"Active branch: {active['name']}  ({pos} of {total})")
             self.leave_btn.setEnabled(True)
         else:
-            self._status_dot.setStyleSheet(f"background: {theme.TERTIARY}; border-radius: 4px;")
+            set_prop(self._status_dot, "active", "false")
             self._status_lbl.setText("Standalone playback  ·  no active branch")
             self.leave_btn.setEnabled(False)
 

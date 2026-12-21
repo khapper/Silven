@@ -86,7 +86,7 @@ def _decode_playlist_bytes(raw: bytes) -> str:
             return raw.decode("utf-16")
         except UnicodeDecodeError:
             pass
-    for enc in ("utf-8-sig", "utf-8", "cp1251", "latin-1"):
+    for enc in ("utf-8-sig", "utf-8", "cp1251", "cp1252", "latin-1"):
         try:
             return raw.decode(enc)
         except UnicodeDecodeError:
@@ -94,14 +94,7 @@ def _decode_playlist_bytes(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def read_m3u(path: str | Path, *, include_missing: bool = False) -> list[Path]:
-    """Прочитать локальные пути; для сохранённых подборок оставить отсутствующие файлы."""
-    pl = Path(path)
-    try:
-        text = _decode_playlist_bytes(pl.read_bytes())
-    except OSError:
-        return []
-    base = pl.parent
+def _parse_m3u_text(text: str, base: Path, *, include_missing: bool = False) -> list[Path]:
     out: list[Path] = []
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -143,6 +136,49 @@ def read_m3u(path: str | Path, *, include_missing: bool = False) -> list[Path]:
         if resolved.is_file() or (include_missing and not resolved.exists()):
             out.append(resolved)
     return out
+
+
+def _read_m3u_entries(raw: bytes, base: Path, *, include_missing: bool = False) -> list[Path]:
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return _parse_m3u_text(raw.decode("utf-16"), base, include_missing=include_missing)
+        except UnicodeDecodeError:
+            pass
+    try:
+        return _parse_m3u_text(raw.decode("utf-8-sig"), base, include_missing=include_missing)
+    except UnicodeDecodeError:
+        pass
+
+    # Для однобайтовых M3U без BOM выбираем кодировку по числу реально существующих файлов.
+    # При равенстве (например, все пути отсутствуют) побеждает cp1251 как приоритетная.
+    best_text: str | None = None
+    best_existing: list[Path] | None = None
+    best_count = -1
+    for enc in ("cp1251", "cp1252", "latin-1"):
+        try:
+            text = raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+        existing = _parse_m3u_text(text, base, include_missing=False)
+        if len(existing) > best_count:
+            best_text = text
+            best_existing = existing
+            best_count = len(existing)
+    if best_text is None:
+        return _parse_m3u_text(raw.decode("utf-8", errors="replace"), base, include_missing=include_missing)
+    if include_missing:
+        return _parse_m3u_text(best_text, base, include_missing=True)
+    return best_existing if best_existing is not None else []
+
+
+def read_m3u(path: str | Path, *, include_missing: bool = False) -> list[Path]:
+    """Прочитать локальные пути; для сохранённых подборок оставить отсутствующие файлы."""
+    pl = Path(path)
+    try:
+        raw = pl.read_bytes()
+    except OSError:
+        return []
+    return _read_m3u_entries(raw, pl.parent, include_missing=include_missing)
 
 
 def write_m3u(

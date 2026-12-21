@@ -212,17 +212,14 @@ class AudioTagDialog(QDialog):
         self._titlebar.compact_bar._on_toggle_max = lambda: None
 
         self.preview = QLabel()
+        self.preview.setObjectName("TagCoverPreview")
         self.preview.setFixedSize(176, 176)
         self.preview.setAlignment(Qt.AlignCenter)
-        self.preview.setStyleSheet(
-            f"background: {theme.ELEVATED}; border: 1px solid {theme.SEPARATOR};"
-            f" border-radius: 14px; color: {theme.SECONDARY};"
-        )
 
         self.cover_hint = QLabel("")
+        self.cover_hint.setObjectName("TagHint")
         self.cover_hint.setAlignment(Qt.AlignCenter)
         self.cover_hint.setWordWrap(True)
-        self.cover_hint.setStyleSheet(f"color: {theme.SECONDARY}; font-size: 11px;")
 
         btn_pick = QPushButton("Choose…")
         btn_pick.setFixedHeight(30)
@@ -252,13 +249,6 @@ class AudioTagDialog(QDialog):
 
         form_card = QFrame()
         form_card.setObjectName("TagFormCard")
-        form_card.setStyleSheet(
-            f"QFrame#TagFormCard {{"
-            f"  background: rgba(255, 255, 255, 0.03);"
-            f"  border: 1px solid {theme.SEPARATOR};"
-            f"  border-radius: 12px;"
-            f"}}"
-        )
         form = QFormLayout(form_card)
         form.setContentsMargins(16, 14, 16, 14)
         form.setHorizontalSpacing(14)
@@ -284,7 +274,7 @@ class AudioTagDialog(QDialog):
 
         def _row_label(text: str) -> QLabel:
             lbl = QLabel(text)
-            lbl.setStyleSheet(f"color: {theme.SECONDARY}; font-size: 12px; background: transparent;")
+            lbl.setObjectName("TagFieldLabel")
             return lbl
 
         year_track = QHBoxLayout()
@@ -312,7 +302,7 @@ class AudioTagDialog(QDialog):
             if can_cover else
             f".{path.suffix.lstrip('.').upper()} supports text tags only (no embedded cover)."
         )
-        note.setStyleSheet(f"color: {theme.SECONDARY}; font-size: 11px;")
+        note.setObjectName("TagHint")
 
         body = QHBoxLayout()
         body.setSpacing(16)
@@ -320,8 +310,8 @@ class AudioTagDialog(QDialog):
         body.addWidget(form_card, 1)
 
         divider = QFrame()
+        divider.setObjectName("TagDivider")
         divider.setFixedHeight(1)
-        divider.setStyleSheet(f"background: {theme.SEPARATOR}; border: none;")
 
         btn_cancel = QPushButton("Cancel")
         btn_cancel.setFixedHeight(32)

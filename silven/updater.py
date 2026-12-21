@@ -118,7 +118,6 @@ def show_update_toast(parent, info: ReleaseInfo):
         QWidget,
     )
 
-    from . import theme
     from .paths import ASSETS_DIR
 
     class _UpdateToast(QWidget):
@@ -133,11 +132,6 @@ def show_update_toast(parent, info: ReleaseInfo):
 
             card = QFrame(self)
             card.setObjectName("UpdateToastCard")
-            bg = theme._rgba(theme.PANEL, 0.94)
-            card.setStyleSheet(
-                f"QFrame#UpdateToastCard {{ background: {bg}; "
-                f"border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 14px; }}"
-            )
 
             outer = QVBoxLayout(self)
             outer.setContentsMargins(0, 0, 0, 0)
@@ -157,24 +151,20 @@ def show_update_toast(parent, info: ReleaseInfo):
             hdr.addWidget(ico_lbl, 0, Qt.AlignVCenter)
 
             title = QLabel(f"{APP_NAME} v{rel.version} is available", card)
-            title.setStyleSheet(f"color: {theme.TEXT}; font-size: 13px; font-weight: 600; background: transparent;")
+            title.setObjectName("UpdateToastTitle")
             hdr.addWidget(title, 1, Qt.AlignVCenter)
 
             close_btn = QToolButton(card)
+            close_btn.setObjectName("UpdateToastClose")
             close_btn.setText("✕")
             close_btn.setCursor(Qt.PointingHandCursor)
             close_btn.setFocusPolicy(Qt.NoFocus)
-            close_btn.setStyleSheet(
-                f"QToolButton {{ color: {theme.SECONDARY}; background: transparent; border: none; "
-                "padding: 2px 4px; font-size: 11px; }}"
-                f"QToolButton:hover {{ color: {theme.TEXT}; }}"
-            )
             close_btn.clicked.connect(self.close)
             hdr.addWidget(close_btn, 0, Qt.AlignVCenter)
             lay.addLayout(hdr)
 
             sub = QLabel(f"Current version: v{__version__}", card)
-            sub.setStyleSheet(f"color: {theme.SECONDARY}; font-size: 11.5px; background: transparent;")
+            sub.setObjectName("UpdateToastSub")
             lay.addWidget(sub)
 
             btns = QHBoxLayout()

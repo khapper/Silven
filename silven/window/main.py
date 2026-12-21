@@ -290,6 +290,7 @@ class MainWindow(QMainWindow):
             vol = 80
         self.player.set("volume", vol)
         self.bar.set_volume(vol, bool(self.player.get("mute", False)))
+        self._apply_audio_output(reload=False, notify=False)
         geometry = self.settings.value("geometry")
         restored = geometry is not None and self.restoreGeometry(geometry)
         saved_scr = QApplication.screenAt(self.frameGeometry().center()) if restored else None
@@ -377,7 +378,7 @@ class MainWindow(QMainWindow):
                 )
             if mini and msg.message == 0x02E0:  # WM_DPICHANGED — пересчёт лимитов экрана и оверлеев
                 self._mini_screen_change()
-            if (mini or self.fullscreen._window_hud) and msg.message in (0x0003, 0x0047):  # WM_MOVE / WM_WINDOWPOSCHANGED
+            if (mini or self.fullscreen._window_hud) and msg.message == 0x0047:  # WM_WINDOWPOSCHANGED (покрывает move и resize без дубля WM_MOVE)
                 move_sync = True
             if msg.message == 0x0232:  # WM_EXITSIZEMOVE
                 self._sizemove_active = False
@@ -714,12 +715,14 @@ class MainWindow(QMainWindow):
             self.setMinimumSize(min_w, min_h)
             self.setMaximumSize(max_w, max_h)
             self.setGeometry(target)
-            self.fullscreen._sync_click_overlay()
-            self.fullscreen.sync_mini_overlays()
         finally:
             self.setUpdatesEnabled(True)
             if suppress_dwm:
                 set_dwm_transitions_disabled(self, False)
+        # Синхронизируем слой кликов и HUD уже после setUpdatesEnabled(True),
+        # иначе _sync_click_overlay() выходит досрочно и ClickOverlay остаётся старого размера.
+        self.fullscreen._sync_click_overlay()
+        self.fullscreen.sync_mini_overlays()
 
     def _mini_screen_key(self):
         import hashlib
@@ -1151,6 +1154,8 @@ class MainWindow(QMainWindow):
 
     def _on_pause_changed(self, value):
         self._paused = bool(value)
+        if not self._paused and time.monotonic() < getattr(self.playback, "_frame_step_until", 0.0):
+            return
         self.bar.set_paused(self._paused or self.idle)
         self._sync_taskbar_state()
 
@@ -1700,45 +1705,56 @@ class MainWindow(QMainWindow):
         accepted = dlg.exec()
         dlg.deleteLater()
         if accepted:
-            self.audio_mixer.apply_sound()
-            if self.editing.existing_panel is not None:
-                self.editing.existing_panel.set_slow_speed(self.cfg.slow_speed)
-            self._reload_bindings()
-            self.player.osd_enabled = self.cfg.show_osd
-            self.player.set_screenshots(self.cfg.screenshots_path(), self.cfg.screenshot_format)
-            self.placeholder.set_background(self.cfg.background_path())
-            self.placeholder.sync_animations()
-            if self.cfg.video_fit_window and not fit_was_enabled and not self.idle and self.video_params:
-                dims = self._oriented_dims(self.video_params)
-                if dims is not None:
-                    self._fit_to_video(*dims)
-            elif self.cfg.video_lock_aspect and not lock_was_enabled and not self.idle and not self.video_mini_active:
-                self._sync_locked_aspect()
-            if getattr(self, "_titlebar", None) is not None:
-                self._titlebar.set_mode("pip" if self.video_mini_active else "compact")
-                self._titlebar.restyle()
-                QTimer.singleShot(0, self._fit_min_height)
-            self.fullscreen.sync_autohide_mode()
-            if self.cfg.video_lock_aspect and not self.idle and not self.video_mini_active:
-                QTimer.singleShot(0, self._sync_locked_aspect)
+            self.apply_settings_change(
+                fit_was_enabled=fit_was_enabled,
+                lock_was_enabled=lock_was_enabled,
+            )
+
+    def apply_settings_change(
+        self,
+        *,
+        fit_was_enabled: bool | None = None,
+        lock_was_enabled: bool | None = None,
+    ) -> None:
+        if fit_was_enabled is None:
+            fit_was_enabled = bool(self.cfg.video_fit_window)
+        if lock_was_enabled is None:
+            lock_was_enabled = bool(self.cfg.video_lock_aspect)
+        self.audio_mixer.apply_sound()
+        self._apply_audio_output(reload=True, notify=True)
+        if self.editing.existing_panel is not None:
+            self.editing.existing_panel.set_slow_speed(self.cfg.slow_speed)
+        self._reload_bindings()
+        self.player.osd_enabled = self.cfg.show_osd
+        self.player.set_screenshots(self.cfg.screenshots_path(), self.cfg.screenshot_format)
+        self.placeholder.set_background(self.cfg.background_path())
+        self.placeholder.sync_animations()
+        if self.cfg.video_fit_window and not fit_was_enabled and not self.idle and self.video_params:
+            dims = self._oriented_dims(self.video_params)
+            if dims is not None:
+                self._fit_to_video(*dims)
+        elif self.cfg.video_lock_aspect and not lock_was_enabled and not self.idle and not self.video_mini_active:
+            self._sync_locked_aspect()
+        if getattr(self, "_titlebar", None) is not None:
+            self._titlebar.set_mode("pip" if self.video_mini_active else "compact")
+            self._titlebar.restyle()
+            QTimer.singleShot(0, self._fit_min_height)
+        self.fullscreen.sync_autohide_mode()
+        if self.cfg.video_lock_aspect and not self.idle and not self.video_mini_active:
+            QTimer.singleShot(0, self._sync_locked_aspect)
 
     def _video_menu_qss(self) -> str:
-        panel = theme._rgba(
-            theme.PANEL,
-            max(0.84, float(getattr(self.cfg, "panel_alpha", theme.PANEL_ALPHA))),
-        )
-        border = theme._rgba(theme.ACCENT, 0.55)
-        return (
-            f"QMenu {{ background: {panel}; border: 1px solid {border}; border-radius: 10px; padding: 5px; }}"
-            f"QMenu::item:selected {{ background: {theme.ACCENT}; color: white; }}"
-            f"QMenu::item:checked {{ color: {theme.ACCENT_HI}; }}"
-            "QMenu::item:checked:selected { color: white; }"
-            f"QMenu::separator {{ background: {border}; height: 1px; margin: 4px 8px; }}"
+        from ..widgets.common import menu_qss
+
+        return menu_qss(
+            theme.ACCENT,
+            panel_alpha=getattr(self.cfg, "panel_alpha", theme.PANEL_ALPHA),
         )
 
     def _style_video_menu(self, menu: RoundMenu, qss: str | None = None) -> RoundMenu:
-        menu.setStyleSheet(qss if qss is not None else self._video_menu_qss())
-        return menu
+        from ..widgets.common import style_menu
+
+        return style_menu(menu, qss=qss if qss is not None else self._video_menu_qss())
 
     def _video_menu(self, title: str = "", *, parent=None, qss: str | None = None) -> RoundMenu:
         menu = RoundMenu(title, parent or self) if title else RoundMenu(parent or self)
@@ -1747,6 +1763,27 @@ class MainWindow(QMainWindow):
     def _action_label(self, label: str, action_id: str) -> str:
         keys = self.shortcut_map.get(action_id, [])
         return f"{label}\t{shortcuts.display(keys[0])}" if keys else label
+
+    def _apply_audio_output(self, *, reload: bool = True, notify: bool = False) -> None:
+        from ..sound import apply_audio_output
+
+        connected, _ = apply_audio_output(
+            self.player, self.cfg.video_audio_device, self.cfg.video_audio_exclusive, reload=reload,
+        )
+        if notify and not connected:
+            self.osd("Saved audio device disconnected — using System Default")
+
+    def set_video_audio_device(self, device_id: str) -> None:
+        from ..sound import AUTO_AUDIO_DEVICE
+
+        dev = str(device_id or AUTO_AUDIO_DEVICE)
+        self.cfg.set("video_audio_device", dev)
+        self._apply_audio_output(reload=True, notify=True)
+
+    def set_video_audio_exclusive(self, enabled: bool) -> None:
+        self.cfg.set("video_audio_exclusive", bool(enabled))
+        self._apply_audio_output(reload=True, notify=True)
+        self.osd(f"WASAPI Exclusive: {'On' if enabled else 'Off'}")
 
     def show_context_menu(self):
         qss = self._video_menu_qss()
@@ -1771,6 +1808,18 @@ class MainWindow(QMainWindow):
         act.setEnabled(playing)
         m.addMenu(self._style_video_menu(self.subtitles_menu(m), qss))
         m.addMenu(self._style_video_menu(self.audio_menu(m), qss))
+        out_menu = self._video_menu("Audio Output", parent=m, qss=qss)
+        from ..sound import populate_audio_output_menu
+
+        populate_audio_output_menu(
+            out_menu,
+            self.player,
+            device_id=self.cfg.video_audio_device,
+            exclusive=self.cfg.video_audio_exclusive,
+            on_select_device=self.set_video_audio_device,
+            on_toggle_exclusive=self.set_video_audio_exclusive,
+        )
+        m.addMenu(out_menu)
         speed_menu = self._video_menu(f"Playback Speed ({fmt_percent(self.base_speed)})", parent=m, qss=qss)
         for s in reversed(SPEEDS):
             a = speed_menu.addAction(fmt_percent(s), lambda s=s: self.set_speed(s))

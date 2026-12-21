@@ -36,11 +36,13 @@ from .export.model import (
     SHARPEN,
     STAB_LOG,
     Job,
+    Piece,
     Segment,
     audio_outputs,
     base_dims,
     copy_blocker,
     output_duration,
+    slice_timeline,
     target_plan,
     timeline,
 )
@@ -93,6 +95,8 @@ class JoinPiece:
     trans: str = ""             # переход с обеих сторон куска ("cut" — встык)
     trans_dur: float = 0.0
     fill: str = ""              # поля при другой форме кадра: blur / black
+    # Предрассчитанный таймлайн (при разрезании куска с ramp под вставку): [[a, b, keep, s0, s1], ...]
+    timeline_override: list | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "JoinPiece":
@@ -101,6 +105,9 @@ class JoinPiece:
         for list_key in ("slows", "cuts", "audio_volumes", "voice_clean", "audio_meta"):
             if list_key in clean and not isinstance(clean[list_key], list):
                 clean.pop(list_key)
+        if "timeline_override" in clean and clean["timeline_override"] is not None:
+            if not isinstance(clean["timeline_override"], list):
+                clean["timeline_override"] = None
         if "size" in clean and not (isinstance(clean["size"], (list, tuple)) and len(clean["size"]) == 2):
             clean.pop("size")
         if "crop" in clean and clean["crop"] is not None and not (isinstance(clean["crop"], (list, tuple)) and len(clean["crop"]) == 4):
@@ -109,6 +116,11 @@ class JoinPiece:
 
     def job(self, **kw) -> Job:
         """Кусок как обычная задача экспорта (для расчёта длины и цепочек ffmpeg)."""
+        tl_pieces = (
+            [Piece(float(a), float(b), bool(keep), float(s0), float(s1))
+             for a, b, keep, s0, s1 in self.timeline_override]
+            if self.timeline_override is not None else None
+        )
         args = dict(src=self.path, dst="", start=self.start, end=self.end,
                     slows=[Segment(a, b, sp) for a, b, sp in self.slows],
                     cuts=[tuple(c) for c in self.cuts], ramp=self.ramp, slow_audio=self.slow_audio,
@@ -117,7 +129,8 @@ class JoinPiece:
                     voice_clean=list(self.voice_clean),
                     audio_meta=[tuple(m) for m in self.audio_meta], fps=self.fps,
                     crop=tuple(self.crop) if self.crop else None, rotate=self.rotate,
-                    hflip=self.hflip, src_size=tuple(self.size))
+                    hflip=self.hflip, src_size=tuple(self.size),
+                    timeline_pieces=tl_pieces)
         args.update(kw)
         return Job(**args)
 
@@ -135,7 +148,8 @@ class JoinPiece:
     def is_whole(self) -> bool:
         """Целый файл без правок — такие можно склеить без перекодирования."""
         return (self.kind == "video" and self.start <= 1e-3 and self.end >= self.duration - 0.05
-                and not self.cuts and not self.slows and not self.crop and not self.rotate
+                and not self.cuts and not self.slows and not self.timeline_override
+                and not self.crop and not self.rotate
                 and not self.hflip and not any(self.voice_clean)
                 and (self.audio_count <= 1 or self.audio_mode == "all"))
 
@@ -166,6 +180,10 @@ def same_tracks(pieces: list[JoinPiece]) -> int:
     return counts.pop() if len(counts) == 1 and next(iter(counts)) > 1 else 0
 
 
+def _encode_timeline(pieces: list[Piece]) -> list:
+    return [[p.a, p.b, p.keep, p.s0, p.s1] for p in pieces]
+
+
 def clips_within(piece: JoinPiece, a: float, b: float) -> JoinPiece:
     """Кусок, обрезанный до отрезка [a, b]: вырезанные части уходят только внутрь него.
 
@@ -179,7 +197,12 @@ def clips_within(piece: JoinPiece, a: float, b: float) -> JoinPiece:
         x, y = max(x, a), min(y, b)
         if y - x > 1e-3:
             cuts.append([x, y])
-    return replace(piece, start=a, end=b, cuts=cuts)
+    tl = None
+    if piece.timeline_override is not None:
+        full = [Piece(float(pa), float(pb), bool(k), float(s0), float(s1))
+                for pa, pb, k, s0, s1 in piece.timeline_override]
+        tl = _encode_timeline(slice_timeline(full, piece.start, a, b))
+    return replace(piece, start=a, end=b, cuts=cuts, timeline_override=tl)
 
 
 MIN_SPLIT_PART = 1.0  # сек результата: половинка короче — не режем (обрезок не нужен)
@@ -187,15 +210,22 @@ MIN_SPLIT_PART = 1.0  # сек результата: половинка коро
 
 def split_piece(piece: JoinPiece, t: float) -> tuple[JoinPiece, JoinPiece] | None:
     """Кусок → два в точке t (секунды исходника), чтобы вклеить между ними другой.
-    Вырезки и участки скорости остаются на своих местах (каждая половинка видит свою
-    часть). None — точка вне куска или так близко к краю (или к вырезке), что одна
-    из половинок короче MIN_SPLIT_PART."""
+    Таймлайн с участками скорости и ramp рассчитывается один раз на исходном куске
+    и режется в точке t с сохранением точной скорости на границе. None — точка вне
+    куска или так близко к краю (или к вырезке), что одна из половинок короче MIN_SPLIT_PART."""
     if piece.kind != "video" or not (piece.start < t < piece.end):
         return None
-    first = clips_within(piece, piece.start, t)
-    second = clips_within(piece, t, piece.end)
-    first = replace(first, slows=[list(s) for s in piece.slows])
-    second = replace(second, id=uuid.uuid4().hex[:10], slows=[list(s) for s in piece.slows])
+    preserve_tl = bool(piece.slows) or piece.timeline_override is not None
+    first_tl = second_tl = None
+    if preserve_tl:
+        full_tl = timeline(piece.job())
+        first_tl = _encode_timeline(slice_timeline(full_tl, piece.start, piece.start, t))
+        second_tl = _encode_timeline(slice_timeline(full_tl, piece.start, t, piece.end))
+    first = clips_within(replace(piece, timeline_override=None), piece.start, t)
+    second = clips_within(replace(piece, timeline_override=None), t, piece.end)
+    first = replace(first, slows=[list(s) for s in piece.slows], timeline_override=first_tl)
+    second = replace(second, id=uuid.uuid4().hex[:10], slows=[list(s) for s in piece.slows],
+                     timeline_override=second_tl)
     if min(first.out_duration(), second.out_duration()) < MIN_SPLIT_PART:
         return None
     return first, second
@@ -329,6 +359,17 @@ def _valid_saved_piece(piece: JoinPiece) -> bool:
             return False
     if any(speed <= 0 for _, _, speed in piece.slows):
         return False
+    if piece.timeline_override is not None:
+        if not isinstance(piece.timeline_override, list):
+            return False
+        for row in piece.timeline_override:
+            if not isinstance(row, (tuple, list)) or len(row) != 5:
+                return False
+            a, b, keep, s0, s1 = row
+            if not isinstance(keep, bool) or not all(_finite_number(v) for v in (a, b, s0, s1)):
+                return False
+            if b <= a or s0 <= 0 or s1 <= 0:
+                return False
     return (piece.slow_audio in ("stretch", "mute", "normal")
             and piece.audio_mode in ("one", "mix", "all")
             and piece.fill in ("", "blur", "black")

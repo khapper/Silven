@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -234,6 +235,14 @@ def _split_id3_nul(encoding: int, data: bytes) -> tuple[bytes, bytes]:
     return (data[:idx], data[idx + 1:]) if idx != -1 else (data, b"")
 
 
+def _synchsafe_int(raw: bytes) -> int:
+    return ((raw[0] & 0x7F) << 21) | ((raw[1] & 0x7F) << 14) | ((raw[2] & 0x7F) << 7) | (raw[3] & 0x7F)
+
+
+def _id3_deunsync(data: bytes) -> bytes:
+    return data.replace(b"\xff\x00", b"\xff")
+
+
 def _read_mp3(path: Path, *, include_cover: bool = True) -> AudioTags:
     tags = AudioTags()
     with path.open("rb") as f:
@@ -241,13 +250,24 @@ def _read_mp3(path: Path, *, include_cover: bool = True) -> AudioTags:
         if len(hdr) < 10 or hdr[:3] != b"ID3":
             return tags
         ver = hdr[3]
-        raw_sz = hdr[6:10]
-        tag_size = ((raw_sz[0] & 0x7F) << 21) | ((raw_sz[1] & 0x7F) << 14) | ((raw_sz[2] & 0x7F) << 7) | (raw_sz[3] & 0x7F)
+        hdr_flags = hdr[5]
+        tag_unsync = bool(hdr_flags & 0x80)
+        tag_size = _synchsafe_int(hdr[6:10])
         body = f.read(min(tag_size, 32 * 1024 * 1024))
+    # В ID3v2.2/2.3 флаг 0x80 применяется ко всему телу тега до разбора фреймов;
+    # в ID3v2.4 — на уровне отдельных фреймов (размеры в заголовках уже с учётом unsync).
+    if tag_unsync and ver != 4:
+        body = _id3_deunsync(body)
     pos = 0
-    if hdr[5] & 0x40 and len(body) >= 4:  # extended header
-        ext_sz = int.from_bytes(body[:4], "big")
-        pos = ext_sz if ver == 4 else ext_sz + 4
+    if hdr_flags & 0x40 and len(body) >= 4:  # extended header
+        if ver == 4:
+            ext_sz = _synchsafe_int(body[:4])
+            pos = ext_sz
+        else:
+            ext_sz = int.from_bytes(body[:4], "big")
+            pos = ext_sz + 4
+        if pos < 0 or pos > len(body):
+            return tags
     text_map = {
         "TIT2": "title", "TT2": "title",
         "TPE1": "artist", "TP1": "artist",
@@ -258,6 +278,7 @@ def _read_mp3(path: Path, *, include_cover: bool = True) -> AudioTags:
         "TCON": "genre", "TCO": "genre",
     }
     while pos < len(body):
+        flags2 = 0
         if ver == 2:
             if pos + 6 > len(body):
                 break
@@ -269,15 +290,58 @@ def _read_mp3(path: Path, *, include_cover: bool = True) -> AudioTags:
                 break
             fid = body[pos:pos + 4].decode("latin-1", errors="ignore")
             raw_fsz = body[pos + 4:pos + 8]
-            if ver == 4:
-                fsz = ((raw_fsz[0] & 0x7F) << 21) | ((raw_fsz[1] & 0x7F) << 14) | ((raw_fsz[2] & 0x7F) << 7) | (raw_fsz[3] & 0x7F)
-            else:
-                fsz = int.from_bytes(raw_fsz, "big")
+            fsz = _synchsafe_int(raw_fsz) if ver == 4 else int.from_bytes(raw_fsz, "big")
+            flags2 = body[pos + 9]
             fhdr = 10
         if not fid.strip("\x00") or fsz <= 0 or pos + fhdr + fsz > len(body):
             break
         payload = body[pos + fhdr:pos + fhdr + fsz]
         pos += fhdr + fsz
+
+        if ver == 3 and flags2:
+            compressed = bool(flags2 & 0x80)
+            encrypted = bool(flags2 & 0x40)
+            grouped = bool(flags2 & 0x20)
+            if compressed:
+                if len(payload) < 4:
+                    continue
+                payload = payload[4:]
+            if encrypted:
+                continue
+            if grouped:
+                if len(payload) < 1:
+                    continue
+                payload = payload[1:]
+            if compressed:
+                try:
+                    payload = zlib.decompress(payload)
+                except zlib.error:
+                    continue
+        elif ver == 4:
+            frame_unsync = bool(flags2 & 0x02)
+            if tag_unsync or frame_unsync:
+                payload = _id3_deunsync(payload)
+            if flags2:
+                grouped = bool(flags2 & 0x40)
+                compressed = bool(flags2 & 0x08)
+                encrypted = bool(flags2 & 0x04)
+                has_dli = bool(flags2 & 0x01)
+                if grouped:
+                    if len(payload) < 1:
+                        continue
+                    payload = payload[1:]
+                if encrypted:
+                    continue
+                if has_dli:
+                    if len(payload) < 4:
+                        continue
+                    payload = payload[4:]
+                if compressed:
+                    try:
+                        payload = zlib.decompress(payload)
+                    except zlib.error:
+                        continue
+
         if fid in text_map and payload:
             val = _decode_id3_text(payload[0], payload[1:]).strip()
             field = text_map[fid]
@@ -410,47 +474,108 @@ def _read_flac(path: Path, *, include_cover: bool = True) -> AudioTags:
     return tags
 
 
+def _parse_ogg_comment_block(block: bytes) -> tuple[bytes, list[str]]:
+    raw: list[str] = []
+    if len(block) >= 8:
+        vlen = struct.unpack_from("<I", block, 0)[0]
+        cpos = 4 + vlen
+        if cpos + 4 <= len(block):
+            count = struct.unpack_from("<I", block, cpos)[0]
+            cpos += 4
+            for _ in range(min(count, 4096)):
+                if cpos + 4 > len(block):
+                    break
+                clen = struct.unpack_from("<I", block, cpos)[0]
+                cpos += 4
+                if cpos + clen > len(block):
+                    break
+                raw.append(block[cpos:cpos + clen].decode("utf-8", errors="replace"))
+                cpos += clen
+    return block, raw
+
+
 def _extract_ogg_comments_raw(path: Path, *, max_bytes: int) -> tuple[bytes, list[str]]:
-    """Считать Ogg-пакеты заголовков и вернуть (буфер_после_сигнатуры, сырые_комментарии)."""
-    packets = bytearray()
+    """Собрать Ogg-пакеты по серийному номеру и таблице сегментов; вернуть (блок_тегов, строки)."""
     with path.open("rb") as f:
         head = f.read(max_bytes)
+
+    cur_packet: dict[int, bytearray] = {}
+    stream_kind: dict[int, str] = {}
+    audio_serial: int | None = None
+    fallback_comment: bytes | None = None
+
     pos = 0
-    while pos + 27 <= len(head):
+    total = len(head)
+    while pos + 27 <= total:
         if head[pos:pos + 4] != b"OggS":
             break
+        header_type = head[pos + 5]
+        serial = struct.unpack_from("<I", head, pos + 14)[0]
         nsegs = head[pos + 26]
-        if pos + 27 + nsegs > len(head):
-            break
-        seg_table = head[pos + 27:pos + 27 + nsegs]
-        body_len = sum(seg_table)
         body_start = pos + 27 + nsegs
-        packets.extend(head[body_start:body_start + body_len])
-        pos = body_start + body_len
-        if len(packets) >= max_bytes:
+        if body_start > total:
             break
-    buf = bytes(packets)
-    for sig in (b"OpusTags", b"\x03vorbis"):
-        idx = buf.find(sig)
-        if idx != -1:
-            block = buf[idx + len(sig):]
-            raw: list[str] = []
-            if len(block) >= 8:
-                vlen = struct.unpack_from("<I", block, 0)[0]
-                cpos = 4 + vlen
-                if cpos + 4 <= len(block):
-                    count = struct.unpack_from("<I", block, cpos)[0]
-                    cpos += 4
-                    for _ in range(min(count, 4096)):
-                        if cpos + 4 > len(block):
-                            break
-                        clen = struct.unpack_from("<I", block, cpos)[0]
-                        cpos += 4
-                        if cpos + clen > len(block):
-                            break
-                        raw.append(block[cpos:cpos + clen].decode("utf-8", errors="replace"))
-                        cpos += clen
-            return block, raw
+        seg_table = head[pos + 27:body_start]
+        page_end = body_start + sum(seg_table)
+        pos = page_end
+
+        # Игнорируем нецелевые логические потоки (Skeleton/Theora/субтитры/второй аудиопоток)
+        if stream_kind.get(serial) == "other":
+            continue
+        if audio_serial is not None and serial != audio_serial:
+            continue
+
+        if header_type & 0x02:  # BOS
+            cur_packet[serial] = bytearray()
+        elif not (header_type & 0x01):  # не продолжение предыдущего пакета
+            cur_packet[serial] = bytearray()
+        buf = cur_packet.setdefault(serial, bytearray())
+
+        offset = body_start
+        for lace in seg_table:
+            seg_end = offset + lace
+            if seg_end > total:
+                # Достигнут лимит max_bytes внутри пакета — дальше только частичные данные.
+                buf.extend(head[offset:total])
+                offset = total
+                break
+            buf.extend(head[offset:seg_end])
+            offset = seg_end
+            if lace < 255:
+                pkt = bytes(buf)
+                buf.clear()
+                kind = stream_kind.get(serial)
+                if kind is None:
+                    if pkt.startswith(b"OpusHead"):
+                        stream_kind[serial] = "opus"
+                        audio_serial = serial
+                    elif pkt.startswith(b"\x01vorbis"):
+                        stream_kind[serial] = "vorbis"
+                        audio_serial = serial
+                    elif fallback_comment is None and pkt.startswith((b"OpusTags", b"\x03vorbis")):
+                        sig = b"OpusTags" if pkt.startswith(b"OpusTags") else b"\x03vorbis"
+                        fallback_comment = pkt[len(sig):]
+                    else:
+                        stream_kind[serial] = "other"
+                        cur_packet.pop(serial, None)
+                        break
+                elif serial == audio_serial:
+                    sig = b"OpusTags" if kind == "opus" else b"\x03vorbis"
+                    if pkt.startswith(sig):
+                        return _parse_ogg_comment_block(pkt[len(sig):])
+        if (header_type & 0x04) and serial == audio_serial:  # EOS первого аудиопотока
+            break
+
+    # Если пакет комментариев не завершился в пределах max_bytes (например, огромная обложка при include_cover=False),
+    # всё равно пробуем разобрать текстовую часть заголовка первого аудиопотока.
+    if audio_serial is not None and audio_serial in cur_packet:
+        kind = stream_kind.get(audio_serial)
+        sig = b"OpusTags" if kind == "opus" else b"\x03vorbis"
+        partial = bytes(cur_packet[audio_serial])
+        if partial.startswith(sig):
+            return _parse_ogg_comment_block(partial[len(sig):])
+    if fallback_comment is not None:
+        return _parse_ogg_comment_block(fallback_comment)
     return b"", []
 
 
