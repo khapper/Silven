@@ -12,6 +12,7 @@ from importlib import import_module
 from PySide6.QtCore import QObject, Qt, QTimer
 from PySide6.QtGui import QAction, QIcon, QPixmapCache
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+from shiboken6 import isValid
 
 from . import APP_NAME
 from . import winintegration as wi
@@ -228,19 +229,33 @@ class ResidentHost(QObject):
             except Exception:
                 pass
 
+    @staticmethod
+    def _is_alive(obj) -> bool:
+        return obj is not None and (not isinstance(obj, QObject) or isValid(obj))
+
+    def _live_hub(self):
+        if self._hub_win is not None and not self._is_alive(self._hub_win):
+            self._hub_win = None
+        return self._hub_win
+
+    def _live_video(self):
+        if self._video_win is not None and not self._is_alive(self._video_win):
+            self._video_win = None
+        return self._video_win
+
     def _has_open_windows(self) -> bool:
-        if self._hub_win is not None:
+        if self._live_hub() is not None:
             return True
-        if self._video_win is not None:
+        if self._live_video() is not None:
             return True
-        if self._photo_app is not None and self._photo_app.windows:
+        if self._photo_app is not None and any(self._is_alive(w) for w in self._photo_app.windows):
             return True
-        if self._audio_app is not None and self._audio_app.window is not None:
+        if self._audio_app is not None and self._is_alive(self._audio_app.window):
             return True
         return False
 
     def _bring_to_front(self, w) -> None:
-        if w is None:
+        if not self._is_alive(w):
             return
         from .widgets.common import restore_minimized
 
@@ -251,14 +266,20 @@ class ResidentHost(QObject):
     def _on_tray_activated(self, reason) -> None:
         if reason not in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
             return
-        if self._video_win is not None:
-            self._bring_to_front(self._video_win)
-        elif self._audio_app is not None and self._audio_app.window is not None:
+        video_win = self._live_video()
+        hub_win = self._live_hub()
+        if video_win is not None:
+            self._bring_to_front(video_win)
+        elif self._audio_app is not None and self._is_alive(self._audio_app.window):
             self._bring_to_front(self._audio_app.window)
         elif self._photo_app is not None and self._photo_app.windows:
-            self._bring_to_front(self._photo_app.windows[-1].display_window())
-        elif self._hub_win is not None:
-            self._bring_to_front(self._hub_win)
+            live_photos = [w for w in self._photo_app.windows if self._is_alive(w)]
+            if live_photos:
+                self._bring_to_front(live_photos[-1].display_window())
+            else:
+                self.open_hub([])
+        elif hub_win is not None:
+            self._bring_to_front(hub_win)
         else:
             self.open_hub([])
 
@@ -269,10 +290,14 @@ class ResidentHost(QObject):
 
             self._on_hub_launch_batches(group_files_by_mode(files))
             return
-        if self._hub_win is not None:
-            self._hub_win.refresh_recent()
-            self._bring_to_front(self._hub_win)
-            return
+        hub_win = self._live_hub()
+        if hub_win is not None:
+            try:
+                hub_win.refresh_recent()
+                self._bring_to_front(hub_win)
+                return
+            except RuntimeError:
+                self._hub_win = None
         from .hub import HubWindow
         from .settings import Settings
 
@@ -288,7 +313,7 @@ class ResidentHost(QObject):
         self._bring_to_front(win)
 
     def _recreate_hub(self) -> None:
-        old = self._hub_win
+        old = self._live_hub()
         if old is None:
             return
         from .hub import HubWindow
@@ -500,14 +525,14 @@ class ResidentHost(QObject):
     def apply_settings_to_open_windows(self, *, exclude=None) -> None:
         """Обновить все уже открытые окна после сохранения единого окна настроек."""
         candidates = [
-            self._hub_win,
-            self._video_win,
+            self._live_hub(),
+            self._live_video(),
             self._audio_app.window if self._audio_app is not None else None,
         ]
         if self._photo_app is not None:
             candidates.extend(list(self._photo_app.windows))
         for win in candidates:
-            if win is None or win is exclude:
+            if not self._is_alive(win) or win is exclude:
                 continue
             if exclude is not None and getattr(win, "display_window", None) is not None:
                 try:
@@ -550,17 +575,21 @@ class ResidentHost(QObject):
             except RuntimeError:
                 self._settings_dlg = None
         windows = [
-            self._hub_win,
-            self._video_win,
+            self._live_hub(),
+            self._live_video(),
             self._audio_app.window if self._audio_app is not None else None,
         ]
         if self._photo_app is not None:
-            windows.extend(self._photo_app.windows)
+            windows.extend(list(self._photo_app.windows))
         deferred = False
         for window in windows:
-            if window is None:
+            if not self._is_alive(window):
                 continue
-            if not window.close():
+            try:
+                closed = window.close()
+            except RuntimeError:
+                continue
+            if not closed:
                 # Видеоокно (остановка экспорта) или аудиоокно (запись тегов) может отложить закрытие
                 # только при явном согласии пользователя.
                 is_deferred = bool(

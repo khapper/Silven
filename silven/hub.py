@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import isValid
 
 from . import APP_NAME, theme
 from .media import (
@@ -287,6 +288,8 @@ class HubWindow(QWidget):
         self.refresh_recent()
 
     def refresh_recent(self) -> None:
+        if not isValid(self) or not isValid(self.recent_row_lay) or not isValid(self.recent_row_widget):
+            return
         while self.recent_row_lay.count():
             item = self.recent_row_lay.takeAt(0)
             if item.widget():

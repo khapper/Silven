@@ -637,11 +637,10 @@ class QueueEdgeButton(QToolButton):
     def __init__(self, parent, animations):
         super().__init__(parent)
         self.setFocusPolicy(Qt.NoFocus)
-        self.setCursor(Qt.PointingHandCursor)
         self.setCheckable(True)
         self._animations = animations
         self._hover = QVariantAnimation(self)
-        self._hover.setDuration(155)
+        self._hover.setDuration(220)
         self._hover.setEasingCurve(QEasingCurve.OutCubic)
         self._hover.valueChanged.connect(lambda _: self.update())
         self.toggled.connect(self._sync_label)
@@ -650,12 +649,11 @@ class QueueEdgeButton(QToolButton):
     def _sync_label(self, opened):
         label = "Hide queue" if opened else "Show queue"
         self.setAccessibleName(label)
-        self.setToolTip(label)
 
     def _fade(self, target):
         start = self._hover.currentValue() or 0.0
         self._hover.stop()
-        self._hover.setDuration(155 if self._animations() else 0)
+        self._hover.setDuration(220 if self._animations() else 0)
         self._hover.setStartValue(start)
         self._hover.setEndValue(target)
         self._hover.start()
@@ -671,50 +669,87 @@ class QueueEdgeButton(QToolButton):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        hover = self._hover.currentValue() or 0.0
+        hover = float(self._hover.currentValue() or 0.0)
+        pressed = 1.0 if self.isDown() else 0.0
         active = self.isChecked()
         rect = QRectF(self.rect())
         w, h = rect.width(), rect.height()
-        r = min(16.0, w, h / 2.0)
+        # Полоса «приподнятого» края обложки начинается после мягкой падающей тени слева
+        shadow_w = 5.0
+        edge_x = shadow_w - 1.0 * hover
+        r = min(16.0, max(0.0, w - edge_x), h / 2.0)
 
-        # Полоса во всю высоту правого края обложки со скруглением только справа (под CoverArtCard radius=16)
+        # 1. Падающая тень слева от приподнятой грани (даёт глубину поверх обложки)
+        shadow_grad = QLinearGradient(0.0, 0.0, edge_x + 1.0, 0.0)
+        shadow_a = round(38 + 54 * hover)
+        shadow_grad.setColorAt(0.0, QColor(0, 0, 0, 0))
+        shadow_grad.setColorAt(0.55, QColor(0, 0, 0, round(shadow_a * 0.45)))
+        shadow_grad.setColorAt(1.0, QColor(0, 0, 0, shadow_a))
+        p.setPen(Qt.NoPen)
+        p.setBrush(shadow_grad)
+        p.drawRect(QRectF(0.0, 2.0, edge_x + 1.0, h - 4.0))
+
+        # 2. Само приподнятое стекло со скруглением только справа (под CoverArtCard radius=16)
         path = QPainterPath()
-        path.moveTo(0.0, 0.0)
+        path.moveTo(edge_x, 0.0)
         path.lineTo(w - r, 0.0)
         path.quadTo(w, 0.0, w, r)
         path.lineTo(w, h - r)
         path.quadTo(w, h, w - r, h)
-        path.lineTo(0.0, h)
+        path.lineTo(edge_x, h)
         path.closeSubpath()
 
-        base_a = 42 + round(78 * hover) + 28 * self.isDown()
-        grad = QLinearGradient(0.0, 0.0, w, 0.0)
-        grad.setColorAt(0.0, QColor(14, 15, 22, round(base_a * 0.28)))
-        grad.setColorAt(1.0, QColor(14, 15, 22, base_a))
-        p.setPen(Qt.NoPen)
-        p.setBrush(grad)
+        base_a = round(56 + 76 * hover + 26 * pressed)
+        fill_grad = QLinearGradient(edge_x, 0.0, w, 0.0)
+        fill_grad.setColorAt(0.0, QColor(24, 26, 36, round(base_a * 0.78)))
+        fill_grad.setColorAt(0.45, QColor(16, 17, 25, round(base_a * 0.92)))
+        fill_grad.setColorAt(1.0, QColor(12, 13, 20, base_a))
+        p.setBrush(fill_grad)
         p.drawPath(path)
 
-        # Тонкий вертикальный разделитель слева, плавно исчезающий к углам
+        # 3. Мягкий стеклянный блик поверх приподнятого кусочка (усиливается на hover)
+        sheen = QLinearGradient(edge_x, 0.0, w, h * 0.55)
+        sheen_a = round(12 + 24 * hover)
+        sheen.setColorAt(0.0, QColor(255, 255, 255, sheen_a))
+        sheen.setColorAt(0.42, QColor(255, 255, 255, round(sheen_a * 0.22)))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.setBrush(sheen)
+        p.drawPath(path)
+
+        # 4. Чёткое световое ребро слева, плавно тающее к верхнему и нижнему краям
         sep_grad = QLinearGradient(0.0, 0.0, 0.0, h)
-        sep_a = 22 + round(44 * hover)
+        sep_a = round(34 + 62 * hover)
         sep_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
-        sep_grad.setColorAt(0.14, QColor(255, 255, 255, sep_a))
-        sep_grad.setColorAt(0.86, QColor(255, 255, 255, sep_a))
+        sep_grad.setColorAt(0.12, QColor(255, 255, 255, sep_a))
+        sep_grad.setColorAt(0.50, QColor(255, 255, 255, min(255, round(sep_a * 1.25))))
+        sep_grad.setColorAt(0.88, QColor(255, 255, 255, sep_a))
         sep_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
         p.setPen(QPen(sep_grad, 1.0))
-        p.drawLine(QPointF(0.5, 4.0), QPointF(0.5, h - 4.0))
+        p.drawLine(QPointF(edge_x + 0.5, 3.0), QPointF(edge_x + 0.5, h - 3.0))
 
-        # Шеврон по центру полосы с лёгким сдвигом на hover
-        shift = (1.2 if active else -1.2) * hover
-        p.translate(w * 0.5 + shift, h * 0.5)
+        # 5. Длинный, тонкий, с мягким тупым углом шеврон по центру приподнятой полосы
+        center_x = edge_x + (w - edge_x) * 0.5
+        shift = (1.4 if active else -1.4) * hover
+        p.translate(center_x + shift, h * 0.5)
         col = QColor(theme.ACCENT_HI if active else "#ffffff")
-        pen = QPen(col, 1.7)
+        pen = QPen(col, 1.35)
         pen.setCapStyle(Qt.RoundCap)
         pen.setJoinStyle(Qt.RoundJoin)
         p.setPen(pen)
-        p.setOpacity(0.58 + 0.42 * hover)
-        dx = 2.2 if active else -2.2
-        p.drawLine(QPointF(dx, -4.5), QPointF(-dx, 0.0))
-        p.drawLine(QPointF(-dx, 0.0), QPointF(dx, 4.5))
+        p.setOpacity(0.62 + 0.38 * hover)
+        dx = 2.6 if active else -2.6
+        dy = 7.0
+        p.drawLine(QPointF(dx, -dy), QPointF(-dx, 0.0))
+        p.drawLine(QPointF(-dx, 0.0), QPointF(dx, dy))
         p.end()
+
+
+def same_track_path(a: Path | str | None, b: Path | str | None) -> bool:
+    """Сравнить два пути к аудиофайлу с учётом регистра Windows и resolve()."""
+    if not a or not b:
+        return False
+    try:
+        return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
+    except OSError:
+        return os.path.normcase(str(a)) == os.path.normcase(str(b))
+

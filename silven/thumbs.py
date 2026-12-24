@@ -19,6 +19,7 @@ THUMB_WIDTH = 240  # с запасом для экранов с увеличен
 
 class Thumbnailer(QObject):
     ready = Signal(str, QImage)  # слот («in», «out», «crop»), картинка
+    preview_ready = Signal(str, float, QImage)  # путь и время для проверки после доставки в GUI
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -48,6 +49,13 @@ class Thumbnailer(QObject):
             else:
                 self._pending.pop(slot, None)
         if img is not None:
+            self._deliver(slot, key, img)
+
+    def _deliver(self, slot: str, key: tuple, img: QImage | None):
+        if slot == "hover":
+            # Пустой результат тоже снимает ожидание следующего кадра.
+            self.preview_ready.emit(*key, img if img is not None else QImage())
+        elif img is not None:
             self.ready.emit(slot, img)
 
     def cancel_running(self):
@@ -89,7 +97,9 @@ class Thumbnailer(QObject):
                 if not self._pending:
                     self._event.clear()
                     continue
-                slot, key = self._pending.popitem()
+                # Превью под мышью не должно задерживать очередь монтажных карточек.
+                slot = next((s for s in self._pending if s != "hover"), "hover")
+                key = self._pending.pop(slot)
                 generation = self._generation
                 cached = self._cache.get(key)
                 if cached is None:
@@ -104,12 +114,12 @@ class Thumbnailer(QObject):
                     self._idle_event.set()
             else:
                 img = cached
-            if img is None or self._stop:
+            if self._stop:
                 continue
             with self._lock:
                 if generation != self._generation:
                     continue
-                if cached is None:
+                if cached is None and img is not None:
                     self._cache[key] = img
                     while len(self._cache) > 64:
                         self._cache.popitem(last=False)
@@ -117,7 +127,7 @@ class Thumbnailer(QObject):
             if not is_current:
                 continue
             try:
-                self.ready.emit(slot, img)
+                self._deliver(slot, key, img)
             except RuntimeError:  # программа закрывается
                 return
 

@@ -9,7 +9,6 @@ from typing import Any, Callable
 
 from PySide6.QtCore import (
     QEvent,
-    QRect,
     QSettings,
     Qt,
     QTimer,
@@ -34,16 +33,12 @@ from ..paths import CONFIG_DIR
 from ..player import Player
 from ..settings import Settings
 from ..titlebar import (
-    RESIZE_BORDER,
     WindowTitleController,
     window_frame_options,
     apply_custom_frame_margins,
     apply_media_aspect_sizing_msg,
     fit_window_aspect_preserving_size,
-    set_dwm_transitions_disabled,
-    set_win32_normal_rect,
     setup_window_chrome,
-    snap_compact_window,
 )
 from ..widgets import (
     SPEEDS,
@@ -55,11 +50,9 @@ from ..widgets import (
     VideoFrame,
     VideoWidget,
     fmt_percent,
-    fmt_time,
     set_prop,
 )
 from .audio_mixer import AudioMixerController
-from .common import calc_pip_size, snap_pip_sizing_rect
 from .cropping import CropController
 from .edit_state import EditState
 from .editing import EditController
@@ -70,7 +63,9 @@ from .fullscreen import FullscreenController
 from .joining import JoinController
 from .playback import PlaybackController
 from .ports import PreviewPlaybackActions
+from .queue_controller import VideoQueueController
 from .saving import SaveController
+from .video_mini import VideoMiniController
 
 
 class MainWindow(QMainWindow):
@@ -111,18 +106,11 @@ class MainWindow(QMainWindow):
 
     def _init_state(self):
         self.video_mini_active = False
-        self._video_mini_restore = None
-        self._mini_moving = False
-        self._mini_reflow = QTimer(self, singleShot=True, interval=80)
-        self._mini_reflow.timeout.connect(self._settle_video_mini)
-        self._mini_handle = None
-        QApplication.instance().screenRemoved.connect(self._mini_screen_change)
         self._taskbar = None
         self._closing = False
         self._close_after_export = False
         self._file_dialog_open = False
         self._quit_confirmed = False
-        self._pending_resume: tuple[str, float] | None = None
         from .queue_store import VideoQueueStore
         self.queue_store = VideoQueueStore(self.settings)
         self.duration = 0.0
@@ -131,6 +119,8 @@ class MainWindow(QMainWindow):
         self.fit_pending = False
         self._aspect_sync_pending = False
         self._sizemove_active = False
+        self._sizing_chrome_h: int | None = None
+        self._aspect_sizing_cache = None
         self._auto_fit = False  # подгонять окно под видео (только пока размер не задан)
         self._fit_ready = False
         self._user_moved = False
@@ -159,7 +149,9 @@ class MainWindow(QMainWindow):
         ))
         self.crop_ctrl = CropController(self)
         self.fullscreen = FullscreenController(self)
+        self.video_mini = VideoMiniController(self)
         self.files = FileController(QtFileHost(self))
+        self.queue_ctrl = VideoQueueController(self)
         self.saving = SaveController(self)
         self.joining = JoinController(self, self.playback.invalidate_speed)
 
@@ -241,24 +233,16 @@ class MainWindow(QMainWindow):
         self._overlay_timer.timeout.connect(self._sync_click_overlay)
         self.player.error.connect(self._on_error)
 
-        self._scrub_timer = QTimer(self, singleShot=True, interval=0)
-        self._scrub_timer.timeout.connect(self._on_scrub_timeout)
-        self._scrub_dragging = False
-        self._scrub_paused = False
-        self._scrub_was_playing = False
-        self._scrub_last_target: float | None = None
-        self._scrub_last_time: float = 0.0
-        self._scrub_pending: float | None = None
-
     def _wire_bar_signals(self):
         """Подключить сигналы нижней панели, горячие клавиши и фильтры событий."""
         b = self.bar
         b.play_clicked.connect(self.toggle_pause)
         b.frame_back_clicked.connect(lambda: self.frame_step(back=True))
         b.frame_fwd_clicked.connect(self.frame_step)
-        b.seek_pressed.connect(self._on_seek_pressed)
-        b.seek_dragged.connect(self._on_seek_dragged)
-        b.seek_released.connect(self._on_seek_released)
+        b.seek_pressed.connect(self.playback.on_seek_pressed)
+        b.seek_dragged.connect(self.playback.on_seek_dragged)
+        b.seek_released.connect(self.playback.on_seek_released)
+        b.preview.requested.connect(self._request_seek_preview)
         b.volume_changed.connect(self.playback.set_volume)
         b.skip_clicked.connect(lambda direction: self.playback.seek_relative(direction * self.cfg.seek_step))
         b.mute_clicked.connect(self.toggle_mute)
@@ -328,7 +312,6 @@ class MainWindow(QMainWindow):
         aspect_snapped = False
         if (sys.platform == "win32" and QApplication.platformName() == "windows"
                 and bytes(event_type) == b"windows_generic_MSG"):
-            import ctypes
             from ctypes import wintypes
 
             msg = wintypes.MSG.from_address(int(message))
@@ -336,59 +319,34 @@ class MainWindow(QMainWindow):
             # while the native video child and the backing store resize.
             if msg.message == 0x0014 and not getattr(self, "_system_frame", False):  # WM_ERASEBKGND
                 return True, 1
-            if msg.message == 0x0112:  # WM_SYSCOMMAND
-                command = int(msg.wParam) & 0xFFF0
-                if command == 0xF030 and mini:
-                    QTimer.singleShot(0, self.exit_video_mini)
-                    return True, 0
             if msg.message == 0x0231:  # WM_ENTERSIZEMOVE
+                self._aspect_sizing_cache = None
+                self._sizing_chrome_h = None if mini else self._media_chrome_height()
                 self._sizemove_active = True
-                if mini:
-                    self._mini_moving = True
-                    self.fullscreen.freeze_mini_motion()
-            if mini and msg.message == 0x0214 and msg.lParam:  # WM_SIZING — держим пропорции PiP
-                rect = wintypes.RECT.from_address(int(msg.lParam))
-                user32 = ctypes.windll.user32
-                get_dpi = getattr(user32, "GetDpiForWindow", None)
-                win_dpi = int(get_dpi(wintypes.HWND(msg.hWnd))) if get_dpi is not None else 0
-                dpr = (win_dpi / 96.0) if win_dpi > 0 else max(float(self.devicePixelRatioF()), 1.0)
-                pad = round(RESIZE_BORDER * 2 * dpr) if self._titlebar.frameless_active else 0
-                frame_w = round((self.frameGeometry().width() - self.width()) * dpr) if self._system_frame else 0
-                frame_h = round((self.frameGeometry().height() - self.height()) * dpr) if self._system_frame else 0
-                nl, nt, nr, nb = snap_pip_sizing_rect(
-                    (rect.left, rect.top, rect.right - frame_w, rect.bottom - frame_h),
-                    int(msg.wParam),
-                    self.video_frame.aspect or 16 / 9,
-                    min_w=round(self.minimumWidth() * dpr),
-                    min_h=round(self.minimumHeight() * dpr),
-                    max_w=round(self.maximumWidth() * dpr),
-                    max_h=round(self.maximumHeight() * dpr),
-                    pad=pad,
-                )
-                rect.left, rect.top, rect.right, rect.bottom = nl, nt, nr + frame_w, nb + frame_h
-                return True, 1
-            if (not mini and msg.message == 0x0214 and msg.lParam
-                    and not self.idle and not self._edit_active()
-                    and getattr(self.cfg, "video_lock_aspect", False)):
-                aspect_snapped = apply_media_aspect_sizing_msg(
-                    self,
-                    int(message),
-                    self.video_frame.aspect,
-                    chrome_h=self._media_chrome_height(),
-                )
-            if mini and msg.message == 0x02E0:  # WM_DPICHANGED — пересчёт лимитов экрана и оверлеев
-                self._mini_screen_change()
-            if (mini or self.fullscreen._window_hud) and msg.message == 0x0047:  # WM_WINDOWPOSCHANGED (покрывает move и resize без дубля WM_MOVE)
-                move_sync = True
-            if msg.message == 0x0232:  # WM_EXITSIZEMOVE
+            elif msg.message == 0x0232:  # WM_EXITSIZEMOVE
                 self._sizemove_active = False
-                if mini:
-                    self._mini_moving = False
-                    QTimer.singleShot(0, self, self._snap_video_mini)
-                elif not self.idle:
+                self._sizing_chrome_h = None
+                self._aspect_sizing_cache = None
+            if mini:
+                handled_mini, res_mini = self.video_mini.handle_native_msg(msg)
+                if handled_mini:
+                    return True, res_mini
+            else:
+                if (msg.message == 0x0214 and msg.lParam
+                        and not self.idle and not self._edit_active()
+                        and getattr(self.cfg, "video_lock_aspect", False)):
+                    aspect_snapped = apply_media_aspect_sizing_msg(
+                        self,
+                        int(message),
+                        self.video_frame.aspect,
+                        chrome_h=self._media_chrome_height(),
+                    )
+                elif msg.message == 0x0232 and not self.idle:
                     self._fit_min_height()
                     if not self._edit_active() and getattr(self.cfg, "video_lock_aspect", False):
                         QTimer.singleShot(0, self, self._sync_locked_aspect)
+            if (mini or self.fullscreen._window_hud) and msg.message == 0x0047:  # WM_WINDOWPOSCHANGED (покрывает move и resize без дубля WM_MOVE)
+                move_sync = True
         taskbar = getattr(self, "_taskbar", None)
         if taskbar is not None:
             handled, res = taskbar.handle_native_event(event_type, message)
@@ -412,10 +370,7 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, e):
         super().showEvent(e)
-        handle = self.windowHandle()
-        if handle and handle is not self._mini_handle:
-            self._mini_handle = handle
-            handle.screenChanged.connect(self._mini_screen_change)
+        self.video_mini.bind_window_handle()
         self.fullscreen.on_show()
         self.fullscreen.sync_autohide_mode()
         from ..updater import schedule_update_check
@@ -484,82 +439,13 @@ class MainWindow(QMainWindow):
         elif command == "toggle_mute":
             self.toggle_mute()
 
-    def open_video_queue(self):
-        from .video_queue import VideoQueueDialog
-
-        self.persist_playback_position()
-        if self.video_mini_active:
-            self.fullscreen._hide_mini_hud(animate=False)
-        dialog = VideoQueueDialog(self)
-        accepted = dialog.exec()
-        dialog.deleteLater()
-        if accepted and dialog.selection:
-            branch_id = dialog.selected_branch_id
-            entries = list(zip(dialog.branch_index_map, dialog.selection))
-            branch_index = dialog.branch_index
-            resume = dialog.resume_without_reload
-            position = float(getattr(dialog, "resume_position", 0.0) or 0.0)
-
-            def _start():
-                available = [(i, path) for i, path in entries
-                             if Path(path).is_file()]
-                if not available:
-                    QMessageBox.information(self, APP_NAME, "No available videos in this branch.")
-                    return
-                branch_map, paths = map(list, zip(*available))
-                if branch_index not in branch_map:
-                    QMessageBox.information(self, APP_NAME, "The selected video is no longer available.")
-                    return
-                idx = branch_map.index(branch_index)
-                if resume:
-                    self.queue_store.set_active(branch_id, branch_map[idx])
-                    self.sync_queue_branch_around_current(paths, idx, branch_map=branch_map)
-                    return
-                pos = position
-                self.queue_store.set_active(branch_id, branch_map[idx], position=pos)
-                self.play_queue_branch(paths, idx, branch_map=branch_map, resume_pos=pos)
-
-            self._guard(_start)
-        elif dialog.active_items_modified:
-            active = self.queue_store.active_branch()
-            if active is not None and not self.idle and self.current_path:
-                from .saving import same_file
-
-                available = [(i, p) for i, p in enumerate(active["items"]) if Path(p).is_file()]
-                if available:
-                    branch_map, paths = map(list, zip(*available))
-                    cur_i = next((pos for pos, p in enumerate(paths) if same_file(p, self.current_path)), None)
-                    if cur_i is not None:
-                        self.sync_queue_branch_around_current(paths, cur_i, branch_map=branch_map)
-
+    def open_video_queue(self) -> None: self.queue_ctrl.open_video_queue()
     def set_pending_resume(self, path: str | None, pos: float | None) -> None:
-        if path and pos is not None and float(pos) > 0.0:
-            self._pending_resume = (str(path), float(pos))
-        else:
-            self._pending_resume = None
-
-    def clear_pending_resume(self) -> None:
-        self._pending_resume = None
-
-    def persist_playback_position(self) -> None:
-        """Сохранить текущую секунду для активной ветки и как последний открытый файл."""
-        if getattr(self, "idle", True) or not self.current_path or not hasattr(self, "player"):
-            return
-        if not getattr(self.cfg, "video_resume_playback", True):
-            return
-        from .queue_store import normalize_resume_position, save_last_position
-
-        raw_pos = self.player.get("time-pos", None)
-        dur = float(getattr(self, "duration", 0.0) or 0.0)
-        save_last_position(self.settings, "video", self.current_path, raw_pos, dur)
-        if self.queue_store.active_id() is not None:
-            self.queue_store.update_active_position(normalize_resume_position(raw_pos, dur))
-
+        self.queue_ctrl.set_pending_resume(path, pos)
+    def clear_pending_resume(self) -> None: self.queue_ctrl.clear_pending_resume()
+    def persist_playback_position(self) -> None: self.queue_ctrl.persist_playback_position()
     def remap_queue_branch(self, branch_id: str, new_indices: dict[int, int]) -> None:
-        mapping = getattr(self, "_queue_branch_map", None)
-        if mapping is not None and branch_id == self.queue_store.active_id():
-            self._queue_branch_map = [new_indices.get(i) if i is not None else None for i in mapping]
-
+        self.queue_ctrl.remap_queue_branch(branch_id, new_indices)
     def sync_queue_branch_around_current(
         self,
         paths: list[str],
@@ -567,28 +453,7 @@ class MainWindow(QMainWindow):
         *,
         branch_map: list[int] | None = None,
     ) -> None:
-        """Обновить соседние элементы плейлиста mpv без перезагрузки текущего видео."""
-        if not paths:
-            return
-        self._queue_branch_map = branch_map
-        idx = max(0, min(start_index, len(paths) - 1))
-        cur_pos = self.player.get("playlist-pos", None)
-        count = int(self.player.get("playlist-count", 0) or 0)
-        if not isinstance(cur_pos, int) or cur_pos < 0 or cur_pos >= count:
-            self.play_queue_branch(paths, idx, branch_map=branch_map)
-            return
-        for i in range(count - 1, cur_pos, -1):
-            self.player.cmd("playlist-remove", i)
-        for _ in range(cur_pos):
-            self.player.cmd("playlist-remove", 0)
-        for p in paths[idx + 1:]:
-            self.player.cmd("loadfile", p, "append")
-        tail_len = len(paths) - idx
-        for i, p in enumerate(paths[:idx]):
-            self.player.cmd("loadfile", p, "append")
-            self.player.cmd("playlist-move", tail_len + i, i)
-        self._update_file_nav()
-
+        self.queue_ctrl.sync_queue_branch_around_current(paths, start_index, branch_map=branch_map)
     def play_queue_branch(
         self,
         paths: list[str],
@@ -597,58 +462,14 @@ class MainWindow(QMainWindow):
         branch_map: list[int] | None = None,
         resume_pos: float = 0.0,
     ) -> None:
-        """Открыть ветку очереди, начиная с указанного индекса."""
-        if not paths:
-            return
-        self.persist_playback_position()
-        self._queue_branch_map = branch_map
-        self.files.clear_pending_subtitles()
-        idx = max(0, min(start_index, len(paths) - 1))
-        first = Path(paths[idx])
-        if first.exists():
-            self.settings.setValue("last_dir", str(first.parent))
-        self.current_path = None
-        self.reset_edit()
-        self.set_pending_resume(paths[idx], resume_pos)
-        if idx == 0:
-            self.player.load(paths)
-            return
-        self.player.cmd("loadfile", paths[idx], "replace")
-        for p in paths[idx + 1:]:
-            self.player.cmd("loadfile", p, "append")
-        tail_len = len(paths) - idx
-        for i, p in enumerate(paths[:idx]):
-            self.player.cmd("loadfile", p, "append")
-            self.player.cmd("playlist-move", tail_len + i, i)
-
-    def leave_video_queue(self) -> None:
-        """Выйти из активной ветки очереди, не удаляя её и не прерывая текущее видео."""
-        self.persist_playback_position()
-        self.queue_store.leave_active()
-        self._queue_branch_map = None
-        if not self.idle:
-            count = self.player.get("playlist-count", 0) or 0
-            pos = self.player.get("playlist-pos", 0) or 0
-            if count > 1 and isinstance(pos, int) and 0 <= pos < count:
-                for i in range(count - 1, pos, -1):
-                    self.player.cmd("playlist-remove", i)
-                for _ in range(pos):
-                    self.player.cmd("playlist-remove", 0)
-        self._update_title()
-        self._update_file_nav()
-        self._sync_taskbar_state()
+        self.queue_ctrl.play_queue_branch(paths, start_index, branch_map=branch_map, resume_pos=resume_pos)
+    def leave_video_queue(self) -> None: self.queue_ctrl.leave_video_queue()
 
     def showMinimized(self):
         super().showMinimized()
 
-    def _can_enter_video_mini(self):
-        return not self.idle and bool(self.current_path)
-
     def toggle_video_mini(self):
-        if self.video_mini_active:
-            self.exit_video_mini()
-        elif self._can_enter_video_mini():
-            self.enter_video_mini()
+        self.video_mini.toggle()
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -678,188 +499,24 @@ class MainWindow(QMainWindow):
             super().showMaximized()
 
     def enter_video_mini(self, previous_state=None):
-        if self.video_mini_active or not self._can_enter_video_mini():
-            return
-        state = self.windowState() if previous_state is None else previous_state
-        was_maximized = bool(state & Qt.WindowMaximized)
-        was_fullscreen = bool(state & Qt.WindowFullScreen)
-        if self.isFullScreen():
-            self.exit_fullscreen()
-        if self.crop_ctrl.cropping:
-            self.cancel_crop()
-        self.editing.finish_panel_transition()
-        edit = self.editing.existing_panel
-        edit_visible = edit is not None and not edit.isHidden()
-        is_maximized = self.isMaximized()
-        rect = self.normalGeometry() if was_maximized or is_maximized or self.isMinimized() else self.geometry()
-        if not rect.isValid():
-            rect = self.geometry()
-        self._video_mini_restore = (QRect(rect), self.saveGeometry(), self.minimumSize(),
-                                    self.maximumSize(), was_maximized, was_fullscreen, edit_visible)
-        target, min_w, min_h, max_w, max_h = self._calc_video_mini_layout(rect, restore=True)
-        suppress_dwm = is_maximized or was_maximized or was_fullscreen
-        if suppress_dwm:
-            set_dwm_transitions_disabled(self, True)
-        self.setUpdatesEnabled(False)
-        try:
-            self.video_mini_active = True
-            set_prop(self.central, "pip", "true")
-            if edit is not None:
-                edit.hide()
-            self._titlebar.set_mode("pip")
-            self._titlebar.sync_title()
-            self.fullscreen.enter_mini_hud()
-            if is_maximized:
-                set_win32_normal_rect(self, target)
-            self.showNormal()
-            self.setMinimumSize(min_w, min_h)
-            self.setMaximumSize(max_w, max_h)
-            self.setGeometry(target)
-        finally:
-            self.setUpdatesEnabled(True)
-            if suppress_dwm:
-                set_dwm_transitions_disabled(self, False)
-        # Синхронизируем слой кликов и HUD уже после setUpdatesEnabled(True),
-        # иначе _sync_click_overlay() выходит досрочно и ClickOverlay остаётся старого размера.
-        self.fullscreen._sync_click_overlay()
-        self.fullscreen.sync_mini_overlays()
+        self.video_mini.enter(previous_state)
 
-    def _mini_screen_key(self):
-        import hashlib
-        scr = self.screen() or QApplication.primaryScreen()
-        identity = "|".join((scr.name(), scr.manufacturer(), scr.model(), scr.serialNumber()))
-        return "video_mini/" + hashlib.sha256(identity.encode()).hexdigest()[:20]
+    def exit_video_mini(self, *, maximize: bool = False):
+        self.video_mini.exit(maximize=maximize)
 
-    def _remember_mini(self):
-        if self.isMinimized() or not self.video_mini_active:
-            return
-        area = self.screen().availableGeometry()
-        rect = self.geometry()
-        if not area.intersects(rect):
-            return
-        x = (rect.x() - area.x()) / max(1, area.width() - rect.width())
-        y = (rect.y() - area.y()) / max(1, area.height() - rect.height())
-        self.settings.setValue(self._mini_screen_key(), [rect.width(), x, y])
-        self.settings.setValue("video_mini_width", rect.width())
+    def _mini_screen_key(self) -> str:
+        return self.video_mini.screen_key()
 
-    def _calc_video_mini_layout(self, rect, *, restore=False) -> tuple[QRect, int, int, int, int]:
-        aspect = self.video_frame.aspect or 16 / 9
-        area, min_w, min_h, max_w, max_h = self._mini_size_bounds(aspect)
-        pad = RESIZE_BORDER * 2 if self._titlebar.frameless_active else 0
-        saved_w = rect.width()
-        anchor = None
-        if restore:
-            try:
-                record = self.settings.value(self._mini_screen_key())
-                if isinstance(record, (tuple, list)) and len(record) == 3:
-                    saved_w = int(record[0])
-                    anchor = tuple(min(1., max(0., float(v))) for v in record[1:])
-                else:
-                    saved_w = int(self.settings.value("video_mini_width", 420))
-            except (TypeError, ValueError, OverflowError):
-                saved_w = 420
-        width, height = calc_pip_size(
-            saved_w if saved_w > 0 else 420,
-            420,
-            aspect,
-            min_w=min_w,
-            min_h=min_h,
-            max_w=max_w,
-            max_h=max_h,
-            pad=pad,
-            by_height=False,
-        )
-        target = QRect(rect.x(), rect.y(), width, height)
-        if anchor:
-            target.moveTo(area.x() + round(anchor[0] * (area.width() - width)),
-                          area.y() + round(anchor[1] * (area.height() - height)))
-        return self._inside_area(target, area), min_w, min_h, max_w, max_h
-
-    def _layout_video_mini(self, rect, *, restore=False):
-        target, min_w, min_h, max_w, max_h = self._calc_video_mini_layout(rect, restore=restore)
-        self.setMinimumSize(min_w, min_h)
-        self.setMaximumSize(max_w, max_h)
-        self.setGeometry(target)
-        self.fullscreen._sync_click_overlay()
-        self.fullscreen.sync_mini_overlays()
+    def _calc_video_mini_layout(self, rect, *, restore: bool = False):
+        return self.video_mini.calc_layout(rect, restore=restore)
 
     @staticmethod
     def _inside_area(rect, area):
-        result = QRect(rect)
-        result.moveLeft(max(area.left(), min(rect.left(), area.right() + 1 - rect.width())))
-        result.moveTop(max(area.top(), min(rect.top(), area.bottom() + 1 - rect.height())))
-        return result
-
-    def exit_video_mini(self, *, maximize: bool = False):
-        if not self.video_mini_active:
-            return
-        self._mini_reflow.stop()
-        self._mini_moving = False
-        self._remember_mini()
-        rect, _, minimum, maximum, maximized, fullscreen, edit_visible = self._video_mini_restore
-        self.showNormal()
-        self.video_mini_active = False
-        set_prop(self.central, "pip", "false")
-        self._video_mini_restore = None
-        self.fullscreen.exit_mini_hud()
-        self.setMinimumSize(0, 0)
-        self.setMaximumSize(maximum)
-        self.setMinimumSize(minimum)
-        self._titlebar.set_glass_frame(self._glass_frame)
-        self._titlebar.set_mode("compact")
-        self._titlebar.sync_title()
-        if self.editing.existing_panel is not None:
-            self.editing.existing_panel.setVisible(edit_visible and not self.idle)
-        self.fullscreen.sync_autohide_mode()
-        if not any(sc.availableGeometry().contains(rect.center()) for sc in QApplication.screens()):
-            area = self.screen().availableGeometry()
-            rect.setSize(rect.size().boundedTo(area.size()))
-            rect = self._inside_area(rect, area)
-        self.setGeometry(rect)
-        if maximized or maximize:
-            super().showMaximized()
-        if fullscreen and not maximize and not self.idle:
-            self.enter_fullscreen()
-        self._fit_min_height()
-        self.fullscreen._sync_click_overlay()
-
-    def _mini_size_bounds(self, aspect: float) -> tuple[QRect, int, int, int, int]:
-        scr = self.screen() or QApplication.primaryScreen()
-        area = scr.availableGeometry()
-        min_w, min_h = (280, 160) if aspect >= 1.0 else (240, 180)
-        max_w = max(min_w, round(area.width() * 0.78))
-        max_h = max(min_h, round(area.height() * 0.78))
-        return area, min_w, min_h, max_w, max_h
-
-    def _mini_screen_change(self, *_):
-        if self.video_mini_active and not self._closing:
-            # Даём Qt завершить смену DPR всех вспомогательных окон.
-            self._mini_reflow.start()
-            QTimer.singleShot(0, self, self._on_mini_dpi_changed)
-
-    def _on_mini_dpi_changed(self):
-        if self.video_mini_active and not self._closing:
-            self.fullscreen._sync_click_overlay()
-            self.fullscreen.sync_mini_overlays()
-
-    def _settle_video_mini(self):
-        if self.video_mini_active and not (self._mini_moving or self._closing or self.isMinimized()):
-            self._layout_video_mini(self.geometry())
-            self._remember_mini()
-
-    def _snap_video_mini(self):
-        if not self.video_mini_active or self._closing:
-            return
-        self._settle_video_mini()
-        snap_compact_window(self)
-        self._on_mini_dpi_changed()
-        self._mini_reflow.start()
+        return VideoMiniController.inside_area(rect, area)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.video_mini_active:
-            self.fullscreen._sync_click_overlay()
-            self.fullscreen.sync_mini_overlays()
+        self.video_mini.on_resize()
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():
@@ -1020,72 +677,6 @@ class MainWindow(QMainWindow):
             fn()
 
     # ======================================================================
-    # Перемотка и плавный скраббинг
-    # ======================================================================
-    def _on_seek_pressed(self, seconds: float):
-        self.playback.cancel_restart()
-        self._scrub_timer.stop()
-        self._scrub_dragging = False
-        self._scrub_paused = False
-        self._scrub_was_playing = not bool(self.player.get("pause", False)) and not self.idle
-        self._scrub_last_target = seconds
-        self._scrub_last_time = time.monotonic()
-        self._scrub_pending = None
-        self.playback.clear_cut_seek()
-        self.player.seek_to(seconds, fast=False)
-
-    def _on_seek_dragged(self, seconds: float):
-        self.playback.clear_cut_seek()
-        if not self._scrub_dragging:
-            self._scrub_dragging = True
-            if self._scrub_was_playing and not self._scrub_paused:
-                self._scrub_paused = True
-                self.player.set("pause", True)
-
-        self._scrub_pending = seconds
-        now = time.monotonic()
-        elapsed = now - self._scrub_last_time
-        if elapsed >= 0.035:
-            self._scrub_timer.stop()
-            self._dispatch_scrub_seek(seconds)
-        elif not self._scrub_timer.isActive():
-            rem_ms = int(max((0.035 - elapsed) * 1000, 1))
-            self._scrub_timer.start(rem_ms)
-
-    def _on_scrub_timeout(self):
-        if self._scrub_pending is not None:
-            t = self._scrub_pending
-            self._scrub_pending = None
-            self._dispatch_scrub_seek(t)
-
-    def _dispatch_scrub_seek(self, seconds: float):
-        self.playback.clear_cut_seek()
-        self._scrub_last_time = time.monotonic()
-        self._scrub_last_target = seconds
-        self.player.seek_to(seconds, fast=False)
-
-    def _on_seek_released(self, seconds: float):
-        self._scrub_timer.stop()
-        self._scrub_pending = None
-
-        if self._scrub_last_target is None or abs(self._scrub_last_target - seconds) > 0.005:
-            self._dispatch_scrub_seek(seconds)
-
-        if self._scrub_paused:
-            self.player.set("pause", False)
-
-        self._scrub_dragging = False
-        self._scrub_paused = False
-
-    def _reset_scrub(self):
-        if hasattr(self, "_scrub_timer"):
-            self._scrub_timer.stop()
-        self._scrub_dragging = False
-        self._scrub_paused = False
-        self._scrub_pending = None
-        self._scrub_last_target = None
-
-    # ======================================================================
     # Состояние mpv -> интерфейс
     # ======================================================================
     _PROP_DISPATCH = {
@@ -1128,29 +719,23 @@ class MainWindow(QMainWindow):
             self._watch_end_jitter(value)
             self._apply_speed(value)
 
+    def _request_seek_preview(self, seconds: float):
+        if (self.idle or self._closing or not self.video_params or not self.duration
+                or not self.current_path or "://" in self.current_path or self.saving.swapping):
+            return
+        worker = self.editing.ensure_thumbnails()
+        if worker.ffmpeg:
+            # В точке EOF уже нет кадра. Оставляем запас на округление -ss до мс.
+            last = max(0.0, self.duration - self._frame() - 0.001)
+            self.bar.preview.load(worker, self.current_path, min(seconds, last))
+
     def _on_duration(self, value):
         self.duration = value or 0.0
         self.bar.set_duration(value)
         self.saving.update_source_size(self.current_path)
         self._update_edit()
         self._restore_pending_piece()
-        self._apply_pending_resume()
-
-    def _apply_pending_resume(self) -> None:
-        pending = getattr(self, "_pending_resume", None)
-        if pending is None or not self.current_path or self.duration <= 0.0:
-            return
-        target_path, target_pos = pending
-        from .saving import same_file
-
-        if not same_file(self.current_path, target_path):
-            return
-        self._pending_resume = None
-        if target_pos <= 0.0 or target_pos >= self.duration - 2.0 or self._has_unsaved():
-            return
-        self.player.seek(target_pos, exact=True)
-        if getattr(self.cfg, "show_osd", True):
-            self.player.osd(f"Resumed at {fmt_time(target_pos)}", 1800)
+        self.queue_ctrl.apply_pending_resume()
 
     def _on_pause_changed(self, value):
         self._paused = bool(value)
@@ -1165,12 +750,7 @@ class MainWindow(QMainWindow):
         count = self.player.get("playlist-count", 0) or 0
         pos = self.player.get("playlist-pos", 0) or 0
         if count <= 1 or pos >= count - 1 or self._has_unsaved():
-            if not self._has_unsaved() and self.current_path:
-                from .queue_store import save_last_position
-
-                save_last_position(self.settings, "video", self.current_path, 0.0, self.duration)
-                if self.queue_store.active_id() is not None:
-                    self.queue_store.update_active_position(0.0)
+            self.queue_ctrl.reset_position_on_eof()
             self.player.set("pause", True)
 
     def _on_volume_or_mute(self, name: str, value):
@@ -1228,7 +808,7 @@ class MainWindow(QMainWindow):
         self._aspect_sync_pending = bool(getattr(self.cfg, "video_lock_aspect", False))
         self.placeholder.set_error("")
         self.reset_edit()
-        self._reset_scrub()
+        self.playback.reset_scrub()
         self.playback.reset_end_diagnostics()
         self._join_path_changed(value)
         if Path(value).is_file():
@@ -1283,37 +863,8 @@ class MainWindow(QMainWindow):
                 self._sync_locked_aspect()
 
     def _on_playlist_or_title(self, name: str):
-        if name == "playlist-pos" and self.queue_store.active_id() is not None:
-            pos = self.player.get("playlist-pos", -1)
-            branch = self.queue_store.active_branch()
-            if isinstance(pos, int) and pos >= 0 and branch is not None and branch["items"]:
-                bmap = getattr(self, "_queue_branch_map", None)
-                if bmap is not None and pos < len(bmap):
-                    mapped = bmap[pos]
-                    if mapped is not None and 0 <= mapped < len(branch["items"]):
-                        self.queue_store.update_active_index(mapped)
-                else:
-                    cur_fn = self.player.get(f"playlist/{pos}/filename", "") or ""
-                    if cur_fn:
-                        import os
-
-                        cur_norm = os.path.normcase(os.path.abspath(cur_fn))
-                        items = branch["items"]
-                        matched = None
-                        for i, p in enumerate(items):
-                            if os.path.normcase(os.path.abspath(p)) == cur_norm:
-                                matched = i
-                                break
-                        if matched is None:
-                            cur_name = Path(cur_fn).name.casefold()
-                            for i, p in enumerate(items):
-                                if Path(p).name.casefold() == cur_name and Path(p).is_file():
-                                    matched = i
-                                    break
-                        if matched is not None:
-                            self.queue_store.update_active_index(matched)
-                    elif pos < len(branch["items"]):
-                        self.queue_store.update_active_index(pos)
+        if name == "playlist-pos":
+            self.queue_ctrl.sync_playlist_pos()
         self._update_title()
         if name != "media-title":
             self._update_file_nav()
@@ -1375,54 +926,13 @@ class MainWindow(QMainWindow):
         self._sync_taskbar_state()
     def switch_file(self, step: int) -> None: self.playback.switch_file(step)
 
-    def delete_current_file(self) -> bool:
-        """Перенести текущее видео в Корзину (с подтверждением при первом разе) и перейти к следующему."""
-        if self.idle or not self.current_path:
-            return False
-        if self._export_running():
-            self.osd("Cannot delete while exporting")
-            return False
-        path = Path(self.current_path)
-        if not path.is_file():
-            return False
-        import os
-        from ..widgets.common import confirm_move_to_trash
-        from ..winintegration.shell import TrashCancelled, move_to_trash
-
-        if not confirm_move_to_trash(self, path, self.cfg):
-            return False
-
-        norm_target = os.path.normcase(str(path.resolve()))
-        remaining = [f for f in self.files if os.path.normcase(str(Path(f).resolve())) != norm_target]
-        next_file = remaining[min(self.file_index, len(remaining) - 1)] if remaining else None
-
-        # Освободить файловый дескриптор libmpv на Windows перед переносом в Корзину
-        self.player.cmd("stop")
-        deadline = time.monotonic() + 1.2
-        while time.monotonic() < deadline:
-            if bool(self.player.get("idle-active", False)) or not self.player.get("path"):
-                break
-            QApplication.processEvents()
-            time.sleep(0.02)
-
-        try:
-            move_to_trash(path, hwnd=int(self.winId()))
-        except TrashCancelled:
-            self.open_files([str(path)])
-            return False
-        except OSError as exc:
-            self.open_files([str(path)])
-            self.osd(f"Could not delete: {exc}")
-            return False
-
-        if next_file is not None:
-            self.open_files([next_file])
-        else:
-            self.close_video()
-        self.osd("Moved to Recycle Bin")
-        return True
+    def delete_current_file(self) -> bool: return self.files.delete_current_file()
     def _media_chrome_height(self) -> int:
-        if getattr(self, "layout_", None) is not None:
+        if getattr(self, "_sizemove_active", False):
+            cached = getattr(self, "_sizing_chrome_h", None)
+            if cached is not None:
+                return cached
+        elif getattr(self, "layout_", None) is not None:
             self.layout_.activate()
         if self.stack.height() > 0 and self.height() >= self.stack.height():
             return max(0, self.height() - self.stack.height())
@@ -1557,7 +1067,9 @@ class MainWindow(QMainWindow):
         self.editing._commit_frame_change(refresh_thumb=refresh_thumb, show_panel=show_panel)
     def undo(self) -> None: self.editing.undo()
     def revert_all(self) -> None: self.editing.revert_all()
-    def reset_edit(self) -> None: self.editing.reset_edit()
+    def reset_edit(self) -> None:
+        self.bar.clear_hover()
+        self.editing.reset_edit()
     def _update_edit(self) -> None: self.editing._update_edit()
     def _update_crop_card(self, live_norm=None, live_size=None) -> None:
         self.editing._update_crop_card(live_norm, live_size)
@@ -1620,6 +1132,8 @@ class MainWindow(QMainWindow):
     def _hud_shown(self) -> bool: return self.fullscreen._hud_shown()
     def _show_bar_temporarily(self) -> None: self.fullscreen._show_bar_temporarily()
     def _animate_hud(self, show: bool) -> None: self.fullscreen._animate_hud(show)
+    def _hide_mini_hud(self, *, animate: bool = False) -> None:
+        self.fullscreen._hide_mini_hud(animate=animate)
 
     # --- Saving ---
     def save_copy(self) -> None: self.saving.save_copy()
@@ -1902,13 +1416,12 @@ class MainWindow(QMainWindow):
             return
         self._quit_confirmed = False
         self._closing = True
+        self.bar.clear_hover()
         self._close_taskbar_controls()
         self.fullscreen.shutdown()
         if self.isFullScreen():
             self.exit_fullscreen()
-        if self.video_mini_active:
-            self._remember_mini()
-        geometry = self._video_mini_restore[1] if self.video_mini_active else self.saveGeometry()
+        geometry = self.video_mini.geometry_for_close()
         self.settings.setValue("geometry", geometry)
         raw_vol = self.player.get("volume", None)
         vol = int(self.bar.volume.value()) if raw_vol is None else int(round(raw_vol))

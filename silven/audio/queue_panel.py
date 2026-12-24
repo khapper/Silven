@@ -1066,6 +1066,15 @@ class QueueSidebar(QFrame):
     def show_playlists(self):
         self._tabs.setCurrentIndex(1)
 
+    def is_queue_tab(self) -> bool:
+        return self._tabs.currentIndex() == 0
+
+    def is_playlists_tab(self) -> bool:
+        return self._tabs.currentIndex() == 1
+
+    def sync_delegate(self) -> None:
+        self._delegate.sync()
+
     def _select_sidebar_page(self, index):
         self._sidebar_pages.setCurrentIndex(index)
         if index == 1 and self._sidebar_pages.count() > 1:

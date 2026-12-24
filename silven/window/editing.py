@@ -100,6 +100,13 @@ class EditController:
             self._edit.hide()
             self.host._fit_min_height()
 
+    def ensure_thumbnails(self) -> Thumbnailer:
+        """Общий кэш для полосы перемотки и карточек, даже до открытия монтажа."""
+        if self.thumbs is None:
+            self.thumbs = Thumbnailer(timer_ctx_of(self.host))
+            self.thumbs.ffmpeg = find_ffmpeg(LIB_DIR)
+        return self.thumbs
+
     def _build_edit(self) -> None:
         h = self.host
         st = h.edit_state
@@ -108,9 +115,7 @@ class EditController:
         e.set_slow_speed(h.cfg.slow_speed)
         e.set_export(fmt=h.cfg.export_format, target=h.cfg.target_mb or None,
                      mute=st.mute_export, ramp=h.cfg.ramp)
-        self.thumbs = Thumbnailer(timer_ctx_of(self.host))
-        self.thumbs.ffmpeg = find_ffmpeg(LIB_DIR)
-        self.thumbs.ready.connect(e.set_thumb)
+        self.ensure_thumbnails().ready.connect(e.set_thumb)
         h._bottom_layout.insertWidget(0, e)
         self._edit = e
         e.set_in.connect(h.mark_in)
@@ -381,8 +386,8 @@ class EditController:
         self._thumb_keys = {}
         if self.thumbs is not None:
             self.thumbs.cancel_running()
-        if self._edit is not None and self.thumbs is not None:
             self.thumbs.clear()
+        if self._edit is not None:
             for slot in ("in", "out", "crop"):
                 self._edit.set_thumb(slot, None)
         if had_mute and self._edit is not None:

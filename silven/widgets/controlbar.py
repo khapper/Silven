@@ -20,6 +20,7 @@ from .common import (
     fmt_time,
     set_prop,
 )
+from .seek_preview import SeekPreview
 from .sliders import AppleSlider, SeekSlider, SpeedSlider, add_slider
 
 
@@ -173,7 +174,7 @@ class ControlBar(QWidget):
 
         self.seek = SeekSlider(precise=True)
         self.seek.setFixedHeight(20)
-        self.seek.setToolTip("Drag up while seeking for finer control")
+        self.seek.setAccessibleDescription("Drag up while seeking for finer control")
         self.seek.sliderPressed.connect(self._on_seek_pressed)
         self.seek.sliderMoved.connect(self._on_seek_moved)
         self.seek.sliderReleased.connect(self._on_seek_released)
@@ -191,6 +192,7 @@ class ControlBar(QWidget):
         self.hover_time = QLabel(self, objectName="HoverTime")
         self.hover_time.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.hover_time.hide()
+        self.preview = SeekPreview(self)
         self.seek.hovered.connect(self._show_hover_time)
 
         grid = self.grid = QGridLayout(self)
@@ -211,9 +213,17 @@ class ControlBar(QWidget):
         self._update_responsive()
         self._update_time()
 
+    def clear_hover(self):
+        self.hover_time.hide()
+        self.preview.reset()
+
+    def hideEvent(self, e):
+        self.clear_hover()
+        super().hideEvent(e)
+
     def _show_hover_time(self, x: float, seconds: float):
         if x < 0 or self._duration <= 0:
-            self.hover_time.hide()
+            self.clear_hover()
             return
         suffix = f" · {self.seek.factor:.0%}" if self.seek.factor < 1 else ""
         self.hover_time.setText(fmt_time(seconds, bool(suffix)) + suffix)
@@ -224,6 +234,8 @@ class ControlBar(QWidget):
         self.hover_time.move(left, max(0, pt.y() - h + 2))
         self.hover_time.show()
         self.hover_time.raise_()
+        if not self.dragging:
+            self.preview.follow(QPoint(pt.x(), self.hover_time.y()), seconds)
 
     def minimumSizeHint(self) -> QSize:
         return QSize(220 if self._mini else 480, 38 if self._inline_seek else (46 if self._mini else 48))
@@ -455,6 +467,7 @@ class ControlBar(QWidget):
             self.volume_changed.emit(v)
 
     def _on_seek_pressed(self):
+        self.preview.reset()
         pos = self.seek.seconds_at(self.seek.value())
         self._position = pos
         self._update_time()
@@ -478,11 +491,15 @@ class ControlBar(QWidget):
         return self.seek.isSliderDown()
 
     def set_duration(self, d: float | None):
+        if not d or d != self._duration:
+            self.clear_hover()
         self._duration = d or 0.0
         self._apply_range()
 
     def set_view(self, view: tuple[float, float] | None):
         """Показывать на полосе только отрезок view (секунды) или всё видео (None)."""
+        if view != self._view:
+            self.clear_hover()
         self._view = view
         set_prop(self.seek, "zoomed", "true" if view else "false")
         for lbl in (self.time, self.time_right):

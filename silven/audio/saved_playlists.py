@@ -1508,6 +1508,9 @@ class SavedPlaylistsPane(QWidget):
         menu.exec(QCursor.pos())
         menu.deleteLater()
 
+    def add_paths_to(self, playlist_id: str, paths):
+        self._add_paths_to(playlist_id, paths)
+
     def _add_paths_to(self, playlist_id: str, paths):
         saved, _ = self._store_change(self.store.update, playlist_id, add=paths)
         if not saved:

@@ -9,10 +9,10 @@ from PySide6.QtGui import QCursor, QPainter, QPen, QPixmap
 
 
 def hit_test(layer, point, scale):
-    local = layer._to_local(point)
+    local = layer.to_local(point)
     rect = layer.rect
     # Маленький объект сохраняет доступный центр для перемещения.
-    radius = min(7 / scale, min(rect.width(), rect.height()) * .27)
+    radius = min(7 / scale, min(rect.width(), rect.height()) * 0.27)
     hit = layer.hit_handle(point, radius)
     if hit:
         return hit
@@ -23,7 +23,13 @@ def hit_test(layer, point, scale):
     return None
 
 
-def rotation_cursor():
+_ROTATE_CURSOR: QCursor | None = None
+
+
+def rotation_cursor() -> QCursor:
+    global _ROTATE_CURSOR
+    if _ROTATE_CURSOR is not None:
+        return _ROTATE_CURSOR
     pix = QPixmap(28, 28)
     pix.fill(Qt.transparent)
     p = QPainter(pix)
@@ -34,14 +40,13 @@ def rotation_cursor():
         p.drawLine(23, 14, 18, 10)
         p.drawLine(23, 14, 26, 8)
     p.end()
-    return QCursor(pix, 14, 14)
+    _ROTATE_CURSOR = QCursor(pix, 14, 14)
+    return _ROTATE_CURSOR
 
 
 def hover_cursor(view, hit):
     if hit == "rotate":
-        if not hasattr(view, "_rotate_cursor"):
-            view._rotate_cursor = rotation_cursor()
-        view.setCursor(view._rotate_cursor)
+        view.setCursor(rotation_cursor())
     elif hit == "body":
         view.setCursor(Qt.SizeAllCursor)
     elif hit:

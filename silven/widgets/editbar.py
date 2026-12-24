@@ -169,11 +169,20 @@ class StatusIcon(QWidget):
 
     def set_kind(self, kind: str):
         self.kind = kind
-        if kind == "busy":
+        if kind == "busy" and self.isVisible():
             self._timer.start()
         else:
             self._timer.stop()
         self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.kind == "busy":
+            self._timer.start()
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
 
     def _tick(self):
         self._angle = (self._angle + 6) % 360

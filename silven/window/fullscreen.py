@@ -86,10 +86,15 @@ class FullscreenController:
             # когда Qt уже закончил менять окно, — тут и возвращаем режим.
             if h.on_top and not h.isMinimized():
                 self._apply_on_top()
-        if obj is h and event.type() in (QEvent.WindowStateChange, QEvent.Show):
-            if h.video_mini_active and h.isVisible() and not h.isMinimized() and not self._mini_poll.isActive():
-                self._mini_poll.start()
-            elif self._window_hud and h.isVisible() and not h.isMinimized() and not self._win_poll.isActive():
+        if (obj is h and event.type() in (QEvent.WindowStateChange, QEvent.Show)
+                and h.isVisible() and not h.isMinimized()):
+            if h.isFullScreen():
+                if not self._fs_poll.isActive():
+                    self._fs_poll.start()
+            elif h.video_mini_active:
+                if not self._mini_poll.isActive():
+                    self._mini_poll.start()
+            elif self._window_hud and not self._win_poll.isActive():
                 self._win_poll.start()
         if h.crop_ctrl.cropping and event.type() in (QEvent.Move, QEvent.Resize, QEvent.WindowStateChange):
             if h.isMinimized():
@@ -420,16 +425,24 @@ class FullscreenController:
             return False
         return self._mini_window_unobscured(pos)
 
+    def _suspend_hud_poll(self, timer: QTimer) -> bool:
+        # После скрытия опрос возобновит Show/WindowStateChange. Диалог этих событий не даёт.
+        hidden = not self.host.isVisible() or self.host.isMinimized()
+        if hidden:
+            timer.stop()
+        if not hidden and QApplication.activeModalWidget() is None:
+            return False
+        if self._hud_anim is not None:
+            self._hud_anim.stop()
+        if self._hud_shown():
+            self.hud_win.hide()
+        return True
+
     def _poll_fullscreen_cursor(self) -> None:
-        h = self.host
-        if not h.isFullScreen():
+        if not self.host.isFullScreen():
             self._fs_poll.stop()
             return
-        if QApplication.activeModalWidget() is not None:
-            if self._hud_shown():
-                if self._hud_anim is not None:
-                    self._hud_anim.stop()
-                self.hud_win.hide()
+        if self._suspend_hud_poll(self._fs_poll):
             return
         if self._hud_wanted():
             self._show_bar_temporarily()
@@ -591,11 +604,7 @@ class FullscreenController:
         if not self._window_hud or h.isFullScreen() or h.video_mini_active:
             self._win_poll.stop()
             return
-        if not h.isVisible() or h.isMinimized() or QApplication.activeModalWidget() is not None:
-            if self._hud_shown():
-                if self._hud_anim is not None:
-                    self._hud_anim.stop()
-                self.hud_win.hide()
+        if self._suspend_hud_poll(self._win_poll):
             return
         if h._edit_visible() or h.crop_ctrl.cropping or self._window_hud_wanted():
             self._show_window_hud()

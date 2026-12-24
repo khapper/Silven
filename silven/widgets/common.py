@@ -309,6 +309,7 @@ def confirm_move_to_trash(parent: QWidget, path, settings) -> bool:
     box.addButton(QMessageBox.Cancel)
     box.setDefaultButton(move_btn)
     box.exec()
+    box.deleteLater()
     if box.clickedButton() is not move_btn:
         return False
     if cb.isChecked():

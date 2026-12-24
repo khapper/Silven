@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QSizePolicy,
     QToolButton,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -383,10 +384,10 @@ class MiniPlayerBar(QWidget):
         # Единая сетка 2×7 гарантирует строго общую вертикальную ось для нижних и верхних контролов
         grid = QGridLayout(self)
         if not single_row:
-            grid.setContentsMargins(10, 10, 10, 10)
+            grid.setContentsMargins(10, 8, 10, 8)
             grid.setHorizontalSpacing(0)
-            grid.setVerticalSpacing(6)
-            grid.setRowMinimumHeight(0, 22)
+            grid.setVerticalSpacing(3)
+            grid.setRowMinimumHeight(0, 29)
             grid.setRowMinimumHeight(1, 30)
             grid.setColumnMinimumWidth(1, 8)
             grid.setColumnMinimumWidth(2, 125)
@@ -411,8 +412,21 @@ class MiniPlayerBar(QWidget):
             parent=self,
         )
         self.title_lbl.setMinimumWidth(80)
-        self.title_lbl.setFixedHeight(22)
+        self.title_lbl.setFixedHeight(16)
         self.title_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+        self.artist_lbl = MarqueeLabel(
+            "",
+            align=Qt.AlignLeft,
+            font_px=10,
+            weight=QFont.Normal,
+            color=theme.SECONDARY,
+            hint_max_w=125,
+            parent=self,
+        )
+        self.artist_lbl.setMinimumWidth(80)
+        self.artist_lbl.setFixedHeight(13)
+        self.artist_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
         ctrl = QHBoxLayout()
         ctrl.setContentsMargins(0, 0, 0, 0)
@@ -465,6 +479,7 @@ class MiniPlayerBar(QWidget):
         vol_row.addWidget(self.vol, 0, Qt.AlignVCenter)
         if single_row:
             self.title_lbl.hide()
+            self.artist_lbl.hide()
             self.min_btn.hide()
             self.close_btn.hide()
             self.separator.setFixedHeight(24)
@@ -498,7 +513,12 @@ class MiniPlayerBar(QWidget):
             grid.addLayout(prog_row, 1, 0)
         else:
             grid.addWidget(self.cover, 0, 0, 2, 1, Qt.AlignCenter)
-            grid.addWidget(self.title_lbl, 0, 2, Qt.AlignVCenter)
+            meta_col = QVBoxLayout()
+            meta_col.setContentsMargins(0, 0, 0, 0)
+            meta_col.setSpacing(0)
+            meta_col.addWidget(self.title_lbl)
+            meta_col.addWidget(self.artist_lbl)
+            grid.addLayout(meta_col, 0, 2, Qt.AlignVCenter)
             grid.addLayout(ctrl, 1, 2)
             grid.addWidget(self.separator, 0, 4, 2, 1, Qt.AlignCenter)
             win_row = QHBoxLayout()
@@ -544,8 +564,9 @@ class MiniPlayerBar(QWidget):
         b.setFocusPolicy(Qt.NoFocus)
         return b
 
-    def set_title(self, text: str):
+    def set_title(self, text: str, artist: str = ""):
         self.title_lbl.setText(text or "No audio loaded")
+        self.artist_lbl.setText(artist or "")
 
     def set_paused(self, paused: bool):
         self.play_btn.setText(theme.icon("play" if paused else "pause"))

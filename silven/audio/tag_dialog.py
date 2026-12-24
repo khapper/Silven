@@ -54,6 +54,9 @@ class CoverArtCard(QWidget):
         self._is_folder_cover = False
         self._press_pos: QPointF | None = None
 
+    def cover_image(self) -> QImage:
+        return self._image
+
     def cover_rect(self) -> QRectF:
         """Фактический прямоугольник самой квадратной обложки (без свободных полей вокруг)."""
         side = max(min(self.width() - 12, self.height() - 18), 80)

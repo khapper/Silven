@@ -42,6 +42,13 @@ class PlaybackController:
         self._speed_cache_key: Any = None
         self._speed_cache_pieces: list[Any] = []
         self._frame_step_until = 0.0
+        self._scrub_timer: QTimer | None = None
+        self._scrub_dragging = False
+        self._scrub_paused = False
+        self._scrub_was_playing = False
+        self._scrub_last_target: float | None = None
+        self._scrub_last_time: float = 0.0
+        self._scrub_pending: float | None = None
 
     def invalidate_speed(self) -> None:
         self._in_slow = None
@@ -481,3 +488,83 @@ class PlaybackController:
             h.player.osd(f"Screenshot saved  ·  {h.cfg.screenshots_path().name}")
         else:
             h.player.osd("Couldn’t save screenshot")
+
+    # ======================================================================
+    # Перемотка и плавный скраббинг
+    # ======================================================================
+    def _ensure_scrub_timer(self) -> QTimer:
+        if self._scrub_timer is None:
+            ctx = timer_ctx_of(self.host)
+            self._scrub_timer = QTimer(ctx) if ctx is not None else QTimer()
+            self._scrub_timer.setSingleShot(True)
+            self._scrub_timer.setInterval(0)
+            self._scrub_timer.timeout.connect(self._on_scrub_timeout)
+        return self._scrub_timer
+
+    def on_seek_pressed(self, seconds: float) -> None:
+        h = self.host
+        self.cancel_restart()
+        if self._scrub_timer is not None:
+            self._scrub_timer.stop()
+        self._scrub_dragging = False
+        self._scrub_paused = False
+        self._scrub_was_playing = not bool(h.player.get("pause", False)) and not h.idle
+        self._scrub_last_target = seconds
+        self._scrub_last_time = time.monotonic()
+        self._scrub_pending = None
+        self.clear_cut_seek()
+        h.player.seek_to(seconds, fast=False)
+
+    def on_seek_dragged(self, seconds: float) -> None:
+        h = self.host
+        self.clear_cut_seek()
+        if not self._scrub_dragging:
+            self._scrub_dragging = True
+            if self._scrub_was_playing and not self._scrub_paused:
+                self._scrub_paused = True
+                h.player.set("pause", True)
+
+        self._scrub_pending = seconds
+        now = time.monotonic()
+        elapsed = now - self._scrub_last_time
+        timer = self._ensure_scrub_timer()
+        if elapsed >= 0.035:
+            timer.stop()
+            self._dispatch_scrub_seek(seconds)
+        elif not timer.isActive():
+            rem_ms = int(max((0.035 - elapsed) * 1000, 1))
+            timer.start(rem_ms)
+
+    def _on_scrub_timeout(self) -> None:
+        if self._scrub_pending is not None:
+            t = self._scrub_pending
+            self._scrub_pending = None
+            self._dispatch_scrub_seek(t)
+
+    def _dispatch_scrub_seek(self, seconds: float) -> None:
+        self.clear_cut_seek()
+        self._scrub_last_time = time.monotonic()
+        self._scrub_last_target = seconds
+        self.host.player.seek_to(seconds, fast=False)
+
+    def on_seek_released(self, seconds: float) -> None:
+        if self._scrub_timer is not None:
+            self._scrub_timer.stop()
+        self._scrub_pending = None
+
+        if self._scrub_last_target is None or abs(self._scrub_last_target - seconds) > 0.005:
+            self._dispatch_scrub_seek(seconds)
+
+        if self._scrub_paused:
+            self.host.player.set("pause", False)
+
+        self._scrub_dragging = False
+        self._scrub_paused = False
+
+    def reset_scrub(self) -> None:
+        if self._scrub_timer is not None:
+            self._scrub_timer.stop()
+        self._scrub_dragging = False
+        self._scrub_paused = False
+        self._scrub_pending = None
+        self._scrub_last_target = None

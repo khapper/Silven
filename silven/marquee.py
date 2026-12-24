@@ -6,18 +6,19 @@ import math
 import time
 
 from PySide6.QtCore import QObject, QRect, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
 from . import theme
 
 MARQUEE_FPS_CHOICES = (24, 30, 40, 60)
 MARQUEE_DEFAULT_FPS = 40
-MARQUEE_INTERVAL_MS = round(1000 / MARQUEE_DEFAULT_FPS)
-MARQUEE_SPEED_PX_S = 22.0
+MARQUEE_INTERVAL_MS = 1000 // MARQUEE_DEFAULT_FPS
+MARQUEE_SPEED_PX_S = 24.0
 MARQUEE_CUR_PAUSE_S = 1.4
 MARQUEE_HOVER_PAUSE_S = 0.45
 MARQUEE_GAP = "     •     "
+_EDGE_FADE_PX = 10.0
 _STRIP_CACHE_MAX = 32
 _TEXT_WIDTH_CACHE_MAX = 512
 _strip_cache: OrderedDict[tuple, tuple[QPixmap, float, float]] = OrderedDict()
@@ -50,7 +51,7 @@ def set_marquee_fps(fps: int) -> int:
     except (TypeError, ValueError):
         clamped = MARQUEE_DEFAULT_FPS
     _marquee_fps = clamped
-    interval = max(10, round(1000 / clamped))
+    interval = max(10, 1000 // clamped)
     if _shared_clock is not None:
         try:
             _shared_clock._timer.setInterval(interval)
@@ -73,7 +74,7 @@ class _MarqueeClock(QObject):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._handles: list[MarqueeTickHandle] = []
-        self._timer = QTimer(self, interval=max(10, round(1000 / _marquee_fps)))
+        self._timer = QTimer(self, interval=max(10, 1000 // _marquee_fps))
         self._timer.setTimerType(Qt.PreciseTimer)
         self._timer.timeout.connect(self._dispatch)
 
@@ -194,6 +195,42 @@ def _cached_marquee_strip(
     return val
 
 
+def _marquee_offset_px(cycle_w: float, t0: float, pause_s: float) -> float:
+    """Текущее смещение бегущей строки в логических пикселях с учётом паузы в начале цикла."""
+    if cycle_w <= 0.0:
+        return 0.0
+    loop_s = pause_s + cycle_w / MARQUEE_SPEED_PX_S
+    elapsed = max(0.0, _now_for_marquee() - t0) % loop_s
+    return 0.0 if elapsed < pause_s else (elapsed - pause_s) * MARQUEE_SPEED_PX_S
+
+
+def _draw_faded_slice(painter: QPainter, rf: QRectF, pm: QPixmap, src_x: float, dpr: float, fade_left: bool) -> None:
+    """Отрисовать видимый срез бегущей строки с мягким затуханием по краям (работает на любом фоне)."""
+    w_px = max(1, int(round(rf.width() * dpr)))
+    h_px = max(1, int(round(rf.height() * dpr)))
+    buf = QPixmap(w_px, h_px)
+    buf.setDevicePixelRatio(dpr)
+    buf.fill(Qt.transparent)
+    bp = QPainter(buf)
+    src = QRectF(src_x, 0.0, rf.width() * dpr, rf.height() * dpr)
+    bp.drawPixmap(QRectF(0.0, 0.0, rf.width(), rf.height()), pm, src)
+    fade_w = min(_EDGE_FADE_PX, rf.width() * 0.25)
+    if fade_w >= 2.0:
+        grad = QLinearGradient(0.0, 0.0, rf.width(), 0.0)
+        frac = fade_w / rf.width()
+        if fade_left:
+            grad.setColorAt(0.0, QColor(0, 0, 0, 0))
+            grad.setColorAt(frac, QColor(0, 0, 0, 255))
+        else:
+            grad.setColorAt(0.0, QColor(0, 0, 0, 255))
+        grad.setColorAt(max(frac, 1.0 - frac), QColor(0, 0, 0, 255))
+        grad.setColorAt(1.0, QColor(0, 0, 0, 0))
+        bp.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+        bp.fillRect(QRectF(0.0, 0.0, rf.width(), rf.height()), grad)
+    bp.end()
+    painter.drawPixmap(rf.topLeft(), buf)
+
+
 def draw_marquee_text(
     painter: QPainter,
     rect: QRect | QRectF,
@@ -229,13 +266,10 @@ def draw_marquee_text(
         dpr = max(1.0, float(dev.devicePixelRatioF())) if dev is not None else 1.0
         height_px = max(1, int(round(rf.height())))
         pm, cycle_w, _ = _cached_marquee_strip(text, font, color, dpr, height_px)
-        loop_s = pause_s + cycle_w / MARQUEE_SPEED_PX_S
-        elapsed = max(0.0, _now_for_marquee() - t0) % loop_s
-        dx = 0.0 if elapsed < pause_s else (elapsed - pause_s) * MARQUEE_SPEED_PX_S
+        dx = _marquee_offset_px(cycle_w, t0, pause_s)
         # Привязка к физическому пикселю DPR убирает чередование «резко/мыльно» на медленной прокрутке.
         src_x = float(round(dx * dpr))
-        src = QRectF(src_x, 0.0, rf.width() * dpr, rf.height() * dpr)
-        painter.drawPixmap(rf, pm, src)
+        _draw_faded_slice(painter, rf, pm, src_x, dpr, fade_left=dx > 0.5)
     painter.restore()
 
 
@@ -264,6 +298,7 @@ class MarqueeLabel(QWidget):
         self._pause_s = float(pause_s)
         self._marquee_enabled = True
         self._t0 = time.monotonic()
+        self._last_src_x: float | None = None
 
         f = QFont(theme.UI_FAMILY)
         f.setPixelSize(font_px)
@@ -282,18 +317,21 @@ class MarqueeLabel(QWidget):
         if val != self._text:
             self._text = val
             self._t0 = time.monotonic()
+            self._last_src_x = None
             self.updateGeometry()
         self._sync_timer()
         self.update()
 
     def set_color(self, color: str | QColor) -> None:
         self._color = QColor(color)
+        self._last_src_x = None
         self.update()
 
     def set_max_text_width(self, max_w: int):
         w = max(80, int(max_w))
         if w != self._max_w:
             self._max_w = w
+            self._last_src_x = None
             self.setMaximumWidth(w)
             self.updateGeometry()
             self._sync_timer()
@@ -317,13 +355,20 @@ class MarqueeLabel(QWidget):
 
     def set_marquee_enabled(self, enabled: bool) -> None:
         self._marquee_enabled = bool(enabled)
+        self._last_src_x = None
         self._sync_timer()
         self.update()
 
     def _tick(self):
         if self.window().isMinimized() or not self.isVisible():
             self._timer.stop()
-        elif time.monotonic() - self._t0 >= self._pause_s:
+            return
+        cycle_w = measure_text_width(self._text + MARQUEE_GAP, self.font())
+        dx = _marquee_offset_px(cycle_w, self._t0, self._pause_s)
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        src_x = float(round(dx * dpr))
+        if src_x != self._last_src_x:
+            self._last_src_x = src_x
             self.update()
 
     def _sync_timer(self):
@@ -335,6 +380,7 @@ class MarqueeLabel(QWidget):
 
     def showEvent(self, e):
         super().showEvent(e)
+        self._last_src_x = None
         self._sync_timer()
         # При восстановлении Qt может показать дочерний виджет до снятия WindowMinimized.
         if self.window().isMinimized():
@@ -346,6 +392,7 @@ class MarqueeLabel(QWidget):
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        self._last_src_x = None
         self._sync_timer()
 
     def paintEvent(self, e):

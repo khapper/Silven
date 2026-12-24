@@ -60,4 +60,4 @@ def __getattr__(name: str):
 
 def _pyinstaller_bundle_hints():  # pragma: no cover
     """Статические ссылки для PyInstaller: ленивый __getattr__ не виден анализатору."""
-    from . import common, controlbar, editbar, editcards, encoderchoices, fade, home, magic, sliders, video  # noqa: F401
+    from . import common, controlbar, editbar, editcards, encoderchoices, fade, home, magic, seek_preview, sliders, video  # noqa: F401

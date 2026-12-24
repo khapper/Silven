@@ -23,6 +23,8 @@ _EXPORTS: dict[str, str] = {
     "FileController": ".files",
     "SaveController": ".saving",
     "JoinController": ".joining",
+    "VideoMiniController": ".video_mini",
+    "VideoQueueController": ".queue_controller",
 }
 
 __all__ = list(_EXPORTS)
@@ -55,7 +57,9 @@ def _pyinstaller_bundle_hints():  # pragma: no cover
         main,
         playback,
         ports,
+        queue_controller,
         queue_store,
         saving,
+        video_mini,
         video_queue,
     )

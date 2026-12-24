@@ -1,16 +1,19 @@
 """Qt and playback effects used by the file controller."""
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from .. import APP_NAME
 from ..media import PLAYLIST_EXTS, VIDEO_AND_AUDIO_EXTS
-from ..widgets.common import restore_minimized
+from ..widgets.common import confirm_move_to_trash, restore_minimized
+from ..winintegration.shell import TrashCancelled, move_to_trash
 from .common import pick_open_files, same_file
-from .ports import FileEditChoice, PendingFileEdits
+from .ports import FileEditChoice, PendingFileEdits, TrashStatus
 
 if TYPE_CHECKING:
     from .main import MainWindow
@@ -61,6 +64,7 @@ class QtFileHost:
         box.addButton("Cancel", QMessageBox.RejectRole)
         box.setDefaultButton(save)
         box.exec()
+        box.deleteLater()
         clicked = box.clickedButton()
         if clicked is save:
             return FileEditChoice.SAVE_COPY
@@ -162,3 +166,121 @@ class QtFileHost:
 
     def add_subtitle(self, path: str) -> None:
         self._window.add_subtitle(path)
+
+    def confirm_move_to_trash(self, path: Path) -> bool:
+        return confirm_move_to_trash(self._window, path, self._window.cfg)
+
+    def prepare_delete_advance(self, path: Path) -> Callable[[], None]:
+        window = self._window
+
+        def close_after_delete() -> None:
+            if window.video_mini_active:
+                window.exit_video_mini()
+            window.files.close_video_now()
+
+        # 1. Активная ветка очереди
+        branch = window.queue_store.active_branch()
+        if branch is not None:
+            branch_id = str(branch["id"])
+            orig_items = list(branch["items"])
+            cur_idx = next(
+                (i for i, p in enumerate(orig_items) if same_file(p, str(path))),
+                int(branch.get("current_index", 0) or 0),
+            )
+
+            def advance_queue() -> None:
+                active = window.queue_store.active_branch()
+                if active is None or str(active["id"]) != branch_id:
+                    close_after_delete()
+                    return
+                items = [p for p in active["items"] if not same_file(p, str(path))]
+                available = [(i, p) for i, p in enumerate(items) if Path(p).is_file()]
+                if not available:
+                    window.queue_store.set_items(branch_id, items)
+                    window.leave_video_queue()
+                    close_after_delete()
+                    return
+                branch_map, paths = map(list, zip(*available))
+                target_pos = next((pos for pos, idx in enumerate(branch_map) if idx >= cur_idx), len(branch_map) - 1)
+                window.queue_store.set_items(branch_id, items, current_index=branch_map[target_pos])
+                window.play_queue_branch(paths, target_pos, branch_map=branch_map)
+
+            return advance_queue
+
+        # 2. Многофайловый плейлист mpv (вне очереди)
+        count = int(window.player.get("playlist-count", 0) or 0)
+        if count > 1:
+            pos = int(window.player.get("playlist-pos", 0) or 0)
+            entries = [str(window.player.get(f"playlist/{i}/filename", "") or "") for i in range(count)]
+            remaining = [p for p in entries if p and not same_file(p, str(path))]
+            if remaining:
+                next_idx = min(max(pos, 0), len(remaining) - 1)
+
+                def advance_playlist() -> None:
+                    if next_idx == 0:
+                        window.open_files(remaining)
+                    else:
+                        window.play_queue_branch(remaining, next_idx, branch_map=None)
+
+                return advance_playlist
+            return close_after_delete
+
+        # 3. Обычный режим папки
+        items, raw_pos = window.playback._neighbors()
+        remaining_folder = [str(f) for f in items if f is not None and not same_file(str(f), str(path))]
+        if not remaining_folder:
+            return close_after_delete
+        idx = int(raw_pos) if raw_pos == int(raw_pos) else int(raw_pos + 0.5)
+        next_file = remaining_folder[min(max(idx, 0), len(remaining_folder) - 1)]
+        return lambda: window.open_files([next_file])
+
+    def release_media_for_delete(self) -> Callable[[], None]:
+        window = self._window
+        player = window.player
+        path = window.current_path
+        position = window.now()
+        paused = bool(player.get("pause", False))
+        index = int(player.get("playlist-pos", 0) or 0)
+        entries = [item.get("filename") for item in player.get("playlist", [])]
+        count = len(entries)
+
+        def restore() -> None:
+            # Монтаж и привязка очереди остаются в окне. Обычное открытие сбросило бы их.
+            if not path or window.current_path != path or window._closing:
+                return
+
+            def resume() -> None:
+                if window.current_path == path and same_file(player.get("path"), path):
+                    if position > 0:
+                        player.seek_to(position)
+                    player.set("pause", paused)
+
+            player.file_loaded.connect(resume, Qt.SingleShotConnection)
+            player.load([path])
+            if 0 <= index < count and all(entries) and same_file(entries[index], path):
+                for entry in entries[index + 1:]:
+                    player.cmd("loadfile", entry, "append")
+                for i, entry in enumerate(entries[:index]):
+                    player.cmd("loadfile", entry, "append")
+                    player.cmd("playlist-move", count - index + i, i)
+
+        window.bar.clear_hover()
+        if window.editing.thumbs is not None:
+            window.editing.thumbs.cancel_running()
+        window.player.cmd("stop")
+        deadline = time.monotonic() + 1.2
+        while time.monotonic() < deadline:
+            if bool(window.player.get("idle-active", False)) or not window.player.get("path"):
+                break
+            QApplication.processEvents()
+            time.sleep(0.02)
+        return restore
+
+    def move_to_trash(self, path: Path) -> tuple[TrashStatus, str]:
+        try:
+            move_to_trash(path, hwnd=int(self._window.winId()))
+        except TrashCancelled:
+            return TrashStatus.CANCELLED, ""
+        except OSError as exc:
+            return TrashStatus.ERROR, str(exc)
+        return TrashStatus.OK, ""

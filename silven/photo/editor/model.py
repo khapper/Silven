@@ -1,417 +1,15 @@
-"""Редактор слоёв, кисть, палитра, пипетка, ластик, свободный поворот и обрезка для режима фото."""
+"""Модель двухслойного редактора фото (PhotoEditor): история, мазки, аннотации, геометрия, flatten."""
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
 
 from PySide6.QtCore import QPointF, QRect, QRectF, QSettings, Qt
-from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QTransform
 
-from .photo_draw import (
-    DRAW_TOOLS,
-    TextStyle,
-    TextBox,
-    LiveShape,
-    paint_live_shape,
-    paint_text_box,
-    StrokeTiles,
-)
-
-def _rotate_point(pt: QPointF, center: QPointF, degrees: float) -> QPointF:
-    if abs(degrees) < 1e-6:
-        return pt
-    rad = math.radians(degrees)
-    c, s = math.cos(rad), math.sin(rad)
-    dx, dy = pt.x() - center.x(), pt.y() - center.y()
-    return QPointF(center.x() + dx * c - dy * s, center.y() + dx * s + dy * c)
-
-
-def _mapped_annotation(original, transform):
-    obj = original.copy()
-    scale = math.hypot(transform.m11(), transform.m12())
-    degrees = math.degrees(math.atan2(transform.m12(), transform.m11()))
-    if isinstance(obj, TextBox):
-        center = transform.map(obj.rect.center())
-        obj.rect.setSize(obj.rect.size() * scale)
-        obj.rect.moveCenter(center)
-        obj.style.font_size = max(6, round(obj.style.font_size * scale))
-        obj.angle += degrees
-    else:
-        obj.stroke_width *= scale
-        if obj.kind in ("arrow", "line"):
-            obj.p1, obj.p2 = transform.map(obj.p1), transform.map(obj.p2)
-        else:
-            center = obj.rect().center()
-            obj.p1 = transform.map(center) + (obj.p1 - center) * scale
-            obj.p2 = transform.map(center) + (obj.p2 - center) * scale
-            obj.angle += degrees
-    return obj
-
-
-@dataclass
-class OverlayLayer:
-    """Верхний слой (картинка, наложенная поверх основного фото)."""
-
-    image: QImage
-    rect: QRectF  # положение и размер в координатах базового холста
-    angle: float = 0.0
-    pristine: QImage | None = None
-    annotations: tuple[tuple[TextBox | LiveShape, QTransform], ...] = ()
-
-    def canvas_to_pixels(self):
-        center = self.rect.center()
-        transform = QTransform()
-        transform.translate(self.image.width() / 2, self.image.height() / 2)
-        transform.scale(self.image.width() / self.rect.width(), self.image.height() / self.rect.height())
-        transform.rotate(-self.angle)
-        transform.translate(-center.x(), -center.y())
-        return transform
-
-    def remap_annotations(self, transform):
-        self.annotations = tuple((obj, mapping * transform) for obj, mapping in self.annotations)
-
-    def paint_annotations(self, painter, target, skip=None):
-        if not self.annotations:
-            return
-        painter.save()
-        painter.setClipRect(target, Qt.IntersectClip)
-        painter.translate(target.topLeft())
-        painter.scale(target.width() / self.image.width(), target.height() / self.image.height())
-        for index, (obj, mapping) in enumerate(self.annotations):
-            if index == skip:
-                continue
-            painter.save()
-            painter.setTransform(mapping, True)
-            draw = paint_text_box if isinstance(obj, TextBox) else paint_live_shape
-            draw(painter, obj)
-            painter.restore()
-        painter.restore()
-
-    def canvas_objects(self):
-        inverse = self.canvas_to_pixels().inverted()[0]
-        return tuple(_mapped_annotation(obj, mapping * inverse) for obj, mapping in self.annotations)
-
-    def copy(self) -> OverlayLayer:
-        return OverlayLayer(
-            annotations=self.annotations,
-            image=QImage(self.image),
-            rect=QRectF(self.rect),
-            angle=self.angle,
-            pristine=QImage(self.pristine) if self.pristine is not None else None,
-        )
-
-    def _to_local(self, img_pt: QPointF) -> QPointF:
-        return _rotate_point(img_pt, self.rect.center(), -self.angle)
-
-    def hit_handle(self, img_pt: QPointF, radius: float) -> str | None:
-        """Определить, попал ли курсор в угловой маркер, тело слоя или мимо."""
-        local_pt = self._to_local(img_pt)
-        corners = (
-            ("tl", self.rect.topLeft()),
-            ("tr", self.rect.topRight()),
-            ("bl", self.rect.bottomLeft()),
-            ("br", self.rect.bottomRight()),
-        )
-        r2 = radius * radius
-        for name, c in corners:
-            dx = local_pt.x() - c.x()
-            dy = local_pt.y() - c.y()
-            if dx * dx + dy * dy <= r2:
-                return name
-        if self.rect.contains(local_pt):
-            return "body"
-        return None
-
-    def resize_from_corner(
-        self,
-        corner: str,
-        start_rect: QRectF,
-        img_pt: QPointF,
-        keep_aspect: bool = True,
-        min_size: float = 16.0,
-    ) -> None:
-        """Изменить размер слоя перетаскиванием углового маркера с фиксацией противоположного угла."""
-        anchor_map = {
-            "tl": start_rect.bottomRight(),
-            "tr": start_rect.bottomLeft(),
-            "bl": start_rect.topRight(),
-            "br": start_rect.topLeft(),
-        }
-        anchor_local = anchor_map[corner]
-        anchor_world = _rotate_point(anchor_local, start_rect.center(), self.angle)
-        rel = _rotate_point(img_pt, anchor_world, -self.angle) - anchor_world
-        dx = rel.x()
-        dy = rel.y()
-        sx = -1.0 if corner in ("tl", "bl") else 1.0
-        sy = -1.0 if corner in ("tl", "tr") else 1.0
-
-        w = max(min_size, dx * sx)
-        h = max(min_size, dy * sy)
-        if keep_aspect and start_rect.width() > 0 and start_rect.height() > 0:
-            aspect = start_rect.width() / start_rect.height()
-            if w / max(h, 1e-6) >= aspect:
-                h = max(min_size, w / aspect)
-                w = h * aspect
-            else:
-                w = max(min_size, h * aspect)
-                h = w / aspect
-
-        center_offset = _rotate_point(QPointF(sx * w * 0.5, sy * h * 0.5), QPointF(0.0, 0.0), self.angle)
-        new_center = anchor_world + center_offset
-        self.rect = QRectF(new_center.x() - w * 0.5, new_center.y() - h * 0.5, w, h)
-
-    def map_to_layer_xy(self, base_pt: QPointF) -> tuple[QPointF, float, float]:
-        """Перевести точку холста в локальные пиксели слоя и вернуть масштабы по осям (sx, sy)."""
-        u = self._to_local(base_pt)
-        sx = self.image.width() / max(self.rect.width(), 1e-6)
-        sy = self.image.height() / max(self.rect.height(), 1e-6)
-        return QPointF((u.x() - self.rect.left()) * sx, (u.y() - self.rect.top()) * sy), sx, sy
-
-    def map_to_layer(self, base_pt: QPointF) -> tuple[QPointF, float]:
-        """Перевести точку холста в локальные пиксели слоя и вернуть средний коэффициент масштаба."""
-        pt, sx, sy = self.map_to_layer_xy(base_pt)
-        return pt, (sx + sy) * 0.5
-
-    def erase_segment(self, p1_base: QPointF, p2_base: QPointF, brush_base_px: float) -> None:
-        """Стереть отрезок на верхнем слое, переводя координаты холста в пиксели слоя."""
-        if self.image.isNull() or self.rect.width() <= 0 or self.rect.height() <= 0:
-            return
-        lp1, sx, sy = self.map_to_layer_xy(p1_base)
-        lp2, _, _ = self.map_to_layer_xy(p2_base)
-        _draw_on_qimage(self.image, lp1, lp2, float(brush_base_px), erase=True, scale_xy=(sx, sy))
-
-    def restore_segment(self, p1_base: QPointF, p2_base: QPointF, brush_base_px: float) -> None:
-        """Восстановить стёртые пиксели верхнего слоя из исходного снимка pristine."""
-        if self.image.isNull() or self.pristine is None or self.pristine.isNull():
-            return
-        if self.rect.width() <= 0 or self.rect.height() <= 0:
-            return
-        lp1, sx, sy = self.map_to_layer_xy(p1_base)
-        lp2, _, _ = self.map_to_layer_xy(p2_base)
-        _restore_on_qimage(self.image, self.pristine, lp1, lp2, float(brush_base_px), scale_xy=(sx, sy))
-
-    def crop_to_base_rect(self, crop_rect: QRect) -> bool:
-        """Подрезать слой по прямоугольнику в координатах холста. False — если слой вне области."""
-        if abs(self.angle) > 1e-4:
-            return self._crop_rotated(QRectF(crop_rect))
-        inter = self.rect.intersected(QRectF(crop_rect))
-        if inter.width() < 2 or inter.height() < 2:
-            return False
-        iw, ih = self.image.width(), self.image.height()
-        if iw < 1 or ih < 1:
-            return False
-        sx = iw / max(self.rect.width(), 1e-6)
-        sy = ih / max(self.rect.height(), 1e-6)
-        x0 = max(0, min(iw - 1, math.floor((inter.left() - self.rect.left()) * sx)))
-        y0 = max(0, min(ih - 1, math.floor((inter.top() - self.rect.top()) * sy)))
-        x1 = max(x0 + 1, min(iw, math.ceil((inter.right() - self.rect.left()) * sx)))
-        y1 = max(y0 + 1, min(ih, math.ceil((inter.bottom() - self.rect.top()) * sy)))
-        src_x, src_y, src_w, src_h = x0, y0, x1 - x0, y1 - y0
-        if src_w < 1 or src_h < 1:
-            return False
-        self.remap_annotations(QTransform().translate(-src_x, -src_y))
-        self.image = self.image.copy(src_x, src_y, src_w, src_h).convertToFormat(
-            QImage.Format_ARGB32_Premultiplied
-        )
-        self.image.setDevicePixelRatio(1.0)
-        if self.pristine is not None and not self.pristine.isNull():
-            self.pristine = self.pristine.copy(src_x, src_y, src_w, src_h).convertToFormat(
-                QImage.Format_ARGB32_Premultiplied
-            )
-            self.pristine.setDevicePixelRatio(1.0)
-        self.rect = inter
-        return True
-
-    def _crop_rotated(self, crop_rect: QRectF) -> bool:
-        center = self.rect.center()
-        transform = QTransform()
-        transform.translate(center.x(), center.y())
-        transform.rotate(self.angle)
-        transform.translate(-center.x(), -center.y())
-        layer_path = QPainterPath()
-        layer_path.addRect(self.rect)
-        crop_path = QPainterPath()
-        crop_path.addRect(crop_rect)
-        visible = transform.map(layer_path).intersected(crop_path)
-        if visible.isEmpty():
-            return False
-        bounds = visible.boundingRect()
-        if bounds.width() <= 0 or bounds.height() <= 0:
-            return False
-        density = max(self.image.width() / max(self.rect.width(), 1e-6),
-                      self.image.height() / max(self.rect.height(), 1e-6))
-        width = max(1, math.ceil(bounds.width() * density))
-        height = max(1, math.ceil(bounds.height() * density))
-        # Защита от OOM при экстремально сжатом повёрнутом слое (<= 8192 px и <= 64 МП)
-        max_side, max_pixels = 8192, 64_000_000
-        scale_down = 1.0
-        if max(width, height) > max_side:
-            scale_down = min(scale_down, max_side / max(width, height))
-        if width * height * scale_down * scale_down > max_pixels:
-            scale_down = min(scale_down, math.sqrt(max_pixels / (width * height)))
-        if scale_down < 1.0:
-            width = max(1, int(width * scale_down))
-            height = max(1, int(height * scale_down))
-
-        image = QImage(width, height, QImage.Format_ARGB32_Premultiplied)
-        if image.isNull():
-            return False
-        image.setDevicePixelRatio(1.0)
-        image.fill(Qt.transparent)
-        painter = QPainter(image)
-        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        painter.scale(width / bounds.width(), height / bounds.height())
-        painter.translate(center.x() - bounds.left(), center.y() - bounds.top())
-        painter.rotate(self.angle)
-        painter.drawImage(self.rect.translated(-center.x(), -center.y()), self.image)
-        painter.end()
-
-        new_pristine: QImage | None = None
-        if self.pristine is not None and not self.pristine.isNull():
-            p_img = QImage(width, height, QImage.Format_ARGB32_Premultiplied)
-            if p_img.isNull():
-                return False
-            p_img.setDevicePixelRatio(1.0)
-            p_img.fill(Qt.transparent)
-            pp = QPainter(p_img)
-            pp.setRenderHint(QPainter.SmoothPixmapTransform, True)
-            pp.scale(width / bounds.width(), height / bounds.height())
-            pp.translate(center.x() - bounds.left(), center.y() - bounds.top())
-            pp.rotate(self.angle)
-            pp.drawImage(self.rect.translated(-center.x(), -center.y()), self.pristine)
-            pp.end()
-            new_pristine = p_img
-
-        mapping = QTransform().scale(width / bounds.width(), height / bounds.height())
-        mapping.translate(-bounds.left(), -bounds.top())
-        self.remap_annotations(self.canvas_to_pixels().inverted()[0] * mapping)
-        self.image = image
-        if new_pristine is not None:
-            self.pristine = new_pristine
-        self.rect = bounds
-        self.angle = 0.0
-        return True
-
-
-@dataclass
-class _EditorSnapshot:
-    annotations: tuple[TextBox | LiveShape, ...]
-    base_image: QImage | None
-    base_pristine: QImage | None
-    base_unrotated: QImage | None
-    base_angle: float
-    overlay: OverlayLayer | None
-    active_layer: str
-    dirty: bool
-    base_dirty: bool = False
-    dirty_before_angle: bool | None = None
-    base_pristine_unrotated: QImage | None = None
-    region_state: object | None = None
-    base_patches: list[tuple[QRect, QImage]] | None = None
-
-    def store_patches(self, rects):
-        patches = [(rect, self.base_image.copy(rect)) for rect in rects]
-        if all(not patch.isNull() for _, patch in patches):
-            self.base_patches = patches
-            self.base_image = None
-
-
-def _restore_on_qimage(
-    dst: QImage,
-    src: QImage,
-    p1: QPointF,
-    p2: QPointF,
-    width_px: float,
-    *,
-    scale_xy: tuple[float, float] | None = None,
-) -> None:
-    """Восстановить стёртые пиксели из исходника src в dst по траектории кисти."""
-    if dst.isNull() or src.isNull():
-        return
-    p = QPainter(dst)
-    p.setRenderHint(QPainter.Antialiasing, True)
-    p.setCompositionMode(QPainter.CompositionMode_Source)
-    brush = QBrush(src)
-    if scale_xy is not None and scale_xy[0] > 0 and scale_xy[1] > 0:
-        sx, sy = scale_xy
-        p.scale(sx, sy)
-        brush.setTransform(QTransform.fromScale(1.0 / sx, 1.0 / sy))
-        p1 = QPointF(p1.x() / sx, p1.y() / sy)
-        p2 = QPointF(p2.x() / sx, p2.y() / sy)
-    w = max(1.0, float(width_px))
-    if p1 == p2:
-        p.setPen(Qt.NoPen)
-        p.setBrush(brush)
-        p.drawEllipse(p1, w * 0.5, w * 0.5)
-    else:
-        p.setPen(QPen(brush, w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.drawLine(p1, p2)
-    p.end()
-
-
-def _draw_on_qimage(
-    img: QImage,
-    p1: QPointF,
-    p2: QPointF,
-    width_px: float,
-    *,
-    erase: bool = False,
-    color: QColor | None = None,
-    scale_xy: tuple[float, float] | None = None,
-) -> None:
-    """Нарисовать или стереть сглаженный отрезок на QImage."""
-    p = QPainter(img)
-    p.setRenderHint(QPainter.Antialiasing, True)
-    if scale_xy is not None and scale_xy[0] > 0 and scale_xy[1] > 0:
-        sx, sy = scale_xy
-        p.scale(sx, sy)
-        p1 = QPointF(p1.x() / sx, p1.y() / sy)
-        p2 = QPointF(p2.x() / sx, p2.y() / sy)
-    if erase:
-        p.setCompositionMode(QPainter.CompositionMode_Clear)
-        col = Qt.transparent
-    else:
-        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
-        col = color if color is not None else QColor("#ffffff")
-    w = max(1.0, float(width_px))
-    if p1 == p2:
-        p.setPen(Qt.NoPen)
-        p.setBrush(col)
-        p.drawEllipse(p1, w * 0.5, w * 0.5)
-    else:
-        pen = QPen(col, w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-        p.setPen(pen)
-        p.drawLine(p1, p2)
-    p.end()
-
-
-def has_transparent_pixels(img: QImage) -> bool:
-    """Быстрая проверка, есть ли в изображении хотя бы один полупрозрачный/прозрачный пиксель."""
-    if img.isNull() or not img.hasAlphaChannel():
-        return False
-    # Qt extracts the alpha channel in native code. Exclude row padding.
-    alpha = img.convertToFormat(QImage.Format_Alpha8)
-    if alpha.isNull():
-        return True
-    pixels = alpha.constBits()
-    width = alpha.width()
-    stride = alpha.bytesPerLine()
-    if width == stride:
-        return pixels.tobytes().count(255) != width * alpha.height()
-    return any(pixels[y:y + width].tobytes().count(255) != width
-               for y in range(0, alpha.sizeInBytes(), stride))
-
-
-def checkerboard_brush() -> QBrush:
-    """Шахматный фон для индикации прозрачных областей после ластика."""
-    tile = QPixmap(16, 16)
-    p = QPainter(tile)
-    p.fillRect(0, 0, 16, 16, QColor(44, 44, 50))
-    c2 = QColor(58, 58, 66)
-    p.fillRect(0, 0, 8, 8, c2)
-    p.fillRect(8, 8, 8, 8, c2)
-    p.end()
-    return QBrush(tile)
+from ..draw import DRAW_TOOLS, LiveShape, StrokeTiles, TextBox, TextStyle, paint_live_shape, paint_text_box
+from .history import _EditorSnapshot, undo_stack_bytes
+from .overlay import OverlayLayer, _mapped_annotation
+from .pixels import _draw_on_qimage, _restore_on_qimage
 
 
 class PhotoEditor:
@@ -431,9 +29,11 @@ class PhotoEditor:
         self.recent_colors: list[QColor] = self._load_recent_colors()
         self.brush_opacity: float = 1.0  # 0.05..1.0
         self.last_draw_tool: str = "brush"
+        self.last_fill_tool: str = "fill"
         self.last_shape_tool: str = "shape_arrow"
         self.last_eraser_tool: str = "eraser"
         self.last_select_tool: str = "lasso"
+        self.recolor_mode: str = "color"  # color (Keep Light) | flat
         self.shape_mode: str = "outline"
         self.shape_width: int = 4
         self.text_style: TextStyle = TextStyle()
@@ -453,6 +53,7 @@ class PhotoEditor:
         self._stroke_buf: StrokeTiles | None = None
         self._stroke_target = "base"
         self._stroke_kind = "brush"
+        self._stroke_clip: QPainterPath | None = None
         self.last_region_state: object | None = None
 
     def reset(self) -> None:
@@ -470,6 +71,7 @@ class PhotoEditor:
         self.dirty = False
         self.base_dirty = False
         self._stroke_buf = None
+        self._stroke_clip = None
         self.last_region_state = None
         self._undo.clear()
         self._redo.clear()
@@ -579,27 +181,7 @@ class PhotoEditor:
         )
 
     def _undo_bytes(self) -> int:
-        seen: set[int] = set()
-        total = 0
-        for snap in (*self._undo, *self._redo):
-            if snap.base_patches:
-                total += sum(patch.sizeInBytes() for _, patch in snap.base_patches)
-            imgs = (
-                snap.base_image,
-                snap.base_pristine,
-                snap.base_unrotated,
-                snap.base_pristine_unrotated,
-                snap.overlay.image if snap.overlay is not None else None,
-                snap.overlay.pristine if snap.overlay is not None else None,
-            )
-            for img in imgs:
-                if img is None or img.isNull():
-                    continue
-                ck = int(img.cacheKey())
-                if ck not in seen:
-                    seen.add(ck)
-                    total += int(img.sizeInBytes())
-        return total
+        return undo_stack_bytes(self._undo, self._redo)
 
     def _trim_undo(self) -> None:
         if len(self._undo) > self.MAX_UNDO:
@@ -681,11 +263,26 @@ class PhotoEditor:
         self.dirty = self.base_dirty
         return True
 
+    def has_active_stroke(self) -> bool:
+        return self._stroke_buf is not None
+
+    def stroke_target(self) -> str:
+        return self._stroke_target
+
+    def base_unrotated(self) -> QImage | None:
+        return self._base_unrotated
+
     def active_stroke_opacity(self) -> float:
         base = max(0.05, min(1.0, float(self.brush_opacity)))
         return base * 0.42 if self._stroke_kind == "highlighter" else base
 
-    def begin_brush_stroke(self, fallback_base: QImage, *, kind: str = "brush") -> None:
+    def begin_brush_stroke(
+        self,
+        fallback_base: QImage,
+        *,
+        kind: str = "brush",
+        clip_path: QPainterPath | None = None,
+    ) -> None:
         self.push_undo(fallback_base)
         if self.active_layer == "overlay" and self.overlay is not None:
             self._stroke_target = "overlay"
@@ -694,6 +291,7 @@ class PhotoEditor:
             self._stroke_target = "base"
             source = self.ensure_base(fallback_base)
         self._stroke_kind = kind
+        self._stroke_clip = QPainterPath(clip_path) if (clip_path is not None and not clip_path.isEmpty()) else None
         self._stroke_buf = StrokeTiles(source, kind, self.brush_size)
 
     def stroke_overlay_image(self) -> QImage | None:
@@ -703,12 +301,19 @@ class PhotoEditor:
         image = QImage(self._stroke_buf.size, QImage.Format_ARGB32_Premultiplied)
         image.fill(Qt.transparent)
         with QPainter(image) as painter:
-            self._stroke_buf.paint(painter, QRectF(image.rect()))
+            self.paint_stroke(painter, QRectF(image.rect()))
         return image
 
     def paint_stroke(self, painter, target):
         if self._stroke_buf is not None:
             painter.save()
+            if self._stroke_clip is not None and not self._stroke_clip.isEmpty():
+                w = max(1, self._stroke_buf.size.width())
+                h = max(1, self._stroke_buf.size.height())
+                clip_xf = QTransform()
+                clip_xf.translate(target.left(), target.top())
+                clip_xf.scale(target.width() / w, target.height() / h)
+                painter.setClipPath(clip_xf.map(self._stroke_clip), Qt.IntersectClip)
             painter.setOpacity(self.active_stroke_opacity())
             self._stroke_buf.paint(painter, target)
             painter.restore()
@@ -749,6 +354,7 @@ class PhotoEditor:
             # Replace the shared full-size history image before QPainter detaches it.
             tiles = self._stroke_buf.tiles
             if (self._undo and tiles and self._undo[-1].base_image is not None
+                    and self._undo[-1].annotations == self.annotations
                     and self._undo[-1].base_image.cacheKey() == target.cacheKey()
                     and sum(tile.sizeInBytes() for tile in tiles.values()) < target.sizeInBytes() // 2):
                 self._undo[-1].store_patches(tile.rect().translated(x, y) for (x, y), tile in tiles.items())
@@ -758,6 +364,7 @@ class PhotoEditor:
         with QPainter(target) as painter:
             self.paint_stroke(painter, QRectF(target.rect()))
         self._stroke_buf = None
+        self._stroke_clip = None
         self.dirty = True
 
     def render_annotations(self, skip: int | None = None) -> QImage:
@@ -792,6 +399,9 @@ class PhotoEditor:
         else:
             self.annotations = tuple(objects)
             self.base_dirty = True
+            # Векторные правки сохраняются и после возврата к нулевому углу.
+            if self._base_unrotated is not None:
+                self._base_dirty_before_angle = True
         self.dirty = True
 
     def merge_annotations(self, fallback):
@@ -808,15 +418,85 @@ class PhotoEditor:
             self._base_unrotated = self._base_pristine_unrotated = None
             self.base_angle = 0.0
 
+    @staticmethod
+    def _annotation_bounds(obj) -> QRectF:
+        """Ограничивающий прямоугольник аннотации в координатах холста с учётом поворота и обводки."""
+        if isinstance(obj, TextBox):
+            r = QRectF(obj.rect).adjusted(-8.0, -8.0, 8.0, 8.0)
+            angle = obj.angle
+        else:
+            pad = max(8.0, float(obj.stroke_width) * 3.0)
+            r = obj.rect().adjusted(-pad, -pad, pad, pad)
+            angle = obj.angle
+        if abs(angle) > 1e-4:
+            c = r.center()
+            xf = QTransform().translate(c.x(), c.y()).rotate(angle).translate(-c.x(), -c.y())
+            return xf.mapRect(r)
+        return r
+
+    def rasterize_overlapping_annotations(self, area_canvas: QRectF, fallback_base: QImage) -> bool:
+        """Умное точечное впекание: растеризовать только те аннотации активного слоя, которых коснулась область."""
+        if area_canvas.isEmpty():
+            return False
+        if self.active_layer == "overlay" and self.overlay is not None:
+            if not self.overlay.annotations:
+                return False
+            canvas_objs = self.overlay.canvas_objects()
+            hit_indices = [i for i, obj in enumerate(canvas_objs) if self._annotation_bounds(obj).intersects(area_canvas)]
+            if not hit_indices:
+                return False
+            hit_set = set(hit_indices)
+            with QPainter(self.overlay.image) as painter:
+                for i, (obj, mapping) in enumerate(self.overlay.annotations):
+                    if i not in hit_set:
+                        continue
+                    painter.save()
+                    painter.setTransform(mapping, True)
+                    draw = paint_text_box if isinstance(obj, TextBox) else paint_live_shape
+                    draw(painter, obj)
+                    painter.restore()
+            self.overlay.annotations = tuple(
+                entry for i, entry in enumerate(self.overlay.annotations) if i not in hit_set
+            )
+            self.dirty = True
+            return True
+
+        if not self.annotations:
+            return False
+        hit_indices = [i for i, obj in enumerate(self.annotations) if self._annotation_bounds(obj).intersects(area_canvas)]
+        if not hit_indices:
+            return False
+        hit_set = set(hit_indices)
+        base = self.ensure_base(fallback_base)
+        with QPainter(base) as painter:
+            for i, obj in enumerate(self.annotations):
+                if i not in hit_set:
+                    continue
+                draw = paint_text_box if isinstance(obj, TextBox) else paint_live_shape
+                draw(painter, obj)
+        self.annotations = tuple(obj for i, obj in enumerate(self.annotations) if i not in hit_set)
+        self._base_unrotated = self._base_pristine_unrotated = None
+        self.base_angle = 0.0
+        self.base_dirty = True
+        self.dirty = True
+        return True
+
     def _transform_annotations(self, transform):
         self.annotations = tuple(_mapped_annotation(obj, transform) for obj in self.annotations)
 
-    def erase_segment(self, p1: QPointF, p2: QPointF, fallback_base: QImage) -> None:
+    def erase_segment(
+        self,
+        p1: QPointF,
+        p2: QPointF,
+        fallback_base: QImage,
+        *,
+        clip_path: QPainterPath | None = None,
+    ) -> None:
         if self.active_layer == "overlay" and self.overlay is not None:
-            self.overlay.erase_segment(p1, p2, float(self.brush_size))
+            self.overlay.erase_segment(p1, p2, float(self.brush_size), clip_path=clip_path)
         else:
             base = self.ensure_base(fallback_base)
-            _draw_on_qimage(base, p1, p2, float(self.brush_size), erase=True)
+            _draw_on_qimage(base, p1, p2, float(self.brush_size), erase=True, clip_path=clip_path)
             self._base_unrotated = None
             self._base_pristine_unrotated = None
             self.base_angle = 0.0
@@ -842,14 +522,21 @@ class PhotoEditor:
             self.base_dirty = True
         self.dirty = True
 
-    def restore_segment(self, p1: QPointF, p2: QPointF, fallback_base: QImage) -> None:
+    def restore_segment(
+        self,
+        p1: QPointF,
+        p2: QPointF,
+        fallback_base: QImage,
+        *,
+        clip_path: QPainterPath | None = None,
+    ) -> None:
         """Восстанавливающий ластик: возвращает стёртые пиксели из исходного снимка активного слоя."""
         if self.active_layer == "overlay" and self.overlay is not None:
-            self.overlay.restore_segment(p1, p2, float(self.brush_size))
+            self.overlay.restore_segment(p1, p2, float(self.brush_size), clip_path=clip_path)
         else:
             base = self.ensure_base(fallback_base)
             if self.base_pristine is not None and not self.base_pristine.isNull():
-                _restore_on_qimage(base, self.base_pristine, p1, p2, float(self.brush_size))
+                _restore_on_qimage(base, self.base_pristine, p1, p2, float(self.brush_size), clip_path=clip_path)
                 self._base_unrotated = None
                 self.base_angle = 0.0
                 self.base_dirty = True
@@ -938,8 +625,8 @@ class PhotoEditor:
         """Подрезать активный слой (overlay) или весь холст."""
         if crop_rect.width() < 2 or crop_rect.height() < 2:
             return False, ""
-        self.push_undo(fallback_base, region_state=region_state)
         if self.active_layer == "overlay" and self.overlay is not None:
+            self.push_undo(fallback_base, region_state=region_state)
             kept = self.overlay.crop_to_base_rect(crop_rect)
             if not kept:
                 self.overlay = None
@@ -951,11 +638,14 @@ class PhotoEditor:
             self.dirty = True
             return True, "Layer 2 cropped"
 
-        base = self.ensure_base(fallback_base)
-        r = crop_rect.intersected(base.rect())
+        canvas = self.base_image
+        if canvas is None or canvas.isNull():
+            canvas = fallback_base
+        r = crop_rect.intersected(canvas.rect())
         if r.width() < 2 or r.height() < 2:
-            self._undo.pop()
             return False, ""
+        self.push_undo(fallback_base, region_state=region_state)
+        base = self.ensure_base(fallback_base)
         self._transform_annotations(QTransform().translate(-r.x(), -r.y()))
         self.base_image = base.copy(r).convertToFormat(QImage.Format_ARGB32_Premultiplied)
         if self.base_pristine is not None and not self.base_pristine.isNull():
@@ -1016,12 +706,56 @@ class PhotoEditor:
         self.base_dirty = True
         self.dirty = True
 
+    def flatten_with_annotation(
+        self,
+        fallback_base: QImage,
+        obj: TextBox | LiveShape | None,
+        index: int | None = None,
+    ) -> QImage:
+        """Склеить слои с временной (незафиксированной) аннотацией, не меняя состояние и стек Undo."""
+        overlay = self.overlay if self.active_layer == "overlay" else None
+        if overlay is not None:
+            ov_objects = list(overlay.annotations)
+            if obj is None:
+                if index is not None:
+                    ov_objects.pop(index)
+            else:
+                entry = (obj.copy(), overlay.canvas_to_pixels())
+                if index is None:
+                    ov_objects.append(entry)
+                else:
+                    ov_objects[index] = entry
+            ov_copy = overlay.copy()
+            ov_copy.annotations = tuple(ov_objects)
+            return self._flatten_layers(self.current_base(fallback_base), ov_copy)
+
+        base_objects = list(self.annotations)
+        if obj is None:
+            if index is not None:
+                base_objects.pop(index)
+        else:
+            if index is None:
+                base_objects.append(obj.copy())
+            else:
+                base_objects[index] = obj.copy()
+        src = self.base_image if self.base_image is not None else fallback_base
+        if src.isNull():
+            return QImage(src)
+        rendered = src.convertToFormat(QImage.Format_ARGB32_Premultiplied) if self.base_image is None else QImage(src)
+        with QPainter(rendered) as painter:
+            for item in base_objects:
+                draw = paint_text_box if isinstance(item, TextBox) else paint_live_shape
+                draw(painter, item)
+        return self._flatten_layers(rendered, self.overlay)
+
     def flatten(self, fallback_base: QImage) -> QImage:
         """Склеить базовый и верхний слой в одно изображение, сохраняя детализацию вставки и ICC."""
-        base = self.current_base(fallback_base)
+        return self._flatten_layers(self.current_base(fallback_base), self.overlay)
+
+    @staticmethod
+    def _flatten_layers(base: QImage, ov: OverlayLayer | None) -> QImage:
         if base.isNull():
             return base
-        ov = self.overlay
         if ov is None or ov.image.isNull() or ov.rect.width() <= 0 or ov.rect.height() <= 0:
             return QImage(base)
         out_scale = 1.0
@@ -1056,16 +790,3 @@ class PhotoEditor:
         p.end()
         return out
 
-
-from .photo_toolbar import (  # noqa: E402, F401
-    BRUSH_PALETTE,
-    ERASER_TOOL_LABELS,
-    ERASER_TOOLS,
-    SELECT_TOOLS,
-    BrushPalettePopup,
-    PhotoEditBar,
-    TextOptionsPopup,
-    _make_tool_icon,
-    brush_slider_to_px,
-    px_to_brush_slider,
-)

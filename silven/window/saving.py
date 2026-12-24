@@ -648,6 +648,7 @@ class SaveController:
         yes = box.addButton("Replace Anyway", QMessageBox.AcceptRole)
         box.addButton("Cancel", QMessageBox.RejectRole)
         box.exec()
+        box.deleteLater()
         return box.clickedButton() is yes
 
     def _confirm_replace(self, src: Path) -> bool:
@@ -662,6 +663,7 @@ class SaveController:
         dont_ask = QCheckBox("Don’t ask again")
         box.setCheckBox(dont_ask)
         box.exec()
+        box.deleteLater()
         if box.clickedButton() is not yes:
             return False
         if dont_ask.isChecked():

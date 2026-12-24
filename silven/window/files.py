@@ -17,7 +17,7 @@ from ..media import (
 )
 
 from .common import same_file
-from .ports import FileEditChoice
+from .ports import FileEditChoice, TrashStatus
 
 if TYPE_CHECKING:
     from .ports import FileHost
@@ -182,6 +182,35 @@ class FileController:
     def reopen_replaced_media(self, source: Path, output: Path) -> None:
         if not self.host.reopen_in_queue(source, output):
             self.host.open_files([str(output)])
+
+    def delete_current_file(self) -> bool:
+        """Перенести текущее видео в Корзину (с подтверждением при первом разе) и перейти к следующему."""
+        h = self.host
+        if h.idle or not h.current_path:
+            return False
+        if h.saving_busy or h.replacing_file:
+            h.notify("Cannot delete while exporting")
+            return False
+        path = Path(h.current_path)
+        if not path.is_file():
+            return False
+        if not h.confirm_move_to_trash(path):
+            return False
+
+        advance = h.prepare_delete_advance(path)
+        # Освободить файловый дескриптор libmpv на Windows перед переносом в Корзину
+        restore = h.release_media_for_delete()
+
+        status, err = h.move_to_trash(path)
+        if status is not TrashStatus.OK:
+            restore()
+            if status is TrashStatus.ERROR:
+                h.notify(f"Could not delete: {err}")
+            return False
+
+        advance()
+        h.notify("Moved to Recycle Bin")
+        return True
 
     def _drop_paths(self, paths: list[str]) -> None:
         h = self.host
