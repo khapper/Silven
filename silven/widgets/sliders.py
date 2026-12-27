@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEasingCurve, QPointF, QRectF, Qt, QVariantAnimation, Signal
 from PySide6.QtGui import (
     QColor,
     QMouseEvent,
@@ -37,6 +37,7 @@ class AppleSlider(QSlider):
         self._track = track
         self._fill = QColor(fill)
         self._hover = False
+        self._expansion: QVariantAnimation | None = None
         self.pad = 7  # отступ дорожки от краёв (подгоняется под значки панели)
         self.pad_right: int | None = None
 
@@ -58,14 +59,41 @@ class AppleSlider(QSlider):
         return r.left() + ratio * r.width()
 
     # мышь ---------------------------------------------------------------------
+    def set_fill_color(self, color: QColor):
+        self._fill = QColor(color)
+        self.update()
+
+    def set_hover_animation(self, enabled: bool):
+        if enabled and self._expansion is None:
+            self._expansion = QVariantAnimation(self)
+            self._expansion.setDuration(160)
+            self._expansion.setEasingCurve(QEasingCurve.OutCubic)
+            self._expansion.valueChanged.connect(lambda _: self.update())
+            self._sync_hover()
+        elif not enabled and self._expansion is not None:
+            self._expansion.stop()
+            self._expansion.deleteLater()
+            self._expansion = None
+            self.update()
+
+    def _sync_hover(self):
+        anim = self._expansion
+        if anim is not None:
+            start = float(anim.currentValue() or 0.0)
+            anim.stop()
+            anim.setStartValue(start)
+            anim.setEndValue(2.0 if self._hover or self.isSliderDown() else 0.0)
+            anim.start()
+        self.update()
+
     def enterEvent(self, e):
         self._hover = True
-        self.update()
+        self._sync_hover()
         super().enterEvent(e)
 
     def leaveEvent(self, e):
         self._hover = False
-        self.update()
+        self._sync_hover()
         super().leaveEvent(e)
 
     def mousePressEvent(self, e: QMouseEvent):
@@ -75,6 +103,7 @@ class AppleSlider(QSlider):
         if v != self.value():
             self.setValue(v)
         self.setSliderDown(True)
+        self._sync_hover()
 
     def mouseMoveEvent(self, e: QMouseEvent):
         if self.isSliderDown():
@@ -86,6 +115,7 @@ class AppleSlider(QSlider):
             if v != self.value():
                 self.setValue(v)
             self.setSliderDown(False)  # испускает sliderReleased
+            self._sync_hover()
 
     def _drag_to(self, x: float):
         v = self._value_at(x)
@@ -98,6 +128,8 @@ class AppleSlider(QSlider):
 
     # рисование ----------------------------------------------------------------
     def _track_height(self) -> float:
+        if self._expansion is not None:
+            return self._track + float(self._expansion.currentValue() or 0.0)
         return self._track + (2 if (self._hover or self.isSliderDown()) else 0)
 
     def paint_under(self, p: QPainter, rail: QRectF, h: float):
@@ -157,8 +189,11 @@ class SeekSlider(AppleSlider):
         self.slows: list[tuple[float, float, float]] = []   # (начало, конец, скорость)
         self.cuts: list[tuple[float, float]] = []
         self.inserts: list[float] = []   # точки вставок (Insert)
+        self.chapters: list[tuple[float, str]] = []  # главы (секунды, название)
         self.pending_slow: float | None = None
         self.pending_cut: float | None = None
+        self.show_hover_dot = True
+        self._hover_x = -1.0
 
     hovered = Signal(float, float)  # (x в координатах полосы, секунды); x < 0 — мышь ушла
 
@@ -179,6 +214,8 @@ class SeekSlider(AppleSlider):
         return b * self._units_per_second >= self.minimum() and a * self._units_per_second <= self.maximum()
 
     def mousePressEvent(self, e):
+        if self._hover_x >= 0:
+            self._hover_x = -1.0
         self._origin_y = e.position().y()
         self._last_x = e.position().x()
         super().mousePressEvent(e)
@@ -209,10 +246,17 @@ class SeekSlider(AppleSlider):
             return
         if self.maximum() > 0:
             x = min(max(e.position().x(), self._rail().left()), self._rail().right())
+            if self.show_hover_dot and x != self._hover_x:
+                self._hover_x = x
+                self.update()
             self.hovered.emit(x, self.seconds_at(self._value_at(x)))
         super().mouseMoveEvent(e)
 
     def leaveEvent(self, e):
+        if self._hover_x >= 0:
+            self._hover_x = -1.0
+            if self.show_hover_dot:
+                self.update()
         self.hovered.emit(-1, 0)
         super().leaveEvent(e)
 
@@ -237,14 +281,51 @@ class SeekSlider(AppleSlider):
         p.setBrush(QColor(color))
         p.drawRoundedRect(QRectF(x - width / 2, cy - hh / 2, width, hh), width / 2, width / 2)
 
+    def _edit_marker_times(self) -> list[float]:
+        """Позиции всех меток монтажа и A–B, рядом с которыми не рисуем засечки глав."""
+        pts: list[float] = []
+        for t in (*self.trim, *self.ab, self.pending_slow, self.pending_cut, *self.inserts):
+            if t is not None:
+                pts.append(float(t))
+        return pts
+
+    def _in_edit_segment(self, t: float) -> bool:
+        for a, b, _sp in self.slows:
+            if a <= t <= b:
+                return True
+        for a, b in self.cuts:
+            if a <= t <= b:
+                return True
+        return False
+
     def paint_under(self, p: QPainter, rail: QRectF, h: float):
         if self.maximum() <= 0:
             return
+        cy = rail.top()
         a, b = self.ab
         if a is not None and b is not None:
             loop = QColor(theme.LOOP)
             loop.setAlpha(120)
-            self._seg(p, rail.top(), h, a, b, loop)
+            self._seg(p, cy, h, a, b, loop)
+
+        # Засечки глав — тонкие и приглушённые, под полосой прогресса и вне меток монтажа,
+        # чтобы визуально не спорить с In/Out, вырезками, вставками и A–B.
+        if self.chapters:
+            lo, hi = self.seconds_at(self.minimum()), self.seconds_at(self.maximum())
+            edit_xs = [self._x_of(t * self._units_per_second) for t in self._edit_marker_times()]
+            tick_color = QColor(255, 255, 255, 95)
+            p.setBrush(tick_color)
+            hh = h + 2
+            w = 1.5
+            for t, _title in self.chapters:
+                if t <= lo + 0.05 or t >= hi - 0.05 or not self._in_view(t, t):
+                    continue
+                if self._in_edit_segment(t):
+                    continue
+                x = self._x_of(t * self._units_per_second)
+                if any(abs(x - ex) < 6.0 for ex in edit_xs):
+                    continue
+                p.drawRoundedRect(QRectF(x - w / 2, cy - hh / 2, w, hh), 0.75, 0.75)
 
     def paint_over(self, p: QPainter, rail: QRectF, h: float):
         if self.maximum() <= 0:
@@ -261,6 +342,18 @@ class SeekSlider(AppleSlider):
             self._seg(p, cy, h, t_out, hi, dim, grow=1.0)
 
         # Участки скорости и вырезанные куски — цветом прямо на дорожке
+        if self.show_hover_dot and self._hover_x >= 0 and not self.isSliderDown():
+            cur_x = self._x_of(self.value())
+            gx0, gx1 = min(cur_x, self._hover_x), max(cur_x, self._hover_x)
+            if gx1 - gx0 > 1.0:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(255, 255, 255, 42))
+                p.drawRoundedRect(QRectF(gx0, cy - h / 2.0, gx1 - gx0, h), h / 2.0, h / 2.0)
+            p.setPen(QPen(QColor(0, 0, 0, 120), 1.0))
+            p.setBrush(QColor(255, 255, 255, 235))
+            p.drawEllipse(QPointF(self._hover_x, cy), 3.0, 3.0)
+            p.setPen(Qt.NoPen)
+
         for a, b, _sp in self.slows:  # замедление и ускорение — одним цветом
             c = QColor(theme.SLOW)
             c.setAlpha(210)

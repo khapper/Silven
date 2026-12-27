@@ -51,10 +51,6 @@ class MiniModeController:
             self.enter()
 
     def minimize_from_mini(self) -> None:
-        """Свернуть плеер из мини-режима: выключить Always on Top и свернуть в панель задач."""
-        if self.host.on_top:
-            self.host.on_top = False
-            apply_on_top(self.host.as_widget(), False, sync_titlebar=True)
         self.host.minimize_native()
 
     def enter(self) -> None:
@@ -110,8 +106,7 @@ class MiniModeController:
         was_max = self._was_maximized
         self.host.playback.set_scrubbing(False)
         self._active = False
-        if self.host.is_system_frame():
-            self.host.mini_pane.cancel_scrub()
+        self.host.mini_pane.cancel_scrub()
 
         self.host.mini_pane.hide()
         self.host.splitter.show()
@@ -149,6 +144,7 @@ class MiniModeController:
         self.host.update()
 
     def sync_from_current(self) -> None:
+        self.host.mini_pane.pin_btn.setChecked(self.host.on_top)
         self.host.mini_pane.set_paused(self.host.is_paused())
         self.host.mini_pane.set_nav_enabled(
             len(self.host.queue) > 1,

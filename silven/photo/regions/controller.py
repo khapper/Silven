@@ -4,9 +4,9 @@ from __future__ import annotations
 from PySide6.QtCore import QObject, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QTransform
 
-from ...photo_algorithms.edges import erase_background
+from ...photo_algorithms.edges import clear_distance_cache, erase_background
 from ..ports import RegionViewHost
-from .color_tool import COLOR_REGION_TOOLS, ColorAreaTool
+from .color_tool import COLOR_REGION_TOOLS, LIVE_PREVIEW_COLOR_TOOLS, ColorAreaTool
 from .lasso_tool import LassoSelectionTool
 from .painter import RegionOverlayPainter
 from .selection_state import SelectionState
@@ -29,9 +29,11 @@ class RegionTools(QObject):
             self.state,
             owner_qobject=self,
             submit_fn=self._submit,
+            has_active_job_fn=self.has_active_job,
             cancel_fn=self._cancel_job,
             select_fn=self._select,
             clear_all_fn=self.clear,
+            sample_source_fn=self._sample_source,
             color_eraser=color_eraser,
         )
         self.lasso_tool = LassoSelectionTool(
@@ -59,6 +61,14 @@ class RegionTools(QObject):
     @selection.setter
     def selection(self, value: QPainterPath) -> None:
         self.state.selection = value
+
+    @property
+    def mask(self):
+        return self.state.mask
+
+    @mask.setter
+    def mask(self, value) -> None:
+        self.state.mask = value
 
     @property
     def frame(self):
@@ -123,6 +133,46 @@ class RegionTools(QObject):
     @contiguous.setter
     def contiguous(self, value: bool) -> None:
         self.color_tool.contiguous = value
+
+    @property
+    def anti_alias(self) -> bool:
+        return self.color_tool.anti_alias
+
+    @anti_alias.setter
+    def anti_alias(self, value: bool) -> None:
+        self.color_tool.anti_alias = value
+
+    @property
+    def erase_opacity(self) -> int:
+        return self.color_tool.erase_opacity
+
+    @erase_opacity.setter
+    def erase_opacity(self, value: int) -> None:
+        self.color_tool.erase_opacity = value
+
+    @property
+    def sample_all_layers(self) -> bool:
+        return self.color_tool.sample_all_layers
+
+    @sample_all_layers.setter
+    def sample_all_layers(self, value: bool) -> None:
+        self.color_tool.sample_all_layers = value
+
+    @property
+    def sample_size(self) -> int:
+        return self.color_tool.sample_size
+
+    @sample_size.setter
+    def sample_size(self, value: int) -> None:
+        self.color_tool.sample_size = value
+
+    @property
+    def bound(self):
+        return self.color_tool.bound
+
+    @bound.setter
+    def bound(self, value) -> None:
+        self.color_tool.bound = value
 
     @property
     def preview(self) -> QImage:
@@ -208,7 +258,10 @@ class RegionTools(QObject):
     def display_image(self) -> QImage:
         if self.state.drag and self.state.background is not None:
             return self.state.background
-        return self.color_tool.preview
+        return self.color_tool.display_image
+
+    def has_color_preview(self) -> bool:
+        return self.host.editor.tool in LIVE_PREVIEW_COLOR_TOOLS and self.color_tool.has_pending()
 
     # --- базовое состояние и координаты слоя -------------------------------------
     def has_active_job(self) -> bool:
@@ -223,6 +276,7 @@ class RegionTools(QObject):
         self._cancel_job()
         self.color_tool.preview = QImage()
         self.color_tool.seed = None
+        clear_distance_cache()
         self.state.clear()
         self.lasso_tool.clear()
 
@@ -240,6 +294,56 @@ class RegionTools(QObject):
         self.state.restore_state(state)
         self.host.emit_changed()
         self.host.update()
+
+    def _sample_source(self, fallback_base: QImage) -> QImage | None:
+        """Видимый композит (Base + аннотации + Layer 2) в координатной сетке активного слоя."""
+        editor = self.host.editor
+        overlay = editor.overlay
+        if overlay is None or overlay.image.isNull() or overlay.rect.width() <= 0 or overlay.rect.height() <= 0:
+            return None
+        base = editor.current_base(fallback_base)
+        if base.isNull():
+            return None
+        # Строим композит строго в размере base, чтобы координаты совпадали 1:1.
+        comp = QImage(base.size(), QImage.Format_ARGB32_Premultiplied)
+        comp.setDevicePixelRatio(1.0)
+        comp.fill(Qt.transparent)
+        with QPainter(comp) as painter:
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            painter.drawImage(comp.rect(), base)
+            painter.translate(overlay.rect.center())
+            if abs(overlay.angle) > 1e-4:
+                painter.rotate(overlay.angle)
+            target = QRectF(
+                -overlay.rect.width() * 0.5,
+                -overlay.rect.height() * 0.5,
+                overlay.rect.width(),
+                overlay.rect.height(),
+            )
+            painter.drawImage(target, overlay.image)
+            overlay.paint_annotations(painter, target)
+        if editor.active_layer != "overlay":
+            return comp
+        # Для Layer 2 переносим композит в локальную пиксельную сетку overlay.image.
+        ov_img = overlay.image
+        mapped = QImage(ov_img.size(), QImage.Format_ARGB32_Premultiplied)
+        mapped.setDevicePixelRatio(1.0)
+        mapped.fill(Qt.transparent)
+        to_canvas = (
+            QTransform()
+            .translate(overlay.rect.center().x(), overlay.rect.center().y())
+            .rotate(overlay.angle)
+            .translate(-overlay.rect.width() * 0.5, -overlay.rect.height() * 0.5)
+            .scale(overlay.rect.width() / max(1, ov_img.width()), overlay.rect.height() / max(1, ov_img.height()))
+        )
+        inv, ok = to_canvas.inverted()
+        if not ok:
+            return None
+        with QPainter(mapped) as painter:
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            painter.setTransform(inv)
+            painter.drawImage(0, 0, comp)
+        return mapped
 
     def source(self) -> QImage:
         editor = self.host.editor
@@ -271,13 +375,21 @@ class RegionTools(QObject):
 
     # --- жизненный цикл при смене инструмента ------------------------------------
     def on_tool_changed(self, prev_tool: str, new_tool: str) -> None:
-        if new_tool == "eyedropper" or prev_tool == "eyedropper":
+        if prev_tool == new_tool:
+            return
+        if new_tool == "eyedropper" and prev_tool in ("magic_recolor", "fill"):
+            self._cancel_job()
+            return
+        if prev_tool == "eyedropper" and new_tool in ("magic_recolor", "fill"):
+            self.refresh_color_preview()
             return
         if self.state.drag is not None:
             self.state.drag.restore(self.state.frame)
             self.state.drag = None
-        if prev_tool in ("magic_erase", "magic_recolor") and new_tool != prev_tool:
+        if prev_tool in COLOR_REGION_TOOLS or prev_tool == "eyedropper":
             self.color_tool.clear_preview()
+        elif self.has_active_job():
+            self._cancel_job()
         self.lasso_tool.on_tool_changed(prev_tool, new_tool)
         self.host.update()
 
@@ -297,6 +409,21 @@ class RegionTools(QObject):
     def set_contiguous(self, value: bool) -> None:
         self.color_tool.set_contiguous(value)
 
+    def set_anti_alias(self, value: bool) -> None:
+        self.color_tool.set_anti_alias(value)
+
+    def set_erase_opacity(self, value: int) -> None:
+        self.color_tool.set_erase_opacity(value)
+
+    def set_sample_all_layers(self, value: bool) -> None:
+        self.color_tool.set_sample_all_layers(value)
+
+    def set_sample_size(self, value: int) -> None:
+        self.color_tool.set_sample_size(value)
+
+    def set_bound(self, value) -> None:
+        self.color_tool.set_bound(value)
+
     def refresh_color_preview(self) -> None:
         self.color_tool.refresh_color_preview()
 
@@ -306,11 +433,14 @@ class RegionTools(QObject):
     def outline_path(self) -> QPainterPath:
         return self.lasso_tool.outline_path()
 
+    def heal_screen_diameter(self) -> float:
+        return self.lasso_tool.heal_width() * self.region_scale()
+
     def heal_path(self) -> QPainterPath:
         return self.lasso_tool.heal_path()
 
-    def _select(self, path: QPainterPath) -> None:
-        self.state.apply_path(path)
+    def _select(self, path: QPainterPath, *, mask=None) -> None:
+        self.state.apply_path(path, mask=mask)
         self.host.show_hint("Drag inside to move • Corners resize • Outside corners rotate")
         self.host.emit_changed()
         self.host.update()
@@ -335,6 +465,7 @@ class RegionTools(QObject):
         if res is None:
             return False
         result, before_state = res
+        self.clear_preview()
         self.host.apply_region_result(result, region_state=before_state)
         self.host.show_hint("Selection filled")
         return True
@@ -397,7 +528,7 @@ class RegionTools(QObject):
     def undo_pending(self) -> bool:
         if self.lasso_tool.undo_pending():
             return True
-        if self.color_tool.has_pending():
+        if self.has_color_preview():
             self.color_tool.clear_preview()
             self.host.show_hint("Cancelled")
             self.host.emit_changed()
@@ -440,6 +571,7 @@ class RegionTools(QObject):
             or self.has_active_job()
         ):
             self.clear()
+            self.host.show_hint("Cancelled")
             self.host.emit_changed()
             self.host.update()
             return True
@@ -450,7 +582,8 @@ class RegionTools(QObject):
         self.color_tool.timer.stop()
         source = self.source()
         editor = self.host.editor
-        if segment is None:
+        updating_wand = editor.tool == "magic_wand" and not self.state.is_empty()
+        if segment is None and not updating_wand and self.color_tool.display_image.isNull():
             self.host.show_hint("Processing region…")
         self.runner.submit(source, editor.tool, editor.active_layer, operation, *args, segment=segment)
         if segment is None:

@@ -10,12 +10,13 @@ from PySide6.QtGui import QImage
 def erase_color(image: QImage, seed: QPoint, tolerance: int, *, cancel: Event | None = None) -> QImage:
     """Erase the matching four-connected region without modifying the source.
 
-    Seed coordinates are pixels of image. Tolerance is 0..100 per RGB channel.
+    Seed coordinates are pixels of image. Tolerance is 0..255 linear per RGB channel.
     Return a same-size image, or a null image if no region applies or the job
     was cancelled. This function can run on a worker thread.
     """
     if not image.rect().contains(seed):
         return QImage()
+    limit = max(0, min(255, int(tolerance)))
     result = image.convertToFormat(QImage.Format_RGBA8888)
     if result.isNull():
         return result
@@ -30,9 +31,9 @@ def erase_color(image: QImage, seed: QPoint, tolerance: int, *, cancel: Event | 
     def matches(x, y, _px=pixels):
         offset = y * stride + x * 4
         return (_px[offset + 3] != 0
-                and abs(_px[offset] - red) <= tolerance
-                and abs(_px[offset + 1] - green) <= tolerance
-                and abs(_px[offset + 2] - blue) <= tolerance)
+                and abs(_px[offset] - red) <= limit
+                and abs(_px[offset + 1] - green) <= limit
+                and abs(_px[offset + 2] - blue) <= limit)
 
     pending = [(seed.x(), seed.y())]
     while pending:

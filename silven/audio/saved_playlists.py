@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-import os
+import math
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -27,6 +27,7 @@ from PySide6.QtGui import (
     QFont,
     QFontMetricsF,
     QImageReader,
+    QLinearGradient,
     QMouseEvent,
     QPainter,
     QPainterPath,
@@ -55,25 +56,33 @@ from PySide6.QtWidgets import (
 )
 
 from .. import APP_NAME, theme
-from ..audiotags import AudioTags, read_audio_tags
+from ..audiotags import AudioTags
+from ..cache import media_cache
+from .tag_cache import TrackCache
+from .playlist import index_text_tags
 from ..media import AUDIO_EXTS, PLAYLIST_EXTS, expand_audio_inputs, is_audio, is_playlist, read_m3u
 from ..winintegration import reveal_in_explorer
 from .common import (
     ROLE_ARTIST,
     ROLE_CURRENT,
+    ROLE_DURATION,
     ROLE_MISSING,
     ROLE_PATH,
     ROLE_TITLE,
     AudioVectorButton,
     alpha_color,
+    draw_heart,
     export_m3u_dialog,
+    fmt_short_duration,
     format_track_entry,
     square_thumb_image,
 )
+from .favorites import FAVORITES_ID, Favorites, _norm_key, _unique_paths
 from .queue_panel import (
     MarqueeItemDelegate,
     OverlayScrollBarController,
     QueueScrollBar,
+    TrackListBase,
     visible_scrollbar,
 )
 
@@ -84,27 +93,10 @@ ROLE_CARD_ACTIVE = Qt.UserRole + 13
 ROLE_CARD_COVER = Qt.UserRole + 14
 ROLE_CARD_TRACKS = Qt.UserRole + 15
 
-CARD_ROW_HEIGHT = 56
-CARD_THUMB_PX = 40
+CARD_ROW_HEIGHT = 64
+CARD_THUMB_PX = 48
+SEARCH_THRESHOLD = 5
 MAX_CUSTOM_COVERS = 48
-
-
-def _norm_key(path: str | Path) -> str:
-    return os.path.normcase(os.path.abspath(str(path)))
-
-
-def _unique_paths(paths) -> list[str]:
-    seen: set[str] = set()
-    result: list[str] = []
-    for raw in paths:
-        if not raw:
-            continue
-        norm = os.path.abspath(str(raw))
-        key = os.path.normcase(norm)
-        if key not in seen:
-            seen.add(key)
-            result.append(norm)
-    return result
 
 
 class SavedPlaylists:
@@ -115,6 +107,7 @@ class SavedPlaylists:
 
     def __init__(self, settings):
         self.settings = settings
+        self.favorites = Favorites(settings)
 
     def all(self) -> list[dict]:
         try:
@@ -134,6 +127,8 @@ class SavedPlaylists:
         ]
 
     def get(self, playlist_id: str | None) -> dict | None:
+        if playlist_id == FAVORITES_ID:
+            return self.favorites.playlist()
         if not playlist_id:
             return None
         return next((item for item in self.all() if item["id"] == playlist_id), None)
@@ -156,6 +151,12 @@ class SavedPlaylists:
         return item["id"]
 
     def update(self, playlist_id: str, *, add=(), tracks=None, **changes) -> None:
+        if playlist_id == FAVORITES_ID:
+            if tracks is not None:
+                self.favorites.replace(tracks)
+            if add:
+                self.favorites.add(add)
+            return
         items = self.all()
         for item in items:
             if item["id"] == playlist_id:
@@ -166,6 +167,8 @@ class SavedPlaylists:
                 return
 
     def insert_tracks(self, playlist_id: str, paths, index: int | None = None) -> list[str]:
+        if playlist_id == FAVORITES_ID:
+            return self.favorites.add(paths)
         items = self.all()
         for item in items:
             if item["id"] == playlist_id:
@@ -187,6 +190,8 @@ class SavedPlaylists:
         return []
 
     def remove_tracks(self, playlist_id: str, paths) -> int:
+        if playlist_id == FAVORITES_ID:
+            return self.favorites.remove(paths)
         drop_keys = {_norm_key(p) for p in paths}
         if not drop_keys:
             return 0
@@ -202,6 +207,8 @@ class SavedPlaylists:
         return 0
 
     def remove(self, playlist_id: str) -> None:
+        if playlist_id == FAVORITES_ID:
+            return
         self._save([item for item in self.all() if item["id"] != playlist_id])
         if self.resume()[0] == playlist_id:
             self.remember(None)
@@ -352,6 +359,44 @@ class _PlaylistCardDelegate(QStyledItemDelegate):
         self._hovered_row = -1
         self._hovered_action = ""  # "" | "play" | "more"
         self._drop_row = -1
+        self._active_thumbs: tuple[str, list[QPixmap]] | None = None
+        self._phase = 0
+        self._playing = False
+        self._animated_row = -1
+        self._pulse = QTimer(self, interval=80)
+        self._pulse.timeout.connect(self._advance_bars)
+        self._accent = QColor(theme.ACCENT)
+        self._accent_hi = QColor(theme.ACCENT_HI)
+
+    def set_accent(self, accent: QColor, accent_hi: QColor) -> None:
+        acc = QColor(accent) if accent.isValid() else QColor(theme.ACCENT)
+        acc_hi = QColor(accent_hi) if accent_hi.isValid() else QColor(theme.ACCENT_HI)
+        if acc != self._accent or acc_hi != self._accent_hi:
+            self._accent = acc
+            self._accent_hi = acc_hi
+            vp = self._view.viewport()
+            if vp is not None:
+                vp.update()
+
+    def invalidate_thumbs(self):
+        self._active_thumbs = None
+
+    def set_playing(self, playing: bool):
+        self._playing = playing
+        if not playing:
+            self._pulse.stop()
+        self._view.viewport().update()
+
+    def _advance_bars(self):
+        index = self._view.model().index(self._animated_row, 0)
+        rect = self._view.visualRect(index)
+        vp = self._view.viewport()
+        if (not vp.isVisible() or not rect.intersects(vp.rect())
+                or not index.data(ROLE_CARD_ACTIVE) or self._hovered_row == self._animated_row):
+            self._pulse.stop()
+            return
+        self._phase = (self._phase + 1) % 40
+        vp.update(self.action_rects(rect)[0])
 
     def set_hover(self, row: int, action: str = ""):
         if row == self._hovered_row and action == self._hovered_action:
@@ -386,7 +431,8 @@ class _PlaylistCardDelegate(QStyledItemDelegate):
         box = item_rect.adjusted(2, 2, right_pad, -2)
         cy = box.top() + (box.height() - 24) // 2
         more_rect = QRect(box.right() - 28, cy, 24, 24)
-        play_rect = QRect(more_rect.left() - 28, cy, 24, 24)
+        ty = box.top() + (box.height() - CARD_THUMB_PX) // 2
+        play_rect = QRect(box.left() + 8, ty, CARD_THUMB_PX, CARD_THUMB_PX)
         return play_rect, more_rect
 
     @staticmethod
@@ -403,13 +449,20 @@ class _PlaylistCardDelegate(QStyledItemDelegate):
         f_sub.setHintingPreference(QFont.PreferNoHinting)
         return f_title, f_sub
 
-    def _draw_cover(self, painter: QPainter, rect: QRect, thumbs: list[QPixmap], is_active: bool):
+    def _draw_cover(self, painter: QPainter, rect: QRect, thumbs: list[QPixmap], is_active: bool, show_play: bool, favorite: bool):
         rf = QRectF(rect)
         clip = QPainterPath()
         clip.addRoundedRect(rf, 7.0, 7.0)
         painter.save()
         painter.setClipPath(clip)
-        if len(thumbs) >= 4:
+        if favorite:
+            gradient = QLinearGradient(rf.topLeft(), rf.bottomRight())
+            gradient.setColorAt(0, QColor("#ff6686"))
+            gradient.setColorAt(1, QColor("#821941"))
+            painter.fillRect(rf, gradient)
+            if not (is_active or show_play):
+                draw_heart(painter, rf.center(), 23, True, white=True)
+        elif len(thumbs) >= 4:
             hw = rect.width() // 2
             hh = rect.height() // 2
             quads = (
@@ -424,19 +477,33 @@ class _PlaylistCardDelegate(QStyledItemDelegate):
             painter.drawPixmap(rect, thumbs[0])
         else:
             painter.fillRect(rf, QColor(255, 255, 255, 16))
-            painter.setFont(QFont(theme.UI_FAMILY, 13))
-            painter.setPen(alpha_color(theme.TERTIARY, 195))
-            painter.drawText(rect, Qt.AlignCenter, "\u266b")
+            if not (show_play or is_active):
+                painter.setFont(QFont(theme.UI_FAMILY, 13))
+                painter.setPen(alpha_color(theme.TERTIARY, 195))
+                painter.drawText(rect, Qt.AlignCenter, "\u266b")
 
-        if is_active:
-            painter.fillRect(rf, QColor(0, 0, 0, 128))
-            ic_font = theme.icon_font(11.0)
-            painter.setFont(ic_font if ic_font is not None else QFont(theme.UI_FAMILY, 10))
-            painter.setPen(QColor(theme.ACCENT_HI))
-            painter.drawText(rect, Qt.AlignCenter, theme.icon("play"))
+        if show_play or is_active:
+            hot = show_play and self._hovered_action == "play"
+            painter.fillRect(rf, QColor(0, 0, 0, 164 if hot else 125))
+            painter.translate(rf.center())
+            painter.setPen(Qt.NoPen)
+            if show_play:
+                painter.setBrush(QColor("#ffffff"))
+                tri = QPainterPath()
+                tri.moveTo(-5, -8)
+                tri.lineTo(8, 0)
+                tri.lineTo(-5, 8)
+                tri.closeSubpath()
+                painter.drawPath(tri)
+            else:
+                painter.setBrush(self._accent_hi)
+                for i, x in enumerate((-9, -4, 1, 6)):
+                    height = (12 + 6 * math.sin(math.pi * self._phase * (i + 2) / 20 + i)
+                              if self._playing else (8, 15, 11, 6)[i])
+                    painter.drawRoundedRect(QRectF(x, 9 - height, 3, height), 1.5, 1.5)
         painter.restore()
 
-        border = QColor(theme.ACCENT) if is_active else QColor(255, 255, 255, 24)
+        border = QColor(self._accent) if is_active else QColor(255, 255, 255, 24)
         painter.setPen(border)
         painter.setBrush(Qt.NoBrush)
         painter.drawRoundedRect(rf.adjusted(0.5, 0.5, -0.5, -0.5), 7.0, 7.0)
@@ -449,11 +516,8 @@ class _PlaylistCardDelegate(QStyledItemDelegate):
 
         sb_vis = self._scrollbar_visible()
         box = option.rect.adjusted(2, 2, -4 if sb_vis else 0, -2)
-        ty = box.top() + max((box.height() - CARD_THUMB_PX) // 2, 0)
-        thumb_rect = QRect(box.left() + 8, ty, CARD_THUMB_PX, CARD_THUMB_PX)
-
-        play_rect, more_rect = self.action_rects(option.rect, scrollbar_visible=sb_vis)
-        right_edge = (play_rect.left() - 6) if is_hover else (box.right() - 10)
+        thumb_rect, more_rect = self.action_rects(option.rect, scrollbar_visible=sb_vis)
+        right_edge = (more_rect.left() - 6) if is_hover else (box.right() - 10)
         text_x = thumb_rect.right() + 10
         text_w = max(right_edge - text_x, 0)
 
@@ -462,58 +526,54 @@ class _PlaylistCardDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
 
         if is_drop:
-            painter.setPen(QPen(QColor(theme.ACCENT_HI), 1.5))
-            painter.setBrush(alpha_color(theme.ACCENT, 64))
+            painter.setPen(QPen(QColor(self._accent_hi), 1.5))
+            painter.setBrush(alpha_color(self._accent, 64))
             painter.drawRoundedRect(QRectF(box).adjusted(0.5, 0.5, -0.5, -0.5), 8.0, 8.0)
         elif is_active:
-            painter.setPen(alpha_color(theme.ACCENT, 125))
-            painter.setBrush(alpha_color(theme.ACCENT, 48))
+            painter.setPen(alpha_color(self._accent, 125))
+            painter.setBrush(alpha_color(self._accent, 48))
             painter.drawRoundedRect(QRectF(box).adjusted(0.5, 0.5, -0.5, -0.5), 8.0, 8.0)
         elif is_hover:
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(255, 255, 255, 18))
             painter.drawRoundedRect(QRectF(box), 8.0, 8.0)
 
-        cover = index.data(ROLE_CARD_COVER)
-        tracks = index.data(ROLE_CARD_TRACKS) or []
-        thumbs = self._cover_provider(cover, tracks)
-        self._draw_cover(painter, thumb_rect, thumbs, is_active)
+        # На каждом кадре эквалайзера используем уже собранный коллаж.
+        pid = index.data(ROLE_PLAYLIST_ID)
+        if pid == FAVORITES_ID:
+            thumbs = []
+        elif is_active and self._active_thumbs and self._active_thumbs[0] == pid:
+            thumbs = self._active_thumbs[1]
+        else:
+            thumbs = self._cover_provider(index.data(ROLE_CARD_COVER), index.data(ROLE_CARD_TRACKS) or [])
+            if is_active:
+                self._active_thumbs = (pid, thumbs)
 
         title = str(index.data(ROLE_CARD_TITLE) or "")
         count = int(index.data(ROLE_CARD_COUNT) or 0)
         sub = "Empty playlist" if count == 0 else ("1 track" if count == 1 else f"{count} tracks")
-        if is_active and not is_hover:
-            sub = f"{sub} · Playing"
+        show_play = is_hover and count > 0
+        self._draw_cover(painter, thumb_rect, thumbs, is_active, show_play, pid == FAVORITES_ID)
+        if is_active and self._playing and not show_play:
+            self._animated_row = row
+            if not self._pulse.isActive():
+                self._pulse.start()
 
         f_title, f_sub = self._fonts(option.font)
         title_col = QColor("#ffffff") if is_active else QColor(theme.TEXT)
-        sub_col = QColor(theme.ACCENT_HI) if is_active else QColor(theme.SECONDARY)
+        sub_col = self._accent_hi.lighter(145) if is_active else QColor(theme.SECONDARY)
 
         painter.setFont(f_title)
         painter.setPen(title_col)
         elided_title = QFontMetricsF(f_title).elidedText(title, Qt.ElideRight, text_w)
-        painter.drawText(QRect(text_x, box.top() + 8, text_w, 19), Qt.AlignLeft | Qt.AlignVCenter, elided_title)
+        painter.drawText(QRect(text_x, box.top() + 12, text_w, 19), Qt.AlignLeft | Qt.AlignVCenter, elided_title)
 
         painter.setFont(f_sub)
         painter.setPen(sub_col)
         elided_sub = QFontMetricsF(f_sub).elidedText(sub, Qt.ElideRight, text_w)
-        painter.drawText(QRect(text_x, box.top() + 29, text_w, 16), Qt.AlignLeft | Qt.AlignVCenter, elided_sub)
+        painter.drawText(QRect(text_x, box.top() + 33, text_w, 16), Qt.AlignLeft | Qt.AlignVCenter, elided_sub)
 
         if is_hover:
-            if count > 0:
-                p_hot = self._hovered_action == "play"
-                painter.setPen(Qt.NoPen)
-                painter.setBrush(alpha_color(theme.ACCENT, 185 if p_hot else 120))
-                painter.drawRoundedRect(QRectF(play_rect), 6.0, 6.0)
-                pcx, pcy = play_rect.center().x() + 0.5, play_rect.center().y() + 0.5
-                tri = QPainterPath()
-                tri.moveTo(pcx - 3.2, pcy - 4.4)
-                tri.lineTo(pcx + 4.4, pcy)
-                tri.lineTo(pcx - 3.2, pcy + 4.4)
-                tri.closeSubpath()
-                painter.setBrush(QColor("#ffffff"))
-                painter.drawPath(tri)
-
             m_hot = self._hovered_action == "more"
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(255, 255, 255, 34 if m_hot else 18))
@@ -665,21 +725,18 @@ class _PlaylistOverviewList(QListWidget):
         e.acceptProposedAction()
 
 
-class _TrackList(QListWidget):
-    """Список треков плейлиста: 1-клик запуск, hover-удаление, InternalMove и внешний Drop."""
+class _TrackList(TrackListBase):
+    """Список треков плейлиста: запуск, избранное, InternalMove и внешний Drop."""
 
     reordered = Signal()
-    track_activated = Signal(object)
     drag_finished = Signal()
-    remove_track_requested = Signal(str)
-    track_menu_requested = Signal(QPoint)
+    track_menu_requested = Signal(QPoint, str)
     files_dropped = Signal(list, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._press_state = None
-        self._remove_press_path: str | None = None
         self._drop_active = False
+        self.empty_favorites = False
         self.dragging_tracks = False
 
         self.setFrameShape(QFrame.NoFrame)
@@ -700,21 +757,10 @@ class _TrackList(QListWidget):
         sb.setSingleStep(24)
         self.setVerticalScrollBar(sb)
 
-    def _remove_rect(self, vr: QRect) -> QRect:
-        return MarqueeItemDelegate.remove_button_rect(
-            vr, scrollbar_visible=visible_scrollbar(self),
-        )
-
     def _update_hover(self, pos: QPoint):
-        dlg = self.itemDelegate()
-        if isinstance(dlg, MarqueeItemDelegate):
-            idx = self.indexAt(pos)
-            row = idx.row() if idx.isValid() else -1
-            rem_hot = False
-            if row >= 0:
-                vr = self.visualRect(idx)
-                rem_hot = self._remove_rect(vr).contains(pos)
-            dlg.set_hovered_row(row, remove_hovered=rem_hot)
+        delegate = self.itemDelegate()
+        if isinstance(delegate, MarqueeItemDelegate):
+            delegate.set_hovered_row(self.indexAt(pos).row())
 
     def leaveEvent(self, e):
         dlg = self.itemDelegate()
@@ -723,20 +769,10 @@ class _TrackList(QListWidget):
         super().leaveEvent(e)
 
     def mousePressEvent(self, e: QMouseEvent):
-        self._press_state = None
-        if e.button() == Qt.LeftButton:
-            pos = e.position().toPoint()
-            item = self.itemAt(pos)
-            if item is not None:
-                vr = self.visualRect(self.indexFromItem(item))
-                if e.modifiers() == Qt.NoModifier and self._remove_rect(vr).contains(pos):
-                    self._remove_press_path = str(item.data(ROLE_PATH) or "")
-                    self._press_state = None
-                    e.accept()
-                    return
-                if e.modifiers() == Qt.NoModifier:
-                    self._press_state = (pos, str(item.data(ROLE_PATH) or ""))
-        self._remove_press_path = None
+        # ПКМ не меняет группу до выбора действия в меню.
+        if e.button() == Qt.RightButton:
+            e.accept()
+            return
         super().mousePressEvent(e)
 
     def startDrag(self, supported_actions):
@@ -750,43 +786,14 @@ class _TrackList(QListWidget):
     def mouseMoveEvent(self, e: QMouseEvent):
         pos = e.position().toPoint()
         self._update_hover(pos)
-        if self._press_state is not None:
-            if (pos - self._press_state[0]).manhattanLength() >= QApplication.startDragDistance():
-                self._press_state = None
         super().mouseMoveEvent(e)
-
-    def mouseReleaseEvent(self, e: QMouseEvent):
-        if e.button() == Qt.LeftButton and self._remove_press_path is not None:
-            rem_path = self._remove_press_path
-            self._remove_press_path = None
-            pos = e.position().toPoint()
-            item = self.itemAt(pos)
-            if item is not None and str(item.data(ROLE_PATH) or "") == rem_path:
-                vr = self.visualRect(self.indexFromItem(item))
-                if self._remove_rect(vr).contains(pos):
-                    self.remove_track_requested.emit(rem_path)
-            e.accept()
-            return
-
-        press = self._press_state
-        self._press_state = None
-        super().mouseReleaseEvent(e)
-        if e.button() == Qt.LeftButton and press is not None and e.modifiers() == Qt.NoModifier:
-            pos = e.position().toPoint()
-            if (pos - press[0]).manhattanLength() < QApplication.startDragDistance():
-                item = self.itemAt(pos)
-                if item is not None and str(item.data(ROLE_PATH) or "") == press[1]:
-                    self.clearSelection()
-                    self.track_activated.emit(item)
 
     def contextMenuEvent(self, e):
         item = self.itemAt(e.pos())
         if item is None:
             return
-        if not item.isSelected():
-            self.setCurrentItem(item)
         e.accept()
-        self.track_menu_requested.emit(e.globalPos())
+        self.track_menu_requested.emit(e.globalPos(), str(item.data(ROLE_PATH)))
 
     @staticmethod
     def _has_external_urls(mime) -> bool:
@@ -844,13 +851,33 @@ class _TrackList(QListWidget):
         if e.isAccepted():
             self.reordered.emit()
 
+    def set_accent(self, accent: QColor, accent_hi: QColor) -> None:
+        self._accent = QColor(accent) if accent.isValid() else QColor(theme.ACCENT)
+        self._accent_hi = QColor(accent_hi) if accent_hi.isValid() else QColor(theme.ACCENT_HI)
+        if self._drop_active:
+            self.viewport().update()
+
     def paintEvent(self, e):
         super().paintEvent(e)
-        if self._drop_active:
+        if self.empty_favorites and not self.count():
             p = QPainter(self.viewport())
             p.setRenderHint(QPainter.Antialiasing)
-            p.setPen(QPen(QColor(theme.ACCENT_HI), 1.6))
-            p.setBrush(alpha_color(theme.ACCENT, 22))
+            area = self.viewport().rect().adjusted(12, 0, -12, 0)
+            center = QRectF(area).center()
+            center.setY(max(18.0, area.height() * 0.30))
+            draw_heart(p, center, 26, True)
+            p.setPen(QColor(theme.SECONDARY))
+            area.setTop(round(center.y()) + 24)
+            p.drawText(area, Qt.AlignHCenter | Qt.AlignTop | Qt.TextWordWrap,
+                       "Click a track cover in the queue or drop files here to add favorites.")
+            p.end()
+        if self._drop_active:
+            acc = getattr(self, "_accent", QColor(theme.ACCENT))
+            acc_hi = getattr(self, "_accent_hi", QColor(theme.ACCENT_HI))
+            p = QPainter(self.viewport())
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(QPen(QColor(acc_hi), 1.6))
+            p.setBrush(alpha_color(acc, 22))
             p.drawRoundedRect(QRectF(self.viewport().rect()).adjusted(2, 2, -2, -2), 8.0, 8.0)
             p.end()
 
@@ -890,8 +917,13 @@ class SavedPlaylistsPane(QWidget):
         self._current_path_provider = current_path_provider
         self._active_playlist_provider = active_playlist_provider
 
+        self.favorites_only = False
+        self._favorites_dirty = False
+        self._animations = True
+        self._paused = True
         self._selected: str | None = None
         self._local_tags: dict[Path, AudioTags] = {}
+        self._disk_tags = TrackCache(media_cache())
         self._cover_cache: OrderedDict[tuple[str, int], QPixmap] = OrderedDict()
         self._tag_exec: ThreadPoolExecutor | None = None
         self._tag_gen = 0
@@ -912,9 +944,15 @@ class SavedPlaylistsPane(QWidget):
         self._build_detail_page()
         self._overview_scroll = OverlayScrollBarController(self._list, host=self)
         self._detail_scroll = OverlayScrollBarController(self._tracks, host=self)
+        self._tracks_delegate.bind_favorites(store.favorites)
+        store.favorites.changed.connect(self._favorites_changed)
         self.refresh()
 
     def set_autohide_scrollbar(self, enabled: bool, *, animations: bool | None = None):
+        if animations is not None:
+            self._animations = animations
+            self._tracks_delegate.animations = animations
+            self.set_paused(self._paused)
         right = 12 if enabled else 10
         self._root_layout.setContentsMargins(6, 8, right, 4)
         self._overview_scroll.set_enabled(enabled, animations=animations)
@@ -934,7 +972,10 @@ class SavedPlaylistsPane(QWidget):
         hdr = QHBoxLayout()
         hdr.setContentsMargins(2, 0, 0, 0)
         hdr.setSpacing(4)
-        self._overview_title = _ElidedLabel("Playlists  (0)", self)
+        self._overview_title = _ElidedLabel("Your library", self)
+        self._search_btn = AudioVectorButton("search", fixed=(26, 24), parent=self)
+        self._search_btn.setAccessibleName("Search playlists")
+        self._search_btn.clicked.connect(self._toggle_search)
         self._overview_title.setObjectName("AudioPaneTitle")
         self._new_btn = AudioVectorButton("plus", fixed=(26, 24), parent=self)
         self._new_btn.setAccessibleName("New playlist")
@@ -943,6 +984,7 @@ class SavedPlaylistsPane(QWidget):
         self._overview_more.setAccessibleName("Playlist actions")
         self._overview_more.clicked.connect(self._overview_actions)
         hdr.addWidget(self._overview_title, 1)
+        hdr.addWidget(self._search_btn)
         hdr.addWidget(self._new_btn)
         hdr.addWidget(self._overview_more)
         lay.addLayout(hdr)
@@ -976,26 +1018,16 @@ class SavedPlaylistsPane(QWidget):
         eb.setContentsMargins(12, 24, 12, 24)
         eb.setSpacing(10)
         eb.addStretch(1)
-        self._empty_lbl = QLabel("No playlists yet", self._empty_box)
+        self._empty_lbl = QLabel("Nothing matches your search", self._empty_box)
         self._empty_lbl.setObjectName("AudioEmptyTitle")
         self._empty_lbl.setAlignment(Qt.AlignCenter)
         self._empty_lbl.setWordWrap(True)
-        self._empty_hint = QLabel("Create a playlist or drop audio files here", self._empty_box)
+        self._empty_hint = QLabel("Try a different playlist name", self._empty_box)
         self._empty_hint.setObjectName("AudioEmptyHint")
         self._empty_hint.setAlignment(Qt.AlignCenter)
         self._empty_hint.setWordWrap(True)
-        self._empty_new = QPushButton("New Playlist", self._empty_box)
-        self._empty_new.setObjectName("AudioEmptyPrimaryBtn")
-        self._empty_new.setFocusPolicy(Qt.NoFocus)
-        self._empty_new.clicked.connect(lambda: self._create())
-        self._empty_save_q = QPushButton("Save Current Queue", self._empty_box)
-        self._empty_save_q.setObjectName("AudioEmptySecondaryBtn")
-        self._empty_save_q.setFocusPolicy(Qt.NoFocus)
-        self._empty_save_q.clicked.connect(lambda: self._create(self._queue_paths()))
         eb.addWidget(self._empty_lbl)
         eb.addWidget(self._empty_hint)
-        eb.addWidget(self._empty_new, 0, Qt.AlignHCenter)
-        eb.addWidget(self._empty_save_q, 0, Qt.AlignHCenter)
         eb.addStretch(2)
 
         self._overview_stack.addWidget(self._list)
@@ -1046,7 +1078,6 @@ class SavedPlaylistsPane(QWidget):
         self._tracks_delegate = MarqueeItemDelegate(
             self._tracks,
             thumb_provider=self._track_thumb,
-            show_remove_on_hover=True,
             parent=self._tracks,
         )
         self._tracks.setItemDelegate(self._tracks_delegate)
@@ -1054,16 +1085,22 @@ class SavedPlaylistsPane(QWidget):
         self._tracks.drag_finished.connect(self._flush_tag_refresh)
         self._tag_refresh_pending = False
         self._tracks.track_activated.connect(self._activate_track)
-        self._tracks.remove_track_requested.connect(self._remove_track_path)
         self._tracks.track_menu_requested.connect(self._show_track_menu)
         self._tracks.files_dropped.connect(self._on_detail_drop)
         self._tracks.verticalScrollBar().valueChanged.connect(lambda *_: self._sync_detail_hover())
         lay.addWidget(self._tracks, 1)
         self._pages.addWidget(page)
 
+    def set_accent(self, accent: QColor, accent_hi: QColor) -> None:
+        self._card_delegate.set_accent(accent, accent_hi)
+        self._tracks_delegate.set_accent(accent, accent_hi)
+        self._tracks.set_accent(accent, accent_hi)
+        self._play_btn.set_accent(accent, accent_hi)
+
     # --- кэши обложек и тегов -----------------------------------------------
     def shutdown(self):
         self._closing = True
+        self._card_delegate.set_playing(False)
         self._tag_gen += 1
         ex, self._tag_exec = self._tag_exec, None
         if ex is not None:
@@ -1170,39 +1207,21 @@ class SavedPlaylistsPane(QWidget):
         if self._tag_exec is None:
             self._tag_exec = ThreadPoolExecutor(max_workers=1)
 
-        def worker() -> list[tuple[Path, AudioTags]]:
-            out: list[tuple[Path, AudioTags]] = []
-            for p in missing:
-                if self._closing or gen != self._tag_gen:
-                    return out
-                out.append((p, read_audio_tags(p, ffmpeg=None, include_folder_cover=False, include_cover=False)))
-            return out
+        def apply_batch(batch):
+            self._local_tags.update(batch)
+            if self.isVisible():
+                self.on_tags_updated(set(batch))
+            else:
+                self._tags_dirty = True
 
-        fut: Future = self._tag_exec.submit(worker)
-
-        def poll():
-            if self._closing or gen != self._tag_gen:
-                return
-            if not fut.done():
-                QTimer.singleShot(30, self, poll)
-                return
-            try:
-                pairs = fut.result()
-            except Exception:
-                return
-            changed = False
-            for p, tags in pairs:
-                self._local_tags.setdefault(p, tags)
-                changed = True
-            if changed:
-                if self.isVisible():
-                    self.on_tags_updated()
-                else:
-                    self._tags_dirty = True
-
-        QTimer.singleShot(15, self, poll)
+        index_text_tags(
+            self._tag_exec, missing, schedule=lambda delay, fn: QTimer.singleShot(delay, self, fn),
+            active=lambda: not self._closing and gen == self._tag_gen,
+            apply_batch=apply_batch, disk=self._disk_tags,
+        )
 
     def _on_thumb_ready(self, _path: Path):
+        self._card_delegate.invalidate_thumbs()
         if self._pages.currentIndex() == 0:
             self._list.viewport().update()
         else:
@@ -1216,6 +1235,10 @@ class SavedPlaylistsPane(QWidget):
         cur = self._current_path_provider() if self._current_path_provider is not None else None
         return _norm_key(cur) if cur is not None else None
 
+    def set_paused(self, paused: bool) -> None:
+        self._paused = paused
+        self._card_delegate.set_playing(self._animations and not paused and not self._closing)
+
     def set_playback_state(self) -> None:
         if self._pages.currentIndex() == 0:
             active_id = self._active_playlist_id()
@@ -1227,10 +1250,13 @@ class SavedPlaylistsPane(QWidget):
         elif self._selected:
             self._update_detail_current_row()
 
-    def on_tags_updated(self) -> None:
+    def on_tags_updated(self, paths: set[Path] | None = None) -> None:
         if self._pages.currentIndex() == 1 and self._selected:
             if self._tracks.dragging_tracks:
                 self._tag_refresh_pending = True
+            elif paths and not self._track_search.text().strip():
+                self._tracks.refresh_tag_rows(paths, self._tags_for)
+                self._tracks_delegate.sync()
             else:
                 self._refresh_detail_list(preserve_scroll=True)
 
@@ -1239,20 +1265,67 @@ class SavedPlaylistsPane(QWidget):
             self._tag_refresh_pending = False
             self.on_tags_updated()
 
+    def visible_track_list(self):
+        return self._tracks if self._tracks.isVisible() else None
+
+    def set_favorites_only(self, enabled: bool):
+        if self.favorites_only == enabled:
+            return
+        self.favorites_only = enabled
+        self._back_btn.setVisible(not enabled)
+        self.refresh()
+
+    def _favorites_changed(self, _key: str):
+        if self._pages.currentIndex() == 0:
+            # Меняем только счётчик, сохраняя прокрутку и состояние наведения.
+            if self._list.count() and self._list.item(0).data(ROLE_PLAYLIST_ID) == FAVORITES_ID:
+                self._list.item(0).setData(ROLE_CARD_COUNT, self.store.favorites.count)
+        elif self._selected == FAVORITES_ID:
+            if self.isVisible():
+                self.on_tags_updated()
+            else:
+                self._favorites_dirty = True
+
+    def _toggle_search(self):
+        field = self._overview_search
+        if field.isHidden():
+            field.show()
+            field.setFocus()
+        else:
+            field.clear()
+            field.hide()
+
     def refresh(self):
+        if self.favorites_only:
+            if self.isVisible():
+                self._show_playlist(FAVORITES_ID)
+            else:
+                self._favorites_dirty = True
+            return
+        self._favorites_dirty = False
         self._pages.setCurrentIndex(0)
         all_items = self.store.all()
         query = self._overview_search.text().strip().casefold()
         shown = [item for item in all_items if not query or query in item["name"].casefold()]
 
+        if not query or query in "favorites":
+            shown.insert(0, self.store.favorites.playlist())
         total = len(all_items)
-        self._overview_title.setText(
-            f"Playlists  ({len(shown)}/{total})" if query else f"Playlists  ({total})"
-        )
+        if query:
+            title = "1 result" if len(shown) == 1 else f"{len(shown)} results"
+        elif total:
+            title = "1 saved playlist" if total == 1 else f"{total} saved playlists"
+        else:
+            title = "Your library"
+        self._overview_title.setText(title)
+        compact = total < SEARCH_THRESHOLD
+        self._search_btn.setVisible(compact)
+        self._overview_search.setVisible(not compact or bool(query) or self._overview_search.hasFocus())
 
         active_id = self._active_playlist_id()
         sb = self._list.verticalScrollBar()
         old_val = sb.value()
+        self._card_delegate.invalidate_thumbs()
         with self._overview_scroll.silent():
             self._list.clear()
             for item in shown:
@@ -1262,28 +1335,18 @@ class SavedPlaylistsPane(QWidget):
                 row.setData(ROLE_CARD_COUNT, len(item["tracks"]))
                 row.setData(ROLE_CARD_ACTIVE, item["id"] == active_id)
                 row.setData(ROLE_CARD_COVER, item.get("cover") or "")
-                row.setData(ROLE_CARD_TRACKS, list(item["tracks"]))
+                if item["id"] != FAVORITES_ID:
+                    row.setData(ROLE_CARD_TRACKS, list(item["tracks"]))
                 self._list.addItem(row)
             sb.setValue(old_val)
 
-        if not shown:
-            if total == 0:
-                self._empty_lbl.setText("No playlists yet")
-                self._empty_hint.setText("Create a playlist or drop audio files here")
-                self._empty_new.show()
-                self._empty_save_q.setVisible(bool(self._queue_paths()))
-            else:
-                self._empty_lbl.setText("Nothing matches your search")
-                self._empty_hint.setText("Try a different playlist name")
-                self._empty_new.hide()
-                self._empty_save_q.hide()
-            self._overview_stack.setCurrentWidget(self._empty_box)
-        else:
-            self._overview_stack.setCurrentWidget(self._list)
+        self._overview_stack.setCurrentWidget(self._list if shown else self._empty_box)
         self._sync_overview_hover()
 
     def refresh_overview(self):
-        if self._pages.currentIndex() == 0:
+        if self._favorites_dirty and self.isVisible():
+            self._show_playlist(FAVORITES_ID)
+        elif self._pages.currentIndex() == 0:
             self.refresh()
         else:
             self.set_playback_state()
@@ -1293,6 +1356,7 @@ class SavedPlaylistsPane(QWidget):
         if item is None:
             self.refresh()
             return
+        self._favorites_dirty = False
         changed_playlist = playlist_id != self._selected
         if changed_playlist:
             self._tag_refresh_pending = False
@@ -1312,6 +1376,7 @@ class SavedPlaylistsPane(QWidget):
             self.refresh()
             return
         query = self._track_search.text().strip().casefold()
+        self._tracks.empty_favorites = self._selected == FAVORITES_ID and not item["tracks"]
         self._tracks.setDragEnabled(not bool(query))
         self._play_btn.setEnabled(bool(item["tracks"]))
 
@@ -1340,6 +1405,8 @@ class SavedPlaylistsPane(QWidget):
                 row.setData(ROLE_ARTIST, artist)
                 row.setData(ROLE_CURRENT, is_cur)
                 row.setData(ROLE_MISSING, not available)
+                dur = fmt_short_duration(tags.duration) if (available and tags is not None and tags.duration > 0.0) else ""
+                row.setData(ROLE_DURATION, dur)
                 if is_cur:
                     cur_visual_row = self._tracks.count()
                 self._tracks.addItem(row)
@@ -1409,11 +1476,16 @@ class SavedPlaylistsPane(QWidget):
                 obj in (getattr(self, "_overview_search", None), getattr(self, "_track_search", None))
                 and e.key() == Qt.Key_Escape
             ):
-                obj.clearFocus()
-                win = self.window()
-                if win is not None:
-                    win.activateWindow()
-                    win.setFocus()
+                if obj.text():
+                    obj.clear()
+                else:
+                    obj.clearFocus()
+                    if obj is self._overview_search and not self._search_btn.isHidden():
+                        obj.hide()
+                    win = self.window()
+                    if win is not None:
+                        win.activateWindow()
+                        win.setFocus()
                 return True
         return super().eventFilter(obj, e)
 
@@ -1654,9 +1726,6 @@ class SavedPlaylistsPane(QWidget):
     def _export_queue_m3u(self):
         self._export_tracks_m3u("Queue", list(self._queue_export_paths()))
 
-    def _remove_track_path(self, path: str):
-        self._remove_paths(self._selected, [path])
-
     def _remove_paths(self, playlist_id: str | None, paths):
         if not playlist_id:
             return
@@ -1796,31 +1865,42 @@ class SavedPlaylistsPane(QWidget):
         act_add_q = m.addAction("Add to queue", lambda: self.append_requested.emit(playlist_id))
         act_add_q.setEnabled(has_tracks)
         m.addSeparator()
-        m.addAction("Rename…", lambda: self._rename(item))
-        m.addAction("Choose cover…", lambda: self._choose_cover(playlist_id))
-        if item.get("cover"):
-            m.addAction("Reset cover", lambda: self._set_cover(playlist_id, ""))
+        if playlist_id != FAVORITES_ID:
+            m.addAction("Rename…", lambda: self._rename(item))
+            m.addAction("Choose cover…", lambda: self._choose_cover(playlist_id))
+            if item.get("cover"):
+                m.addAction("Reset cover", lambda: self._set_cover(playlist_id, ""))
         if any(not Path(t).is_file() for t in item["tracks"]):
             m.addAction("Remove missing tracks", lambda: self._remove_missing_tracks(playlist_id))
         exp_m3u = m.addAction("Export as M3U…", lambda: self._export_playlist_m3u(playlist_id))
         exp_m3u.setEnabled(has_tracks)
         m.addSeparator()
-        m.addAction("Delete playlist…", lambda: self._delete(item))
+        if playlist_id == FAVORITES_ID:
+            m.addAction("Clear Favorites…", self._clear_favorites).setEnabled(has_tracks)
+        else:
+            m.addAction("Delete playlist…", lambda: self._delete(item))
         m.exec(global_pos)
         m.deleteLater()
 
-    def _show_track_menu(self, global_pos: QPoint):
-        rows = self._tracks.selectedItems()
-        if not rows:
-            cur = self._tracks.currentItem()
-            if cur is not None:
-                rows = [cur]
-        if not rows:
+    def _clear_favorites(self):
+        if _ConfirmDialog.ask(self, "Clear Favorites", "Remove all tracks from Favorites? Files will stay on disk.",
+                              ok_text="Clear"):
+            self._store_change(self.store.favorites.replace, [])
+
+    def _show_track_menu(self, global_pos: QPoint, clicked_path: str):
+        if not clicked_path:
             return
         playlist_id = self._selected
+        rows = sorted(self._tracks.selectedItems(), key=self._tracks.row)
+        paths = [str(r.data(ROLE_PATH)) for r in rows]
+        if clicked_path not in paths:
+            paths = [clicked_path]
         m = self._menu(parent=self)
-        paths = [str(r.data(ROLE_PATH) or "") for r in rows]
-        if len(rows) == 1:
+        if len(paths) > 1:
+            m.triggered.connect(lambda _action: self._tracks.clearSelection())
+        self.store.favorites.populate_menu(m, paths)
+        m.addSeparator()
+        if len(paths) == 1:
             p = Path(paths[0])
             if p.is_file():
                 m.addAction("Play", lambda: self._activate_path(playlist_id, paths[0]))
@@ -1828,14 +1908,16 @@ class SavedPlaylistsPane(QWidget):
                 m.addAction("Show in Explorer", lambda: reveal_in_explorer(p))
             else:
                 m.addAction("Locate missing track…", lambda: self._activate_path(playlist_id, paths[0]))
-            m.addSeparator()
-            m.addAction("Remove from playlist", lambda: self._remove_paths(playlist_id, paths))
+            if playlist_id != FAVORITES_ID:
+                m.addSeparator()
+                m.addAction("Remove from playlist", lambda: self._remove_paths(playlist_id, paths))
         else:
             avail = [p for p in paths if Path(p).is_file()]
             if avail:
                 m.addAction(f"Add {len(avail)} tracks to queue", lambda: self.append_tracks_requested.emit(avail))
+            if playlist_id != FAVORITES_ID:
                 m.addSeparator()
-            m.addAction(f"Remove {len(paths)} tracks", lambda: self._remove_paths(playlist_id, paths))
+                m.addAction(f"Remove {len(paths)} tracks", lambda: self._remove_paths(playlist_id, paths))
         m.exec(global_pos)
         m.deleteLater()
 

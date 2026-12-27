@@ -65,6 +65,7 @@ class ControlBar(QWidget):
         self._paused = True
         self._show_remaining = True
         self._view: tuple[float, float] | None = None  # приближенный отрезок полосы
+        self._chapters: list[tuple[float, str]] = []
 
         # --- верхний ряд: громкость | транспорт | инструменты ---
         self.close_btn = self._icon_btn("close", "Close video (Ctrl+W)", self.close_clicked, 11)
@@ -221,12 +222,28 @@ class ControlBar(QWidget):
         self.clear_hover()
         super().hideEvent(e)
 
+    def _chapter_title_at(self, seconds: float) -> str:
+        title = ""
+        for t, name in self._chapters:
+            if t <= seconds + 0.05:
+                title = name
+            else:
+                break
+        if len(title) > 32:
+            title = title[:31].rstrip() + "…"
+        return title
+
     def _show_hover_time(self, x: float, seconds: float):
         if x < 0 or self._duration <= 0:
             self.clear_hover()
             return
         suffix = f" · {self.seek.factor:.0%}" if self.seek.factor < 1 else ""
-        self.hover_time.setText(fmt_time(seconds, bool(suffix)) + suffix)
+        label = fmt_time(seconds, bool(suffix)) + suffix
+        if not self.dragging and self._chapters:
+            ch = self._chapter_title_at(seconds)
+            if ch:
+                label = f"{label}  ·  {ch}"
+        self.hover_time.setText(label)
         self.hover_time.adjustSize()
         pt = self.seek.mapTo(self, QPoint(int(x), 0))
         w, h = self.hover_time.width(), self.hover_time.height()
@@ -492,7 +509,8 @@ class ControlBar(QWidget):
 
     def set_duration(self, d: float | None):
         if not d or d != self._duration:
-            self.clear_hover()
+            self.hover_time.hide()
+            self.preview.clear_source()
         self._duration = d or 0.0
         self._apply_range()
 
@@ -501,6 +519,7 @@ class ControlBar(QWidget):
         if view != self._view:
             self.clear_hover()
         self._view = view
+        self.preview.set_view_span((view[1] - view[0]) if view else None)
         set_prop(self.seek, "zoomed", "true" if view else "false")
         for lbl in (self.time, self.time_right):
             lbl.setStyleSheet(f"color: {theme.TRIM};" if view else "")
@@ -577,6 +596,11 @@ class ControlBar(QWidget):
         self.ab.setText(text)
         set_prop(self.ab, "state", state)
         self._update_responsive()
+
+    def set_chapters(self, chapters: list[tuple[float, str]]):
+        self._chapters = list(chapters)
+        self.seek.chapters = self._chapters
+        self.seek.update()
 
     def set_file_nav(self, prev_name: str | None, next_name: str | None, shown: bool):
         """Кнопки «предыдущий/следующий файл». Обе видны или скрыты вместе,

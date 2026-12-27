@@ -34,6 +34,7 @@ class AudioTags:
     date: str = ""
     track: str = ""
     genre: str = ""
+    duration: float = 0.0
     cover_bytes: bytes | None = None
     cover_mime: str = ""
     cover_from_folder: bool = False
@@ -112,11 +113,29 @@ def _iter_mp4_boxes(buf: bytes, start: int = 0, end: int | None = None):
         pos += size
 
 
-def _read_mp4_ilst_stream(path: Path) -> bytes | None:
-    """Прочитать только атом moov/udta/meta/ilst, не загружая mdat-поток в память."""
+def _parse_mp4_mvhd_duration(data: bytes) -> float:
+    """Извлечь длительность трека (сек) из атома MP4 mvhd."""
+    if len(data) < 20:
+        return 0.0
+    ver = data[0]
+    if ver == 0:
+        timescale = int.from_bytes(data[12:16], "big")
+        dur = int.from_bytes(data[16:20], "big")
+    elif ver == 1 and len(data) >= 32:
+        timescale = int.from_bytes(data[20:24], "big")
+        dur = int.from_bytes(data[24:32], "big")
+    else:
+        return 0.0
+    return float(dur) / float(timescale) if timescale > 0 and dur > 0 else 0.0
+
+
+def _read_mp4_moov_parts(path: Path) -> tuple[bytes | None, float]:
+    """Прочитать атом moov/udta/meta/ilst и длительность из moov/mvhd, не загружая mdat."""
     size = path.stat().st_size
+    duration = 0.0
+    ilst: bytes | None = None
     with path.open("rb") as f:
-        def walk_stream(start: int, end: int, trail: tuple[bytes, ...]) -> bytes | None:
+        def iter_stream_boxes(start: int, end: int):
             pos = start
             while pos + 8 <= end:
                 f.seek(pos)
@@ -135,7 +154,11 @@ def _read_mp4_ilst_stream(path: Path) -> bytes | None:
                     box_sz = end - pos
                 if box_sz < hdr or pos + box_sz > end:
                     break
-                dstart, dend = pos + hdr, pos + box_sz
+                yield btype, pos + hdr, pos + box_sz
+                pos += box_sz
+
+        def walk_ilst(start: int, end: int, trail: tuple[bytes, ...]) -> bytes | None:
+            for btype, dstart, dend in iter_stream_boxes(start, end):
                 if btype == trail[0]:
                     inner = dstart + (4 if btype == b"meta" else 0)
                     if inner <= dend:
@@ -144,13 +167,29 @@ def _read_mp4_ilst_stream(path: Path) -> bytes | None:
                                 f.seek(inner)
                                 return f.read(dend - inner)
                             return None
-                        found = walk_stream(inner, dend, trail[1:])
+                        found = walk_ilst(inner, dend, trail[1:])
                         if found is not None:
                             return found
-                pos = dend
             return None
 
-        return walk_stream(0, size, (b"moov", b"udta", b"meta", b"ilst"))
+        for btype, dstart, dend in iter_stream_boxes(0, size):
+            if btype != b"moov":
+                continue
+            for sub_type, sstart, send in iter_stream_boxes(dstart, dend):
+                if sub_type == b"mvhd" and duration <= 0.0 and send - sstart <= 256:
+                    f.seek(sstart)
+                    duration = _parse_mp4_mvhd_duration(f.read(send - sstart))
+                elif sub_type == b"udta" and ilst is None:
+                    ilst = walk_ilst(sstart, send, (b"meta", b"ilst"))
+                if duration > 0.0 and ilst is not None:
+                    break
+            break
+    return ilst, duration
+
+
+def _read_mp4_ilst_stream(path: Path) -> bytes | None:
+    """Прочитать только атом moov/udta/meta/ilst, не загружая mdat-поток в память."""
+    return _read_mp4_moov_parts(path)[0]
 
 
 _ID3V1_GENRES = (
@@ -170,7 +209,8 @@ _ID3V1_GENRES = (
 
 def _read_mp4(path: Path, *, include_cover: bool = True) -> AudioTags:
     tags = AudioTags()
-    buf = _read_mp4_ilst_stream(path)
+    buf, duration = _read_mp4_moov_parts(path)
+    tags.duration = duration
     if not buf:
         return tags
     atom_map = {
@@ -243,17 +283,112 @@ def _id3_deunsync(data: bytes) -> bytes:
     return data.replace(b"\xff\x00", b"\xff")
 
 
+_MP3_BITRATES = {
+    (3, 3): (0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448),  # MPEG1 L1
+    (3, 2): (0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384),     # MPEG1 L2
+    (3, 1): (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320),      # MPEG1 L3
+    (2, 3): (0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256),     # MPEG2/2.5 L1
+    (2, 2): (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160),          # MPEG2/2.5 L2
+    (2, 1): (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160),          # MPEG2/2.5 L3
+}
+_MP3_SAMPLERATES = {
+    3: (44100, 48000, 32000),  # MPEG1
+    2: (22050, 24000, 16000),  # MPEG2
+    0: (11025, 12000, 8000),   # MPEG2.5
+}
+
+
+def _estimate_mp3_duration(path: Path, audio_start: int) -> float:
+    """Быстро оценить длительность MP3 по первому MPEG-фрейму (Xing/Info/VBRI или CBR)."""
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return 0.0
+    if file_size <= audio_start + 4:
+        return 0.0
+    with path.open("rb") as f:
+        f.seek(audio_start)
+        buf = f.read(16384)
+        has_id3v1 = False
+        if file_size >= 128:
+            f.seek(file_size - 128)
+            has_id3v1 = f.read(3) == b"TAG"
+    n = len(buf)
+    pos = 0
+    while pos + 4 <= n:
+        if buf[pos] != 0xFF or (buf[pos + 1] & 0xE0) != 0xE0:
+            pos += 1
+            continue
+        ver_bits = (buf[pos + 1] >> 3) & 0x03
+        layer_bits = (buf[pos + 1] >> 1) & 0x03
+        br_idx = (buf[pos + 2] >> 4) & 0x0F
+        sr_idx = (buf[pos + 2] >> 2) & 0x03
+        pad = (buf[pos + 2] >> 1) & 0x01
+        chan_mode = (buf[pos + 3] >> 6) & 0x03
+        if ver_bits == 1 or layer_bits == 0 or br_idx in (0, 15) or sr_idx == 3:
+            pos += 1
+            continue
+        ver_key = 3 if ver_bits == 3 else 2
+        bitrate = _MP3_BITRATES[(ver_key, layer_bits)][br_idx]
+        sr = _MP3_SAMPLERATES[ver_bits][sr_idx]
+        if layer_bits == 3:  # Layer I
+            spf = 384
+            frame_len = (12 * bitrate * 1000 // sr + pad) * 4
+        elif layer_bits == 2:  # Layer II
+            spf = 1152
+            frame_len = 144 * bitrate * 1000 // sr + pad
+        else:  # Layer III
+            spf = 1152 if ver_bits == 3 else 576
+            frame_len = (144 if ver_bits == 3 else 72) * bitrate * 1000 // sr + pad
+        if frame_len < 16:
+            pos += 1
+            continue
+        # Проверяем наличие следующего синхро-фрейма, если хватает буфера (отсекаем ложные 0xFFEx)
+        if pos + frame_len + 2 <= n and not (buf[pos + frame_len] == 0xFF and (buf[pos + frame_len + 1] & 0xE0) == 0xE0):
+            pos += 1
+            continue
+        # Xing / Info (VBR)
+        side = (17 if chan_mode == 3 else 32) if ver_bits == 3 else (9 if chan_mode == 3 else 17)
+        xoff = pos + 4 + side
+        if xoff + 12 <= n and buf[xoff:xoff + 4] in (b"Xing", b"Info"):
+            flags = int.from_bytes(buf[xoff + 4:xoff + 8], "big")
+            if flags & 0x01:
+                frames = int.from_bytes(buf[xoff + 8:xoff + 12], "big")
+                if frames > 0:
+                    return frames * spf / float(sr)
+        # VBRI (Fraunhofer VBR)
+        voff = pos + 4 + 32
+        if voff + 18 <= n and buf[voff:voff + 4] == b"VBRI":
+            frames = int.from_bytes(buf[voff + 14:voff + 18], "big")
+            if frames > 0:
+                return frames * spf / float(sr)
+        # CBR оценка по размеру аудиоданных
+        audio_bytes = max(0, file_size - (audio_start + pos) - (128 if has_id3v1 else 0))
+        if bitrate > 0 and audio_bytes > 0:
+            return (audio_bytes * 8.0) / (bitrate * 1000.0)
+        return 0.0
+    return 0.0
+
+
 def _read_mp3(path: Path, *, include_cover: bool = True) -> AudioTags:
     tags = AudioTags()
+    audio_start = 0
+    body = b""
+    ver = 0
+    hdr_flags = 0
+    tag_unsync = False
     with path.open("rb") as f:
         hdr = f.read(10)
-        if len(hdr) < 10 or hdr[:3] != b"ID3":
-            return tags
-        ver = hdr[3]
-        hdr_flags = hdr[5]
-        tag_unsync = bool(hdr_flags & 0x80)
-        tag_size = _synchsafe_int(hdr[6:10])
-        body = f.read(min(tag_size, 32 * 1024 * 1024))
+        if len(hdr) >= 10 and hdr[:3] == b"ID3":
+            ver = hdr[3]
+            hdr_flags = hdr[5]
+            tag_unsync = bool(hdr_flags & 0x80)
+            tag_size = _synchsafe_int(hdr[6:10])
+            audio_start = 10 + tag_size + (10 if (ver == 4 and (hdr_flags & 0x10)) else 0)
+            body = f.read(min(tag_size, 32 * 1024 * 1024))
+    if not body:
+        tags.duration = _estimate_mp3_duration(path, audio_start)
+        return tags
     # В ID3v2.2/2.3 флаг 0x80 применяется ко всему телу тега до разбора фреймов;
     # в ID3v2.4 — на уровне отдельных фреймов (размеры в заголовках уже с учётом unsync).
     if tag_unsync and ver != 4:
@@ -347,6 +482,14 @@ def _read_mp3(path: Path, *, include_cover: bool = True) -> AudioTags:
             field = text_map[fid]
             if val and not getattr(tags, field):
                 setattr(tags, field, val)
+        elif fid in ("TLEN", "TLE") and payload and tags.duration <= 0.0:
+            raw_ms = _decode_id3_text(payload[0], payload[1:]).strip()
+            try:
+                ms = float(raw_ms)
+                if ms > 0:
+                    tags.duration = ms / 1000.0
+            except ValueError:
+                pass
         elif include_cover and fid == "APIC" and len(payload) > 4 and tags.cover_bytes is None:
             enc = payload[0]
             mime_raw, rest = payload[1:].split(b"\x00", 1) if b"\x00" in payload[1:] else (b"image/jpeg", b"")
@@ -363,6 +506,8 @@ def _read_mp3(path: Path, *, include_cover: bool = True) -> AudioTags:
             if img_data:
                 tags.cover_bytes = img_data
                 tags.cover_mime = detect_image_mime(img_data)
+    if tags.duration <= 0.0:
+        tags.duration = _estimate_mp3_duration(path, audio_start)
     return tags
 
 
@@ -462,7 +607,13 @@ def _read_flac(path: Path, *, include_cover: bool = True) -> AudioTags:
             data = f.read(length)
             if len(data) < length:
                 break
-            if btype == 4:
+            if btype == 0 and len(data) >= 18:
+                packed = int.from_bytes(data[10:18], "big")
+                sr = (packed >> 44) & 0xFFFFF
+                total_samples = packed & 0xFFFFFFFFF
+                if sr > 0 and total_samples > 0:
+                    tags.duration = total_samples / float(sr)
+            elif btype == 4:
                 _read_vorbis_comments_block(tags, data, include_cover=include_cover)
             elif btype == 6 and include_cover and tags.cover_bytes is None:
                 img, mime = _parse_flac_picture(data)
@@ -579,13 +730,97 @@ def _extract_ogg_comments_raw(path: Path, *, max_bytes: int) -> tuple[bytes, lis
     return b"", []
 
 
+def _read_ogg_tail_duration(path: Path, serial: int, sample_rate: int, pre_skip: int = 0) -> float:
+    """Найти последний granule_pos аудиопотока в хвосте Ogg-файла и вычислить длительность."""
+    if sample_rate <= 0:
+        return 0.0
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return 0.0
+    read_sz = min(file_size, 65536)
+    if read_sz < 27:
+        return 0.0
+    with path.open("rb") as f:
+        f.seek(file_size - read_sz)
+        tail = f.read(read_sz)
+    best_granule = -1
+    idx = tail.find(b"OggS")
+    while idx != -1 and idx + 27 <= len(tail):
+        page_serial = struct.unpack_from("<I", tail, idx + 14)[0]
+        if page_serial == serial:
+            granule = struct.unpack_from("<q", tail, idx + 6)[0]
+            if granule > best_granule:
+                best_granule = granule
+        idx = tail.find(b"OggS", idx + 4)
+    if best_granule > pre_skip:
+        return (best_granule - pre_skip) / float(sample_rate)
+    return 0.0
+
+
 def _read_ogg(path: Path, *, include_cover: bool = True) -> AudioTags:
-    """Считать Vorbis/Opus-комментарии (включая METADATA_BLOCK_PICTURE) из Ogg-пакетов."""
+    """Считать Vorbis/Opus-комментарии (включая METADATA_BLOCK_PICTURE) и длительность из Ogg."""
     tags = AudioTags()
     limit = 16 * 1024 * 1024 if include_cover else 512 * 1024
     block, _ = _extract_ogg_comments_raw(path, max_bytes=limit)
     if block:
         _read_vorbis_comments_block(tags, block, include_cover=include_cover)
+    # Быстро считываем sample_rate и serial первого аудиопотока из BOS-страницы
+    try:
+        with path.open("rb") as f:
+            head = f.read(4096)
+        pos = 0
+        while pos + 27 <= len(head) and head[pos:pos + 4] == b"OggS":
+            serial = struct.unpack_from("<I", head, pos + 14)[0]
+            nsegs = head[pos + 26]
+            body_start = pos + 27 + nsegs
+            if body_start > len(head):
+                break
+            body_len = sum(head[pos + 27:body_start])
+            pkt = head[body_start:body_start + body_len]
+            if pkt.startswith(b"OpusHead") and len(pkt) >= 12:
+                pre_skip = struct.unpack_from("<H", pkt, 10)[0]
+                tags.duration = _read_ogg_tail_duration(path, serial, 48000, pre_skip=pre_skip)
+                break
+            if pkt.startswith(b"\x01vorbis") and len(pkt) >= 16:
+                sr = struct.unpack_from("<I", pkt, 12)[0]
+                tags.duration = _read_ogg_tail_duration(path, serial, sr)
+                break
+            pos = body_start + body_len
+    except OSError:
+        pass
+    return tags
+
+
+def _read_wav(path: Path) -> AudioTags:
+    """Прочитать длительность WAV по чанкам fmt и data без загрузки всего файла."""
+    tags = AudioTags()
+    with path.open("rb") as f:
+        hdr = f.read(12)
+        if len(hdr) < 12 or hdr[:4] != b"RIFF" or hdr[8:12] != b"WAVE":
+            return tags
+        byte_rate = 0
+        data_size = 0
+        for _ in range(64):
+            ch = f.read(8)
+            if len(ch) < 8:
+                break
+            cid = ch[:4]
+            csz = struct.unpack_from("<I", ch, 4)[0]
+            if cid == b"fmt " and csz >= 16:
+                fmt_body = f.read(16)
+                if len(fmt_body) == 16:
+                    byte_rate = struct.unpack_from("<I", fmt_body, 8)[0]
+                rem = csz - 16 + (csz & 1)
+                if rem > 0:
+                    f.seek(rem, os.SEEK_CUR)
+            elif cid == b"data":
+                data_size = csz
+                break
+            else:
+                f.seek(csz + (csz & 1), os.SEEK_CUR)
+        if byte_rate > 0 and data_size > 0:
+            tags.duration = data_size / float(byte_rate)
     return tags
 
 
@@ -700,6 +935,8 @@ def read_audio_tags(
             tags = _read_flac(p, include_cover=include_cover)
         elif ext in ("ogg", "opus"):
             tags = _read_ogg(p, include_cover=include_cover)
+        elif ext == "wav":
+            tags = _read_wav(p)
     except OSError:
         tags = AudioTags()
 

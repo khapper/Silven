@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING, Any, cast
 from PySide6.QtWidgets import QMessageBox
 
 from .. import APP_NAME
+from ..resume import normalize_resume_position, save_last_position
 from ..widgets import fmt_time
 from .common import same_file
-from .queue_store import normalize_resume_position, save_last_position
 
 if TYPE_CHECKING:
     from .ports import VideoQueueHost

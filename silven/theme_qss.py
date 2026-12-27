@@ -425,6 +425,10 @@ QPushButton#KeyChip[state="capture"], #Card QPushButton#KeyChip[state="capture"]
     background: {t.ACCENT}; border-color: {t.ACCENT}; color: #ffffff;
 }}
 #Card QLabel#RowLabel {{ color: {t.TEXT}; }}
+#Card QLabel#CacheTitle {{ color: {t.TEXT}; font-size: 16px; font-weight: 600; }}
+#Card QLabel#CacheLabel {{ color: {t.TEXT}; font-size: 13px; font-weight: 600; }}
+#Card QLabel#CacheSize {{ color: {_rgba(t.TEXT, 0.88)}; }}
+#Card QPushButton#CacheOptions {{ padding: 2px 6px 8px; font-size: 16px; font-weight: 600; }}
 #SettingsDialog QLabel#Credit {{ color: {t.TERTIARY}; font-size: 11px; }}
 #SettingsDialog QLabel#ExportSummary {{ color: {t.TEXT}; font-weight: 600; }}
 #SettingsDialog QLabel#ExportWarning {{ color: {t.LOOP}; font-size: 11px; }}
@@ -450,7 +454,102 @@ QToolButton#JoinRemove {{
     padding: 0; min-width: 24px; max-width: 24px; min-height: 24px; max-height: 24px;
 }}
 QToolButton#JoinRemove:hover {{ background: {_rgba(t.DANGER, 0.18)}; color: {t.DANGER}; }}
-#Card QLabel#RowHint, #SettingsDialog QLabel#RowHint {{ color: {t.SECONDARY}; font-size: 11px; }}
+#Card QLabel#RowHint, #SettingsDialog QLabel#RowHint, #PictureDialog QLabel#RowHint {{ color: {t.SECONDARY}; font-size: 11px; }}
+QLabel#AudioSeekTip {{
+    background: rgba(14, 14, 18, 222);
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 28);
+    border-radius: 6px;
+    padding: 1px 4px;
+}}
+
+QDialog#PictureDialog {{
+    background: {t.SURFACE};
+    color: {t.TEXT};
+    border: 1px solid rgba(255, 255, 255, 18);
+}}
+QDialog#PictureDialog QLabel {{ color: {t.TEXT}; background: transparent; }}
+QDialog#PictureDialog QLabel#PictureSection {{
+    color: {t.TERTIARY}; font-size: 10.5px; font-weight: 600; letter-spacing: 0.4px;
+}}
+QDialog#PictureDialog QLabel#PictureBadge {{
+    color: {t.SECONDARY}; font-size: 11px; font-weight: 600;
+    background: rgba(255, 255, 255, 10); border: 1px solid rgba(255, 255, 255, 16);
+    border-radius: 9px; padding: 2px 8px;
+}}
+QDialog#PictureDialog QLabel#PictureBadge[modified="true"] {{
+    color: {t.ACCENT_HI};
+    background: {_rgba(t.ACCENT, 0.22)};
+    border: 1px solid {_rgba(t.ACCENT, 0.48)};
+}}
+QDialog#PictureDialog QLabel#PictureStateLbl {{
+    color: {t.TERTIARY}; font-size: 11.5px; font-weight: 500;
+}}
+QDialog#PictureDialog QLabel#PictureStateLbl[active="true"] {{
+    color: {t.ACCENT_HI}; font-weight: 600;
+}}
+QDialog#PictureDialog QFrame#PictureCard {{
+    background: rgba(255, 255, 255, 9);
+    border: 1px solid rgba(255, 255, 255, 15);
+    border-radius: 10px;
+}}
+QDialog#PictureDialog QPushButton#PictureChip {{
+    background: rgba(255, 255, 255, 10);
+    color: {t.SECONDARY};
+    border: 1px solid rgba(255, 255, 255, 14);
+    border-radius: 7px;
+    padding: 4px 6px;
+    font-size: 11.5px;
+    font-weight: 500;
+    min-height: 20px;
+}}
+QDialog#PictureDialog QPushButton#PictureChip:hover:!checked {{
+    background: rgba(255, 255, 255, 20);
+    color: {t.TEXT};
+}}
+QDialog#PictureDialog QPushButton#PictureChip:checked {{
+    background: {_rgba(t.ACCENT, 0.34)};
+    border-color: {_rgba(t.ACCENT, 0.65)};
+    color: #ffffff;
+    font-weight: 600;
+}}
+QDialog#PictureDialog QPushButton#PictureValueBtn {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    color: {t.TERTIARY};
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 2px 4px;
+    min-height: 20px;
+    text-align: right;
+}}
+QDialog#PictureDialog QPushButton#PictureValueBtn[modified="true"] {{
+    color: {t.ACCENT_HI};
+    font-weight: 600;
+}}
+QDialog#PictureDialog QPushButton#PictureValueBtn[modified="true"]:hover {{
+    background: rgba(255, 255, 255, 14);
+    border-color: rgba(255, 255, 255, 18);
+}}
+QDialog#PictureDialog QPushButton#PictureActionBtn {{
+    background: rgba(255, 255, 255, 14);
+    color: {t.TEXT};
+    border: 1px solid rgba(255, 255, 255, 18);
+    border-radius: 7px;
+    padding: 5px 14px;
+    font-size: 12px;
+    font-weight: 500;
+    min-height: 20px;
+}}
+QDialog#PictureDialog QPushButton#PictureActionBtn:hover {{
+    background: rgba(255, 255, 255, 24);
+}}
+QDialog#PictureDialog QPushButton#PictureActionBtn:disabled {{
+    color: {t.TERTIARY};
+    background: rgba(255, 255, 255, 6);
+    border-color: rgba(255, 255, 255, 10);
+}}
 #Card QFrame#RowSep {{ background: rgba(255, 255, 255, 0.07); max-height: 1px; min-height: 1px; border: none; }}
 QLabel#AccentDot {{ background: {t.ACCENT}; border-radius: 3px; }}
 QToolButton#Swatch {{ border: 2px solid transparent; border-radius: 11px; padding: 0; }}
@@ -540,21 +639,12 @@ QDialog#AudioDarkDialog QPushButton[role="primary"]:disabled {{
 QDialog#AudioDarkDialog QPushButton[role="danger"] {{ background: {t.DANGER}; border-color: {t.DANGER}; color: #ffffff; }}
 QDialog#AudioDarkDialog QPushButton[role="danger"]:hover {{ background: {danger_hi}; }}
 
-QFrame#AudioSidebarTabs {{
-    background: rgba(255, 255, 255, 13);
-    border: 1px solid rgba(255, 255, 255, 18);
-    border-radius: 8px;
-}}
 QFrame#AudioSidebarTabs QPushButton {{
-    background: transparent; border: none; border-radius: 6px;
-    color: {t.SECONDARY}; font-size: 11.5px; font-weight: 600; padding: 2px 6px; min-height: 0;
+    background: transparent; border: none; padding: 0; min-height: 0;
+    color: {t.SECONDARY}; font-size: 13px; font-weight: 600;
 }}
-QFrame#AudioSidebarTabs QPushButton:hover:!checked {{ color: {t.TEXT}; background: rgba(255, 255, 255, 12); }}
-QFrame#AudioSidebarTabs QPushButton:checked {{
-    background: {_rgba(t.ACCENT, 0.34)};
-    border: 1px solid {_rgba(t.ACCENT, 0.55)};
-    color: #ffffff;
-}}
+QFrame#AudioSidebarTabs QPushButton:hover {{ color: #ceced3; }}
+QFrame#AudioSidebarTabs QPushButton:checked {{ color: {t.TEXT}; }}
 
 #AudioQueueSidebar {{ background: transparent; border: none; }}
 #AudioQueueSidebar QLineEdit {{

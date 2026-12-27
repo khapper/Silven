@@ -109,13 +109,16 @@ class PhotoInteractionController:
     # --- выбор инструмента, размер и слои ----------------------------------------
     def set_tool(self, tool: str) -> None:
         h = self.host
+        if tool == h.active_tool:
+            h.emit_changed()
+            return
         if self.transform.is_active():
             self.finish_transform(cancel=True)
         if h.image.isNull():
             return
         self.finish_stroke()
         picking = tool == "eyedropper" or (h.active_tool == "eyedropper" and tool == self._eyedropper_return_tool)
-        if tool != h.active_tool and not picking:
+        if not picking:
             h.annotations.commit_pending_draw()
         self.end_space_pan()
         if tool == "crop":
@@ -128,9 +131,11 @@ class PhotoInteractionController:
         if tool == "move":
             if h.editor.overlay is None:
                 tool = "view"
-            else:
+            elif h.editor.active_layer != "overlay":
+                h.clear_regions()
                 h.editor.active_layer = "overlay"
         regions = h.regions_if_created()
+        h.editor.tool = tool
         if regions is not None:
             regions.on_tool_changed(prev_tool, tool)
         record_last_tool(h.editor, tool)
@@ -139,30 +144,34 @@ class PhotoInteractionController:
                 prev_tool if prev_tool in (*DRAW_TOOLS, *SHAPE_TOOLS, "text", "fill", "magic_recolor")
                 else h.editor.last_draw_tool
             )
-        h.editor.tool = tool
         if spec_for(tool).opens_editor:
             h.editor.open = True
         apply_tool_cursor(h, tool)
         hint = tool_hint(tool, magnetic_lasso_hint=self.magnetic_lasso_hint)
-        if hint:
-            h.show_hint(hint)
+        h.show_hint(hint)
         h.emit_changed()
         h.update()
 
     def set_active_layer(self, layer: str) -> None:
         h = self.host
+        if layer == "overlay" and h.editor.overlay is None:
+            layer = "base"
+        if layer == h.editor.active_layer:
+            h.emit_changed()
+            return
+        if self.crop.cropping:
+            self.cancel_crop()
         if self.transform.is_active():
             self.finish_transform(cancel=True)
         self.finish_stroke()
         h.annotations.commit_pending_draw()
-        if layer == "overlay" and h.editor.overlay is None:
-            layer = "base"
         h.clear_regions()
         h.editor.active_layer = layer
         if layer == "overlay" and h.active_tool == "view":
             h.editor.tool = "move"
         if layer == "base" and h.active_tool == "move":
             h.editor.tool = "view"
+        self.restore_tool_cursor()
         h.emit_changed()
         h.update()
 
@@ -235,6 +244,9 @@ class PhotoInteractionController:
         if redo:
             if self._blocking_redo():
                 return False
+        elif ann.can_commit_new_shape():
+            # Готовая фигура должна возвращаться по Redo, даже если не нажали Enter.
+            ann.commit_live_shape()
         elif self._pending_edit():
             if self.transform.is_active():
                 self.finish_transform(cancel=True)
@@ -242,6 +254,7 @@ class PhotoInteractionController:
                 self.cancel_crop()
             elif ann.has_pending_draw():
                 ann.discard_pending_draw()
+                self.restore_tool_cursor()
             else:
                 return h.regions.undo_pending()
             return True
@@ -281,6 +294,7 @@ class PhotoInteractionController:
                         ) / 2
                     )
                 h.camera.clamp()
+        self.restore_tool_cursor()
         h.show_hint("Redone" if redo else "Undone")
         h.emit_changed()
         h.update()
@@ -288,6 +302,10 @@ class PhotoInteractionController:
 
     # --- делегаты кропа, мазков и трансформации -----------------------------------
     def start_crop(self) -> None:
+        if self.crop.cropping:
+            return
+        if self.transform.is_active():
+            self.finish_transform(cancel=True)
         self.finish_stroke()
         self.host.annotations.commit_pending_draw()
         self.end_space_pan()
@@ -376,10 +394,12 @@ class PhotoInteractionController:
         self.space_pan = False
         self.drag = None
         self.restore_tool_cursor()
+        self.host.update()
 
     def _begin_pan(self, pos: QPointF) -> None:
         self.drag = (pos, QPointF(self.host.camera.center))
         self.host.setCursor(Qt.ClosedHandCursor)
+        self.host.update()
 
     def _begin_quick_pick(self, screen_pos: QPointF) -> None:
         h = self.host
@@ -416,7 +436,7 @@ class PhotoInteractionController:
             return
         wname = wheel_name(e)
         if (
-            h.active_tool in ("eraser", "restore", "text", *DRAW_TOOLS, *SHAPE_TOOLS)
+            (is_paint_cursor_tool(h.active_tool) or h.active_tool in ("text", *SHAPE_TOOLS))
             and (e.modifiers() & Qt.ShiftModifier)
             and not (wname and h.has_owner_shortcut(wname))
         ):
@@ -451,7 +471,13 @@ class PhotoInteractionController:
         if self.crop.cropping:
             self.crop.begin_press(pos)
             return
-        if h.active_tool in REGION_TOOLS and not self.space_pan:
+        if self.space_pan:
+            self._begin_pan(pos)
+            return
+        if self.is_quick_pick_held(mods, allow_picked=True):
+            self._begin_quick_pick(pos)
+            return
+        if h.active_tool in REGION_TOOLS:
             h.regions.set_manual_straight(self._is_straight_held(mods))
             h.regions.press(h.camera.to_image(pos), mods)
             h.emit_changed()
@@ -463,9 +489,6 @@ class PhotoInteractionController:
                 h.set_brush_color(picked)
                 h.show_hint(f"Picked {picked.name().upper()}")
             self.set_tool(self._eyedropper_return_tool or "brush")
-            return
-        if self.is_quick_pick_held(mods, allow_picked=True):
-            self._begin_quick_pick(pos)
             return
         if not self.space_pan and not h.image.isNull():
             if h.active_tool in DRAW_TOOLS:
@@ -502,6 +525,10 @@ class PhotoInteractionController:
             return
         if (h.active_tool == "eyedropper" or self.is_quick_pick_held(e.modifiers())) and not h.image.isNull():
             h.update()
+        if self.is_size_preview_active() and h.active_tool in SHAPE_TOOLS:
+            h.update()
+        if self.space_pan and self.drag is None:
+            return
         if h.active_tool in REGION_TOOLS and self.drag is None:
             h.regions.set_manual_straight(self._is_straight_held(e.modifiers()))
             pt = h.camera.to_image(e.position())
@@ -509,6 +536,8 @@ class PhotoInteractionController:
                 h.regions.move(pt, e.modifiers())
             else:
                 h.regions.hover(pt, e.modifiers())
+                if is_paint_cursor_tool(h.active_tool):
+                    self.strokes.update_brush_area(previous, e.position())
             e.accept()
             return
         if h.editing and h.active_tool in ("move", "view") and not e.buttons():
@@ -569,7 +598,7 @@ class PhotoInteractionController:
             self._finish_quick_pick()
             e.accept()
             return
-        if left and h.active_tool in REGION_TOOLS and self.drag is None:
+        if left and h.active_tool in REGION_TOOLS and self.drag is None and not self.space_pan:
             h.regions.set_manual_straight(self._is_straight_held(e.modifiers()))
             h.regions.release(h.camera.to_image(e.position()), e.modifiers())
             e.accept()
@@ -598,12 +627,12 @@ class PhotoInteractionController:
         if self.drag is not None:
             self.drag = None
             self.restore_tool_cursor()
+            h.update()
         e.accept()
 
     def leave_event(self) -> None:
         self.hover_pos = None
-        if is_paint_cursor_tool(self.host.active_tool):
-            self.host.update()
+        self.host.update()
 
     def mouse_double_click(self, e) -> None:
         h = self.host
@@ -653,6 +682,9 @@ class PhotoInteractionController:
             return True
         if is_repeat and name in ("ENTER", "ESC"):
             return True
+        if name == "ESC" and h.active_tool == "eyedropper":
+            self.set_tool(self._eyedropper_return_tool)
+            return True
         if self.crop.handle_key(name):
             return True
         if name in ("DEL", "DELETE") and ann.delete_pending_annotation():
@@ -678,6 +710,7 @@ class PhotoInteractionController:
         if name == "SPACE" and (h.editing or is_editor_action_tool(h.active_tool)):
             self.space_pan = True
             h.setCursor(Qt.OpenHandCursor)
+            h.update()
             return True
         if h.has_owner_shortcut_table():
             return h.run_owner_shortcut(name, is_repeat=is_repeat)
@@ -703,6 +736,7 @@ class PhotoInteractionController:
                 return True
             if name == "ESC":
                 ann.discard_pending_draw()
+                self.restore_tool_cursor()
                 h.show_hint("Shape cancelled")
                 return True
         return False

@@ -150,6 +150,15 @@ class PhotoAnnotationController:
             return True
         return False
 
+    def can_commit_new_shape(self) -> bool:
+        if self.shape_session is None or self.annotation_index is not None:
+            return False
+        return self._valid_shape(self.shape_session.shape)
+
+    @staticmethod
+    def _valid_shape(shape: LiveShape) -> bool:
+        return math.hypot(shape.p2.x() - shape.p1.x(), shape.p2.y() - shape.p1.y()) >= 2.0
+
     def commit_live_shape(self) -> bool:
         if self.shape_session is None:
             return False
@@ -159,8 +168,7 @@ class PhotoAnnotationController:
         self.shape_session = None
         self.shape_drawing = None
         self.shape_start = None
-        dist = math.hypot(shape.p2.x() - shape.p1.x(), shape.p2.y() - shape.p1.y())
-        if dist >= 2.0:
+        if self._valid_shape(shape):
             self.finish_annotation(shape)
         self.host.emit_changed()
         self.host.update()

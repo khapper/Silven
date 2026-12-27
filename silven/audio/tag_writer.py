@@ -15,6 +15,7 @@ from ..audiotags import read_audio_tags, write_audio_tags
 from ..media import find_ffmpeg
 from .common import same_track_path
 from .tag_dialog import AudioTagDialog
+from .tag_cache import signature
 
 if TYPE_CHECKING:
     from .ports import TagWriterHost
@@ -77,6 +78,7 @@ class AudioTagWriter(QObject):
             changed_fields = dlg.changed_fields()
         finally:
             dlg.deleteLater()
+        disk = self.host.playlist.disk_tags
         self._write_path = target
         self.host.tags_btn.setEnabled(False)
 
@@ -100,7 +102,11 @@ class AudioTagWriter(QObject):
                     before_replace=release,
                     fields=changed_fields,
                 )
+                stamp = signature(target)
+                generation = disk.manager.generation("tags") if disk else 0
                 refreshed = read_audio_tags(target, ffmpeg=ff)
+                if disk and stamp:
+                    disk.save([(target, stamp, refreshed)], generation, full=True)
             except Exception as exc:
                 self._write_finished.emit(None, exc)
             else:

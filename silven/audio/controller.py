@@ -206,7 +206,10 @@ class AudioApp(QObject):
 
     def restore_playlist(self) -> bool:
         """Восстановить сохранённую подборку или заново прочитать последнюю папку."""
-        if Settings().audio_saved_playlists and self.settings.value("audio_saved_playlist_resume"):
+        from .favorites import FAVORITES_ID
+
+        resume = self.settings.value("audio_saved_playlist_resume")
+        if isinstance(resume, (tuple, list)) and len(resume) == 2 and (Settings().audio_saved_playlists or resume[0] == FAVORITES_ID):
             w = self._ensure_window()
             if w.restore_saved_playlist():
                 self._bring_to_front(w)

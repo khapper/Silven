@@ -1,6 +1,7 @@
 """Общие константы и небольшие вспомогательные функции компактного аудиоплеера."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import logging
 import os
@@ -8,12 +9,13 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QBuffer, QEasingCurve, QVariantAnimation, QIODevice, QMimeData, QPointF, QRectF, QSize, QStandardPaths, Qt
+from PySide6.QtCore import QBuffer, QEasingCurve, QVariantAnimation, QIODevice, QMimeData, QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QImage, QImageReader, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QFileDialog, QMessageBox, QToolButton, QWidget
 
 from .. import APP_NAME, theme
 from ..audiotags import AudioTags
+from ..cache import media_cache
 from ..media import is_playlist, write_m3u
 from ..theme import TRANSLUCENT  # noqa: F401 — re-exported for silven.audio
 
@@ -28,6 +30,7 @@ ROLE_ARTIST = Qt.UserRole + 3
 ROLE_CURRENT = Qt.UserRole + 4
 ROLE_PATH = Qt.UserRole + 5
 ROLE_MISSING = Qt.UserRole + 6
+ROLE_DURATION = Qt.UserRole + 7
 
 AUDIO_OBSERVED = (
     "time-pos",
@@ -132,6 +135,20 @@ def sample_cover_accent(img: QImage) -> QColor:
     return col
 
 
+def derive_ui_accent(accent: QColor | None) -> tuple[QColor, QColor]:
+    """Вернуть мягкую и читаемую пару (accent, accent_hi) для активных элементов UI на тёмном стекле."""
+    if accent is None or not accent.isValid():
+        return QColor(theme.ACCENT), QColor(theme.ACCENT_HI)
+    h = accent.hueF()
+    if h < 0.0 or accent.saturationF() < 0.12:
+        return QColor(theme.ACCENT), QColor(theme.ACCENT_HI)
+    s = accent.saturationF()
+    v = accent.valueF()
+    base = QColor.fromHsvF(h, min(max(s, 0.36), 0.72), min(max(v, 0.56), 0.82))
+    hi = QColor.fromHsvF(h, min(max(s * 0.88, 0.30), 0.68), min(max(v + 0.18, 0.78), 0.96))
+    return base, hi
+
+
 def image_to_jpeg_bytes(img: QImage) -> bytes:
     """Нормализовать QImage в JPEG-байты для совместимости обложки в плеерах и Проводнике."""
     if img.isNull():
@@ -153,6 +170,14 @@ def dropped_image_path(mime: QMimeData, *, existing_only: bool = True) -> Path |
         if p.suffix.lower().lstrip(".") in IMAGE_OPEN_EXTS and (not existing_only or p.is_file()):
             return p
     return None
+
+
+def fmt_short_duration(seconds: float) -> str:
+    """Компактное время трека для списка очереди: 2:56 (или 1:05:12 для треков от часа)."""
+    total = max(0, int(round(float(seconds))))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
 
 
 def format_track_entry(path: Path, tags: AudioTags | None) -> tuple[str, str, str, str]:
@@ -222,15 +247,9 @@ def decode_square_thumb(data: bytes | None, px: int = 64) -> QImage:
 
 
 # --- дисковый кэш квадратных миниатюр обложек --------------------------------
-MAX_DISK_THUMBS = 2000
-_CACHE_PRUNE_LOCK = threading.Lock()
-_CACHE_WRITES_SINCE_PRUNE = 0
-
-
 def thumb_cache_dir() -> Path:
     """Папка дискового кэша миниатюр обложек (у автотестов изолирована по applicationName)."""
-    base = QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation)
-    return Path(base) / "cover_cache"
+    return media_cache().covers
 
 
 def thumb_cache_key(path: Path, px: int) -> str | None:
@@ -264,25 +283,6 @@ def load_cached_thumb(path: Path, px: int = 64, *, cache_dir: Path | None = None
     return img
 
 
-def _prune_thumb_cache(d: Path, max_files: int = MAX_DISK_THUMBS) -> None:
-    try:
-        entries = [p for p in d.iterdir() if p.suffix == ".jpg"]
-    except OSError:
-        return
-    if len(entries) <= max_files:
-        return
-    try:
-        entries.sort(key=lambda p: p.stat().st_mtime_ns)
-    except OSError:
-        return
-    drop = len(entries) - int(max_files * 0.85)
-    for old in entries[:drop]:
-        try:
-            old.unlink()
-        except OSError:
-            pass
-
-
 def save_cached_thumb(
     path: Path,
     px: int,
@@ -292,12 +292,13 @@ def save_cached_thumb(
     expected_key: str | None = None,
 ) -> None:
     """Атомарно сохранить миниатюру px×px в дисковый кэш (вызывать из фонового потока)."""
-    global _CACHE_WRITES_SINCE_PRUNE
     if img.isNull():
         return
     key = thumb_cache_key(path, px)
     if not key or (expected_key is not None and key != expected_key):
         return
+    manager = media_cache() if cache_dir is None else None
+    generation = manager.generation("covers") if manager else 0
     d = cache_dir or thumb_cache_dir()
     try:
         d.mkdir(parents=True, exist_ok=True)
@@ -308,7 +309,11 @@ def save_cached_thumb(
     rgb = img.convertToFormat(QImage.Format_RGB888)
     try:
         if rgb.save(str(tmp), "JPG", 88):
-            os.replace(tmp, dst)
+            with manager.guard("covers") if manager else nullcontext():
+                if manager and generation != manager.generation("covers"):
+                    tmp.unlink(missing_ok=True)
+                    return
+                os.replace(tmp, dst)
         else:
             tmp.unlink(missing_ok=True)
             return
@@ -318,13 +323,8 @@ def save_cached_thumb(
         except OSError:
             pass
         return
-    with _CACHE_PRUNE_LOCK:
-        _CACHE_WRITES_SINCE_PRUNE += 1
-        should_prune = _CACHE_WRITES_SINCE_PRUNE >= 200
-        if should_prune:
-            _CACHE_WRITES_SINCE_PRUNE = 0
-    if should_prune:
-        _prune_thumb_cache(d)
+    if manager:
+        manager.maintain()
 
 
 def paint_repeat_icon(p: QPainter, cx: float, cy: float, col: QColor, mode: str) -> None:
@@ -367,19 +367,80 @@ def paint_repeat_icon(p: QPainter, cx: float, cy: float, col: QColor, mode: str)
         p.drawEllipse(QPointF(cx, cy + 8.5), 1.35, 1.35)
 
 
+def draw_heart(p: QPainter, center: QPointF, size: float, filled: bool, *, white=False):
+    """Векторное сердце одинаковой формы на кнопке и на миниатюрах."""
+    p.save()
+    # У острого кончика меньше визуальный вес, чем у двух верхних дуг.
+    p.translate(center + QPointF(0, size * 0.045))
+    p.scale(size / 20, size / 20)
+    heart = QPainterPath()
+    heart.moveTo(0, 8.5)
+    heart.cubicTo(-2, 7, -9, 2, -9, -3.2)
+    heart.cubicTo(-9, -8.8, -3, -10, 0, -5.7)
+    heart.cubicTo(3, -10, 9, -8.8, 9, -3.2)
+    heart.cubicTo(9, 2, 2, 7, 0, 8.5)
+    heart.closeSubpath()
+    color = QColor("#ff526a" if filled and not white else "#ffffff")
+    p.setPen(QPen(color, 1.0 if filled else 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    p.setBrush(color if filled else Qt.NoBrush)
+    p.drawPath(heart)
+    p.restore()
+
+
+def heart_animation(widget: QWidget) -> QVariantAnimation:
+    anim = QVariantAnimation(widget)
+    anim.setDuration(240)
+    anim.setStartValue(1.0)
+    anim.setKeyValueAt(0.38, 1.22)
+    anim.setEndValue(1.0)
+    anim.setEasingCurve(QEasingCurve.InOutQuad)
+    anim.valueChanged.connect(lambda _: widget.update())
+    return anim
+
+
 class AudioVectorButton(QToolButton):
     """Кнопка с чёткой векторной иконкой (папка->очередь, тихий карандаш, повтор)."""
 
     def __init__(self, kind: str, *, fixed: tuple[int, int] = (28, 28), parent=None):
         super().__init__(parent)
         self._kind = kind
+        self._beat = heart_animation(self) if kind == "favorite" else None
         self._state = "all"
         self._hovered = False
         self._pressed = False
+        self._accent: QColor | None = None
+        self._accent_hi: QColor | None = None
+        self._reveal = 1.0
         self.setFixedSize(QSize(*fixed))
         self.setFocusPolicy(Qt.NoFocus)
         self.setAttribute(Qt.WA_Hover)
         self.setMouseTracking(True)
+
+    def set_accent(self, accent: QColor | None, accent_hi: QColor | None = None):
+        acc = QColor(accent) if accent is not None and accent.isValid() else None
+        acc_hi = QColor(accent_hi) if accent_hi is not None and accent_hi.isValid() else None
+        if acc != self._accent or acc_hi != self._accent_hi:
+            self._accent = acc
+            self._accent_hi = acc_hi
+            self.update()
+
+    def set_favorite(self, active: bool, *, animate=False):
+        self.set_state("liked" if active else "")
+        self.setAccessibleName("Remove from Favorites" if active else "Add to Favorites")
+        if self._beat is not None:
+            self._beat.stop()
+            self._beat.setCurrentTime(0)
+            if active and animate:
+                self._beat.start()
+
+    def set_reveal(self, alpha: float):
+        clamped = max(0.0, min(1.0, float(alpha)))
+        if abs(clamped - self._reveal) > 1e-3:
+            self._reveal = clamped
+            self.update()
+
+    def reveal_opacity(self) -> float:
+        return self._reveal
 
     def set_state(self, state: str):
         if state != self._state:
@@ -409,15 +470,23 @@ class AudioVectorButton(QToolButton):
         super().mouseReleaseEvent(e)
 
     def paintEvent(self, e):
+        if self._kind == "favorite" and not self.isEnabled():
+            return
+        if self._kind == "pencil" and self._reveal <= 0.01 and not (self._hovered or self._pressed):
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        if self._kind == "pencil":
+            p.setOpacity(1.0 if (self._hovered or self._pressed) else self._reveal)
         w, h = float(self.width()), float(self.height())
         cx, cy = w / 2.0, h / 2.0
+        acc = self._accent if self._accent is not None else QColor(theme.ACCENT)
+        acc_hi = self._accent_hi if self._accent_hi is not None else QColor(theme.ACCENT_HI)
 
         # Мягкая капсула/кружок при наведении и нажатии
         if self._kind == "shuffle" and self.isChecked():
             p.setPen(Qt.NoPen)
-            bg = QColor(theme.ACCENT_HI if self._hovered else theme.ACCENT)
+            bg = QColor(acc_hi if self._hovered else acc)
             if self._pressed:
                 bg = bg.darker(115)
             p.setBrush(bg)
@@ -433,11 +502,25 @@ class AudioVectorButton(QToolButton):
             p.setBrush(QColor(255, 255, 255, alpha))
             p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), radius, radius)
 
-        if self._kind == "folder":
+        if self._kind == "favorite":
+            filled = self._state == "liked"
+            if not filled and not self._hovered:
+                p.setOpacity(self._reveal * 0.8)
+            scale = self._beat.currentValue() if self._beat is not None else 1.0
+            if filled and not self._hovered:
+                p.setOpacity(0.78)
+            draw_heart(p, QPointF(cx, cy), 12 * scale, filled)
+        elif self._kind == "folder":
             col = QColor(theme.TEXT if (self._hovered or self._pressed) else theme.SECONDARY)
             if not self.isEnabled():
                 col = QColor(theme.TERTIARY)
             self._paint_folder(p, cx, cy, col)
+        elif self._kind == "search":
+            col = QColor(theme.TEXT if self._hovered or self._pressed else theme.SECONDARY)
+            p.setPen(QPen(col, 1.5, Qt.SolidLine, Qt.RoundCap))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(QPointF(cx - 1.4, cy - 1.4), 4.4, 4.4)
+            p.drawLine(QPointF(cx + 1.8, cy + 1.8), QPointF(cx + 5.4, cy + 5.4))
         elif self._kind == "plus":
             col = QColor(theme.TEXT if (self._hovered or self._pressed) else theme.SECONDARY)
             if not self.isEnabled():
@@ -454,14 +537,14 @@ class AudioVectorButton(QToolButton):
                 col = QColor(theme.TERTIARY)
             self._paint_back(p, cx, cy, col)
         elif self._kind == "play":
-            col = QColor("#ffffff" if (self._hovered or self._pressed) else theme.ACCENT_HI)
+            col = QColor("#ffffff" if (self._hovered or self._pressed) else acc_hi)
             if not self.isEnabled():
                 col = QColor(theme.TERTIARY)
             self._paint_play(p, cx, cy, col)
         elif self._kind == "queue_toggle":
             opened = self.isChecked()
             if opened:
-                col = QColor("#ffffff" if (self._hovered or self._pressed) else theme.ACCENT_HI)
+                col = QColor("#ffffff" if (self._hovered or self._pressed) else acc_hi)
             else:
                 col = QColor(theme.TEXT if (self._hovered or self._pressed) else theme.SECONDARY)
             self._paint_queue_toggle(p, cx, cy, col, opened=opened)
@@ -471,12 +554,12 @@ class AudioVectorButton(QToolButton):
             elif self._hovered or self._pressed:
                 col = QColor(theme.TEXT)
             else:
-                col = QColor(255, 255, 255, 86)
+                col = QColor(255, 255, 255, 130)
             self._paint_pencil(p, cx, cy, col)
         elif self._kind == "repeat":
             active = self._state in ("all", "one")
             if active:
-                col = QColor("#ffffff" if self._hovered else theme.ACCENT_HI)
+                col = QColor("#ffffff" if self._hovered else acc_hi)
             else:
                 col = QColor(theme.TEXT) if self._hovered else QColor(255, 255, 255, 88)
             self._paint_repeat(p, cx, cy, col, self._state)
@@ -638,6 +721,7 @@ class QueueEdgeButton(QToolButton):
         super().__init__(parent)
         self.setFocusPolicy(Qt.NoFocus)
         self.setCheckable(True)
+        self.setCursor(Qt.PointingHandCursor)
         self._animations = animations
         self._hover = QVariantAnimation(self)
         self._hover.setDuration(220)
@@ -645,6 +729,25 @@ class QueueEdgeButton(QToolButton):
         self._hover.valueChanged.connect(lambda _: self.update())
         self.toggled.connect(self._sync_label)
         self._sync_label(False)
+        self._intro = QTimer(self, singleShot=True, interval=2400)
+        self._intro.timeout.connect(self._sync_reveal)
+        self._first_show = True
+        self._cover_hovered = False
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._first_show:
+            self._first_show = False
+            self._intro.start()
+        self._sync_reveal()
+
+    def set_cover_hovered(self, hovered: bool):
+        self._cover_hovered = hovered
+        self._sync_reveal()
+
+    def _sync_reveal(self):
+        visible = self._intro.isActive() or self._cover_hovered
+        self._fade(1.0 if self.underMouse() else 0.72 if visible else 0.0)
 
     def _sync_label(self, opened):
         label = "Hide queue" if opened else "Show queue"
@@ -664,12 +767,15 @@ class QueueEdgeButton(QToolButton):
 
     def leaveEvent(self, event):
         super().leaveEvent(event)
-        self._fade(0.0)
+        self._sync_reveal()
 
     def paintEvent(self, event):
+        hover = float(self._hover.currentValue() or 0.0)
+        if hover <= 0.0:
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        hover = float(self._hover.currentValue() or 0.0)
+        p.setOpacity(min(1.0, hover / 0.72))
         pressed = 1.0 if self.isDown() else 0.0
         active = self.isChecked()
         rect = QRectF(self.rect())
@@ -731,12 +837,12 @@ class QueueEdgeButton(QToolButton):
         center_x = edge_x + (w - edge_x) * 0.5
         shift = (1.4 if active else -1.4) * hover
         p.translate(center_x + shift, h * 0.5)
-        col = QColor(theme.ACCENT_HI if active else "#ffffff")
+        col = QColor("#ffffff")
         pen = QPen(col, 1.35)
         pen.setCapStyle(Qt.RoundCap)
         pen.setJoinStyle(Qt.RoundJoin)
         p.setPen(pen)
-        p.setOpacity(0.62 + 0.38 * hover)
+        p.setOpacity(p.opacity() * (0.62 + 0.38 * hover))
         dx = 2.6 if active else -2.6
         dy = 7.0
         p.drawLine(QPointF(dx, -dy), QPointF(-dx, 0.0))

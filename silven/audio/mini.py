@@ -1,286 +1,64 @@
-"""Минималистичный компактный режим аудиоплеера (появляется при сворачивании с Always on Top)."""
+"""Мини-плеер с двумя компоновками для собственной и системной рамки окна."""
 from __future__ import annotations
 
-import math
-
-from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import (
+    QEasingCurve, QRectF, QSignalBlocker, Qt, QTimer, QVariantAnimation, Signal,
+)
+from PySide6.QtGui import QColor, QCursor, QFont, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QFrame,
-    QGridLayout,
-    QHBoxLayout,
-    QSizePolicy,
-    QToolButton,
-    QVBoxLayout,
-    QWidget,
+    QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .. import theme
-from ..widgets.common import PlaybackButton
+from ..widgets.common import PinButton, PlaybackButton, fmt_time, paint_expand_player_icon
 from ..widgets.sliders import AppleSlider
-from .common import MarqueeLabel, paint_repeat_icon
+from .common import AudioVectorButton, MarqueeLabel, alpha_color, paint_repeat_icon
 
 
-def _rounded_perimeter_path(box: QRectF, radius: float, fraction: float) -> QPainterPath:
-    """Путь по часовой стрелке вдоль периметра скруглённого прямоугольника на долю fraction (0..1)."""
-    path = QPainterPath()
-    frac = max(0.0, min(1.0, float(fraction)))
-    if frac <= 0.0:
-        return path
+class _MiniCoverThumb(QToolButton):
+    """На всей площади обложки переключается повтор."""
 
-    l, t, ri, b = box.left(), box.top(), box.right(), box.bottom()
-    r = max(0.0, min(radius, (ri - l) / 2.0, (b - t) / 2.0))
-    w_s = max(0.0, ri - l - 2.0 * r)
-    h_s = max(0.0, b - t - 2.0 * r)
-    arc_len = 0.5 * math.pi * r
-    total = 2.0 * w_s + 2.0 * h_s + 4.0 * arc_len
-    if total <= 0.0:
-        return path
-
-    if frac >= 1.0 - 1e-6:
-        path.addRoundedRect(box, r, r)
-        return path
-
-    rem = total * frac
-    path.moveTo(l + r, t)
-    segments = (
-        ("line", w_s, (l + r, t), (ri - r, t)),
-        ("arc", arc_len, QRectF(ri - 2.0 * r, t, 2.0 * r, 2.0 * r), 90.0),
-        ("line", h_s, (ri, t + r), (ri, b - r)),
-        ("arc", arc_len, QRectF(ri - 2.0 * r, b - 2.0 * r, 2.0 * r, 2.0 * r), 0.0),
-        ("line", w_s, (ri - r, b), (l + r, b)),
-        ("arc", arc_len, QRectF(l, b - 2.0 * r, 2.0 * r, 2.0 * r), 270.0),
-        ("line", h_s, (l, b - r), (l, t + r)),
-        ("arc", arc_len, QRectF(l, t, 2.0 * r, 2.0 * r), 180.0),
-    )
-    for seg in segments:
-        if rem <= 1e-6:
-            break
-        kind, seg_len = seg[0], seg[1]
-        if seg_len <= 1e-6:
-            continue
-        if kind == "line":
-            (_, _, (x0, y0), (x1, y1)) = seg
-            if rem >= seg_len:
-                path.lineTo(x1, y1)
-                rem -= seg_len
-            else:
-                k = rem / seg_len
-                path.lineTo(x0 + (x1 - x0) * k, y0 + (y1 - y0) * k)
-                break
-        else:
-            (_, _, arc_rect, start_ang) = seg
-            if rem >= seg_len:
-                path.arcTo(arc_rect, start_ang, -90.0)
-                rem -= seg_len
-            else:
-                path.arcTo(arc_rect, start_ang, -90.0 * (rem / seg_len))
-                break
-    return path
-
-
-def _perimeter_locate(box: QRectF, radius: float, pos: QPointF) -> tuple[float, float]:
-    """Найти ближайшую к pos точку на скруглённом периметре box; вернуть (долю 0..1, расстояние в px)."""
-    l, t, ri, b = box.left(), box.top(), box.right(), box.bottom()
-    r = max(0.0, min(radius, (ri - l) / 2.0, (b - t) / 2.0))
-    w_s = max(0.0, ri - l - 2.0 * r)
-    h_s = max(0.0, b - t - 2.0 * r)
-    arc_len = 0.5 * math.pi * r
-    total = 2.0 * w_s + 2.0 * h_s + 4.0 * arc_len
-    if total <= 0.0:
-        return 0.0, 0.0
-
-    px, py = float(pos.x()), float(pos.y())
-    best_d2 = float("inf")
-    best_len = 0.0
-    acc = 0.0
-
-    segments = (
-        ("line", w_s, (l + r, t), (ri - r, t)),
-        ("arc", arc_len, (ri - r, t + r), 90.0),
-        ("line", h_s, (ri, t + r), (ri, b - r)),
-        ("arc", arc_len, (ri - r, b - r), 0.0),
-        ("line", w_s, (ri - r, b), (l + r, b)),
-        ("arc", arc_len, (l + r, b - r), 270.0),
-        ("line", h_s, (l, b - r), (l, t + r)),
-        ("arc", arc_len, (l + r, t + r), 180.0),
-    )
-    for seg in segments:
-        kind, seg_len = seg[0], seg[1]
-        if seg_len <= 1e-6:
-            continue
-        if kind == "line":
-            (_, _, (x0, y0), (x1, y1)) = seg
-            dx, dy = x1 - x0, y1 - y0
-            k = max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / (dx * dx + dy * dy)))
-            qx, qy = x0 + dx * k, y0 + dy * k
-        else:
-            (_, _, (acx, acy), start_ang) = seg
-            ang = math.degrees(math.atan2(acy - py, px - acx))
-            cw = (start_ang - ang) % 360.0
-            if cw > 90.0:
-                cw = 0.0 if cw > 225.0 else 90.0
-            k = cw / 90.0
-            rad = math.radians(start_ang - cw)
-            qx, qy = acx + r * math.cos(rad), acy - r * math.sin(rad)
-        d2 = (px - qx) ** 2 + (py - qy) ** 2
-        if d2 < best_d2:
-            best_d2 = d2
-            best_len = acc + k * seg_len
-        acc += seg_len
-
-    return max(0.0, min(1.0, best_len / total)), math.sqrt(best_d2)
-
-
-def _perimeter_fraction_at(box: QRectF, radius: float, pos: QPointF) -> float:
-    """Найти ближайшую к pos точку на скруглённом периметре box и вернуть долю пути (0..1)."""
-    return _perimeter_locate(box, radius, pos)[0]
-
-
-class _MiniCoverThumb(QWidget):
-    """Мини-обложка: перемотка только по внешней рамке прогресса, клик внутрь меняет режим повтора."""
-
-    BORDER_HIT_PX = 5.0
-
-    seek_fraction = Signal(float)
-    scrub_started = Signal()
-    scrub_finished = Signal()
-    repeat_clicked = Signal()
-
-    expand_requested = Signal()
-
-    def __init__(self, size: int = 58, parent=None, *, expand_only=False):
+    def __init__(self, size: int, parent, *, single_row: bool):
         super().__init__(parent)
-        self.expand_only = expand_only
-        if expand_only:
-            self.setCursor(Qt.PointingHandCursor)
+        self.single_row = single_row
         self.setFixedSize(size, size)
-        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.NoFocus)
         self._pixmap = QPixmap()
         self._scaled: tuple[float, QPixmap] | None = None
-        self._progress = 0.0
-        self._scrubbing = False
-        self._clicking_repeat = False
-        self._press_pos: QPointF | None = None
+        self._accent = QColor(theme.ACCENT_HI)
         self._repeat_mode = "all"
         self._repeat_hint = ""
         self._hint_timer = QTimer(self, singleShot=True, interval=950)
         self._hint_timer.timeout.connect(self._clear_repeat_hint)
 
-    def _track_box(self) -> tuple[QRectF, float]:
-        return QRectF(2.0, 2.0, self.width() - 4.0, self.height() - 4.0), 9.0
-
-    def is_border_pos(self, pos: QPointF) -> bool:
-        """Проверить, попал ли курсор именно в тонкую зону рамки прогресса."""
-        box, radius = self._track_box()
-        return _perimeter_locate(box, radius, pos)[1] <= self.BORDER_HIT_PX
+    def set_accent(self, color: QColor) -> None:
+        self._accent = QColor(color)
+        self.update()
 
     def set_image(self, img: QImage | None):
-        if img is not None and not img.isNull():
-            self._pixmap = QPixmap.fromImage(img)
-        else:
-            self._pixmap = QPixmap()
+        self._pixmap = QPixmap.fromImage(img) if img is not None and not img.isNull() else QPixmap()
         self._scaled = None
         self.update()
 
-    def cancel_scrub(self):
-        self._scrubbing = False
-        self._clicking_repeat = False
-        self._press_pos = None
-
-    def set_progress(self, pos: float, duration: float):
-        if self._scrubbing:
-            return
-        frac = max(0.0, min(1.0, float(pos) / float(duration))) if duration > 0 else 0.0
-        if abs(frac - self._progress) >= 0.01 or (frac == 0.0 and self._progress != 0.0):
-            self._progress = frac
-            self.update()
-
     def set_repeat_mode(self, mode: str, *, flash: bool = False):
         self._repeat_mode = mode if mode in ("all", "one", "off") else "all"
+        self.setAccessibleName(f"Repeat: {self._repeat_mode.title()}")
+        self._repeat_hint = self._repeat_mode if flash else ""
         if flash:
-            self._repeat_hint = self._repeat_mode
             self._hint_timer.start()
-            self.update()
-        elif self._repeat_hint:
-            self._repeat_hint = ""
+        else:
             self._hint_timer.stop()
-            self.update()
+        self.update()
 
     def _clear_repeat_hint(self):
-        if self._repeat_hint:
-            self._repeat_hint = ""
-            self.update()
-
-    def _emit_seek_at(self, pos: QPointF):
-        box, radius = self._track_box()
-        frac = _perimeter_fraction_at(box, radius, pos)
-        self._progress = frac
+        self._repeat_hint = ""
         self.update()
-        self.seek_fraction.emit(frac)
-
-    def mouseDoubleClickEvent(self, e):
-        super().mouseDoubleClickEvent(e)
-
-    def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton:
-            if self.expand_only:
-                self._scrubbing = False
-                self._clicking_repeat = True
-                self._press_pos = e.position()
-                e.accept()
-                return
-            box, radius = self._track_box()
-            frac, dist = _perimeter_locate(box, radius, e.position())
-            if dist <= self.BORDER_HIT_PX:
-                self._scrubbing = True
-                self._clicking_repeat = False
-                self._press_pos = None
-                self._progress = frac
-                self.update()
-                self.scrub_started.emit()
-                self.seek_fraction.emit(frac)
-            else:
-                self._scrubbing = False
-                self._clicking_repeat = True
-                self._press_pos = e.position()
-            e.accept()
-            return
-        super().mousePressEvent(e)
-
-    def mouseMoveEvent(self, e):
-        if self._scrubbing:
-            if not (e.buttons() & Qt.LeftButton):
-                self._scrubbing = False
-            else:
-                self._emit_seek_at(e.position())
-            e.accept()
-            return
-        super().mouseMoveEvent(e)
-
-    def mouseReleaseEvent(self, e):
-        if self._scrubbing and e.button() == Qt.LeftButton:
-            self._emit_seek_at(e.position())
-            self._scrubbing = False
-            self.scrub_finished.emit()
-            e.accept()
-            return
-        if self._clicking_repeat and e.button() == Qt.LeftButton:
-            pressed = self._press_pos
-            self._clicking_repeat = False
-            self._press_pos = None
-            moved = (e.position() - pressed).manhattanLength() if pressed is not None else 0.0
-            if moved <= 8.0 and self.rect().contains(e.position().toPoint()):
-                self.repeat_clicked.emit()
-            e.accept()
-            return
-        super().mouseReleaseEvent(e)
 
     def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.SmoothPixmapTransform)
-        box, radius = self._track_box()
+        box, radius = QRectF(self.rect()), 9.0
         clip = QPainterPath()
         clip.addRoundedRect(box, radius, radius)
         p.save()
@@ -310,56 +88,93 @@ class _MiniCoverThumb(QWidget):
             p.setBrush(QColor(12, 12, 16, 198))
             p.drawRoundedRect(pill, 8.0, 8.0)
             icon_col = (
-                QColor(theme.ACCENT_HI)
+                QColor(self._accent)
                 if self._repeat_hint in ("all", "one")
                 else QColor(255, 255, 255, 118)
             )
             paint_repeat_icon(p, pill.center().x(), pill.center().y() - 0.8, icon_col, self._repeat_hint)
+        elif not self.single_row and self._repeat_mode == "one":
+            # Компактный бейдж Repeat One в правом нижнем углу обложки
+            badge = QRectF(box.right() - 18.0, box.bottom() - 18.0, 14.0, 14.0)
+            p.setPen(QPen(alpha_color(self._accent, 210), 1.0))
+            p.setBrush(QColor(12, 12, 16, 208))
+            p.drawRoundedRect(badge, 4.5, 4.5)
+            f_one = QFont(theme.UI_FAMILY)
+            f_one.setPixelSize(9)
+            f_one.setWeight(theme.SEMIBOLD)
+            p.setFont(f_one)
+            p.setPen(QColor(self._accent))
+            p.drawText(badge, Qt.AlignCenter, "1")
 
-        if not self.expand_only:
-            # Постоянная видимая рамка-дорожка прямо на обложке, по которой едет прогресс-бар
-            p.setBrush(Qt.NoBrush)
-            p.setPen(QPen(QColor(0, 0, 0, 125), 3.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-            p.drawRoundedRect(box, radius, radius)
-            p.setPen(QPen(QColor(255, 255, 255, 64), 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-            p.drawRoundedRect(box, radius, radius)
-            if self._progress > 0.0:
-                prog_path = _rounded_perimeter_path(box, radius, self._progress)
-                pen = QPen(QColor(theme.ACCENT_HI), 2.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-                p.setPen(pen)
-                p.drawPath(prog_path)
-        else:
-            p.setBrush(Qt.NoBrush)
-            p.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
-            p.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
+        p.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
         p.end()
 
 
-class _ExpandPlayerButton(QToolButton):
-    """A small window expanding into a larger one, independent of system icon fonts."""
+def _transition(anim: QVariantAnimation, target: bool, animate: bool):
+    """При смене направления начинаем с текущего кадра."""
+    value = float(anim.currentValue() or 0)
+    anim.stop()
+    anim.setStartValue(value)
+    anim.setEndValue(float(target))
+    if animate and value != float(target):
+        anim.start()
+    else:
+        anim.setCurrentTime(anim.duration())
 
-    def __init__(self, parent):
+
+class _MiniProgress(AppleSlider):
+    preview = Signal(float)
+
+    def enterEvent(self, e):
+        super().enterEvent(e)
+        self.preview.emit(self._value_at(e.position().x()) / self.maximum())
+
+    def mouseMoveEvent(self, e):
+        super().mouseMoveEvent(e)
+        self.preview.emit(self._value_at(e.position().x()) / self.maximum())
+
+    def leaveEvent(self, e):
+        super().leaveEvent(e)
+        if not self.isSliderDown():
+            self.preview.emit(-1.0)
+
+
+class _ExpandPlayerButton(QToolButton):
+    def __init__(self, parent, *, single_row: bool):
         super().__init__(parent)
-        self.setFixedSize(28, 28)
+        self.single_row = single_row
+        self._accent = QColor(theme.ACCENT_HI)
+        if single_row:
+            self.setFixedSize(28, 28)
+        else:
+            self.setFixedSize(24, 22)
         self.setFocusPolicy(Qt.NoFocus)
-        self.setCursor(Qt.PointingHandCursor)
         self.setAccessibleName("Return to full player")
-        self.setToolTip("Return to full player")
+        if single_row:
+            self.setCursor(Qt.PointingHandCursor)
+            self.setToolTip("Return to full player")
+
+    def set_accent(self, color: QColor) -> None:
+        col = QColor(color) if color.isValid() else QColor(theme.ACCENT_HI)
+        if col != self._accent:
+            self._accent = col
+            self.update()
 
     def paintEvent(self, event):
-        from ..widgets.common import paint_expand_player_icon
-
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(255, 255, 255, 40 if self.isDown() else 26 if self.underMouse() else 12))
-        p.drawRoundedRect(QRectF(self.rect()), 8, 8)
-        paint_expand_player_icon(p, QRectF(self.rect()), QColor(theme.TEXT), QColor(theme.ACCENT_HI))
+        rest = 12 if self.single_row else 0
+        p.setBrush(QColor(255, 255, 255, 40 if self.isDown() else 26 if self.underMouse() else rest))
+        p.drawRoundedRect(QRectF(self.rect()), 6, 6)
+        paint_expand_player_icon(p, QRectF(self.rect()), QColor(theme.TEXT), self._accent)
         p.end()
 
 
 class MiniPlayerBar(QWidget):
-    """Компактный мини-плеер (326×78): обложка с прогрессом по краям, транспорт, разделитель, окна и громкость."""
+    """Двухрядный плеер 326×78 и однорядная версия для системной рамки."""
 
     MINI_SIZE = (326, 78)
 
@@ -379,168 +194,138 @@ class MiniPlayerBar(QWidget):
     def __init__(self, parent=None, *, single_row=False):
         super().__init__(parent)
         self.single_row = single_row
-        self.setMouseTracking(True)
-
-        # Единая сетка 2×7 гарантирует строго общую вертикальную ось для нижних и верхних контролов
-        grid = QGridLayout(self)
-        if not single_row:
-            grid.setContentsMargins(10, 8, 10, 8)
-            grid.setHorizontalSpacing(0)
-            grid.setVerticalSpacing(3)
-            grid.setRowMinimumHeight(0, 29)
-            grid.setRowMinimumHeight(1, 30)
-            grid.setColumnMinimumWidth(1, 8)
-            grid.setColumnMinimumWidth(2, 125)
-            grid.setColumnStretch(2, 1)
-            grid.setColumnMinimumWidth(3, 6)
-            grid.setColumnMinimumWidth(5, 6)
-            grid.setColumnMinimumWidth(6, 102)
-
-        self.cover = _MiniCoverThumb(46 if single_row else 58, self, expand_only=single_row)
-        self.cover.seek_fraction.connect(self.seek_fraction_requested)
-        self.cover.scrub_started.connect(self.scrub_started)
-        self.cover.scrub_finished.connect(self.scrub_finished)
-        self.cover.repeat_clicked.connect(self.repeat_clicked)
-
+        self._duration = self._position = 0.0
+        self._preview_frac = -1.0
+        self._animations = True
+        self._hovered = False
+        self.cover = _MiniCoverThumb(42 if single_row else 54, self, single_row=single_row)
+        self.cover.clicked.connect(self.repeat_clicked)
         self.title_lbl = MarqueeLabel(
-            "No audio loaded",
-            align=Qt.AlignLeft,
-            font_px=12,
-            weight=theme.SEMIBOLD,
-            color=theme.TEXT,
-            hint_max_w=125,
-            parent=self,
+            "No audio loaded", align=Qt.AlignLeft, font_px=14, weight=theme.SEMIBOLD,
+            color=theme.TEXT, hint_max_w=132, parent=self,
         )
-        self.title_lbl.setMinimumWidth(80)
-        self.title_lbl.setFixedHeight(16)
-        self.title_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-
         self.artist_lbl = MarqueeLabel(
-            "",
-            align=Qt.AlignLeft,
-            font_px=10,
-            weight=QFont.Normal,
-            color=theme.SECONDARY,
-            hint_max_w=125,
-            parent=self,
+            "", align=Qt.AlignLeft, font_px=11, weight=QFont.Normal,
+            color=theme.SECONDARY, hint_max_w=158, parent=self,
         )
-        self.artist_lbl.setMinimumWidth(80)
-        self.artist_lbl.setFixedHeight(13)
-        self.artist_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-
-        ctrl = QHBoxLayout()
-        ctrl.setContentsMargins(0, 0, 0, 0)
-        ctrl.setSpacing(12)
-        self.prev_btn = self._icon_btn("prev_file", 11.5, 26)
+        self.pin_btn = PinButton(self, compact_pill=True)
+        self.pin_btn.setFixedSize(24, 22)
+        self.favorite_btn = AudioVectorButton("favorite", fixed=(24, 24), parent=self)
+        self.favorite_btn.setEnabled(False)
+        self.prev_btn = self._icon_btn("prev_file", 11.5, 26 if single_row else 24)
+        self.prev_btn.setAccessibleName("Previous track")
         self.prev_btn.clicked.connect(self.prev_clicked)
-
-        self.play_btn = PlaybackButton()
-        pf = theme.icon_font(12)
-        if pf is not None:
-            self.play_btn.setFont(pf)
+        self.play_btn = PlaybackButton(self)
+        self.play_btn.filled = not single_row
         self.play_btn.setText(theme.icon("play"))
         self.play_btn.setObjectName("AudioPlayBtn")
-        self.play_btn.setFixedSize(30, 30)
+        side = 30 if single_row else 24
+        self.play_btn.setFixedSize(side, side)
         self.play_btn.setFocusPolicy(Qt.NoFocus)
         self.play_btn.clicked.connect(self.play_clicked)
-
-        self.next_btn = self._icon_btn("next_file", 11.5, 26)
+        self.next_btn = self._icon_btn("next_file", 11.5, 26 if single_row else 24)
+        self.next_btn.setAccessibleName("Next track")
         self.next_btn.clicked.connect(self.next_clicked)
-
-        ctrl.addStretch(1)
-        ctrl.addWidget(self.prev_btn, 0, Qt.AlignVCenter)
-        ctrl.addWidget(self.play_btn, 0, Qt.AlignVCenter)
-        ctrl.addWidget(self.next_btn, 0, Qt.AlignVCenter)
-        ctrl.addStretch(1)
-
-        self.separator = QFrame(self)
-        self.separator.setObjectName("MiniSep")
-        self.separator.setFixedSize(1, 52)
-
         self.min_btn = self._chrome_btn("win_min", danger=False)
+        self.min_btn.setAccessibleName("Minimize")
         self.min_btn.clicked.connect(self.minimize_clicked)
-        self.restore_btn = _ExpandPlayerButton(self) if single_row else self._chrome_btn("win_restore", danger=False)
+        self.restore_btn = _ExpandPlayerButton(self, single_row=single_row)
         self.restore_btn.clicked.connect(self.restore_clicked)
         self.close_btn = self._chrome_btn("win_close", danger=True)
+        self.close_btn.setAccessibleName("Close")
         self.close_btn.clicked.connect(self.close_clicked)
-        vol_row = QHBoxLayout()
-        vol_row.setContentsMargins(0, 0, 0, 0)
-        vol_row.setSpacing(2)
         self.mute_btn = self._icon_btn("volume", 10.5, 24)
         self.mute_btn.clicked.connect(self.mute_clicked)
-
         self.vol = AppleSlider(track=3, fill="#ffffff", parent=self)
-        self.vol.unsetCursor()
         self.vol.pad = 5
-        self.vol.setFixedWidth(76)
+        self.vol.setFixedWidth(76 if single_row else 83)
         self.vol.setRange(0, 100)
         self.vol.valueChanged.connect(self.volume_changed)
-        vol_row.addWidget(self.mute_btn, 0, Qt.AlignVCenter)
-        vol_row.addWidget(self.vol, 0, Qt.AlignVCenter)
+
+        self.progress = _MiniProgress(track=3, fill=theme.ACCENT_HI, parent=self)
+        self.progress.setAccessibleName("Playback position")
+        self.progress.setFixedHeight(18 if single_row else 16)
+        self.progress.pad = 8
+        self.progress.setRange(0, 10000)
+        self.progress.sliderPressed.connect(self.scrub_started)
+        self.progress.sliderReleased.connect(self._finish_scrub)
+        self.progress.valueChanged.connect(self._seek)
         if single_row:
-            self.title_lbl.hide()
-            self.artist_lbl.hide()
-            self.min_btn.hide()
-            self.close_btn.hide()
-            self.separator.setFixedHeight(24)
-            ctrl.setSpacing(6)
-            grid.setContentsMargins(0, 0, 0, 0)
-            grid.setHorizontalSpacing(0)
-            grid.setVerticalSpacing(0)
-            # Выравниваем видимые края на 10 px: у cover встроенный отступ 2 px,
-            # у progress pad=8 px (запас под ручку 7.5 px с тенью без обрезки).
-            top_row = QHBoxLayout()
-            top_row.setContentsMargins(8, 5, 10, 0)
-            top_row.setSpacing(6)
-            top_row.addWidget(self.cover)
-            top_row.addLayout(ctrl, 1)
-            top_row.addWidget(self.separator)
-            top_row.addLayout(vol_row)
-            top_row.addWidget(self.restore_btn)
-            grid.addLayout(top_row, 0, 0)
-            self.progress = AppleSlider(track=3, fill=theme.ACCENT_HI, parent=self)
-            self.progress.setAccessibleName("Playback position")
-            self.progress.setFixedHeight(18)
-            self.progress.pad = 8
-            self.progress.setRange(0, 10000)
-            self.progress.sliderPressed.connect(self.scrub_started)
-            self.progress.sliderReleased.connect(self.scrub_finished)
-            self.progress.valueChanged.connect(lambda value: self.seek_fraction_requested.emit(value / 10000))
-            prog_row = QHBoxLayout()
-            prog_row.setContentsMargins(2, 0, 2, 2)
-            prog_row.setSpacing(0)
-            prog_row.addWidget(self.progress)
-            grid.addLayout(prog_row, 1, 0)
+            self._build_single_row()
         else:
-            grid.addWidget(self.cover, 0, 0, 2, 1, Qt.AlignCenter)
-            meta_col = QVBoxLayout()
-            meta_col.setContentsMargins(0, 0, 0, 0)
-            meta_col.setSpacing(0)
-            meta_col.addWidget(self.title_lbl)
-            meta_col.addWidget(self.artist_lbl)
-            grid.addLayout(meta_col, 0, 2, Qt.AlignVCenter)
-            grid.addLayout(ctrl, 1, 2)
-            grid.addWidget(self.separator, 0, 4, 2, 1, Qt.AlignCenter)
-            win_row = QHBoxLayout()
-            win_row.setContentsMargins(0, 0, 0, 0)
-            win_row.setSpacing(0)
-            win_row.addWidget(self.min_btn, 0, Qt.AlignVCenter)
-            win_row.addStretch(1)
-            win_row.addWidget(self.restore_btn, 0, Qt.AlignVCenter)
-            win_row.addStretch(1)
-            win_row.addWidget(self.close_btn, 0, Qt.AlignVCenter)
-            grid.addLayout(win_row, 0, 6)
+            self._build_compact()
+        self.set_progress(0, 0)
 
-            grid.addLayout(vol_row, 1, 6)
+    def _build_single_row(self):
+        for widget in (self.title_lbl, self.artist_lbl, self.favorite_btn, self.min_btn, self.close_btn):
+            widget.hide()
+        self.separator = QFrame(self)
+        self.separator.setObjectName("MiniSep")
+        self.separator.setFixedSize(1, 24)
+        grid = QVBoxLayout(self)
+        grid.setContentsMargins(2, 5, 2, 1)
+        grid.setSpacing(0)
+        row = QHBoxLayout()
+        row.setContentsMargins(8, 0, 8, 0)
+        row.setSpacing(4)
+        row.addWidget(self.cover)
+        row.addStretch()
+        for widget in (self.prev_btn, self.play_btn, self.next_btn):
+            row.addWidget(widget)
+        row.addStretch()
+        for widget in (self.separator, self.mute_btn, self.vol, self.pin_btn, self.restore_btn):
+            row.addWidget(widget)
+        grid.addLayout(row)
+        grid.addWidget(self.progress)
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if self.single_row:
-            self.vol.setVisible(event.size().width() >= 310)
+    def _build_compact(self):
+        # Окно фиксированного размера. Время и кнопки занимают одно место,
+        # поэтому при наведении название трека и остальные контролы не смещаются.
+        self.setFixedSize(*self.MINI_SIZE)
+        self.setMouseTracking(True)
+        self.cover.move(10, 8)
+        self.title_lbl.setFixedHeight(18)
+        self.artist_lbl.setFixedHeight(14)
+        self.title_lbl.setGeometry(75, 5, 134, 18)
+        self.artist_lbl.setGeometry(75, 23, 158, 14)
+        self.pin_btn.move(212, 3)
+        self.prev_btn.move(73, 38)
+        self.play_btn.move(107, 38)
+        self.next_btn.move(141, 38)
+        self.favorite_btn.move(178, 38)
+        self.mute_btn.move(212, 38)
+        self.vol.move(236, 39)
+        self.progress.setGeometry(3, 62, 320, 16)
 
-    @staticmethod
-    def _icon_btn(icon_name: str, size: float, fixed: int) -> QToolButton:
-        b = QToolButton()
+        self.time_lbl = QLabel(self)
+        self.time_lbl.setGeometry(239, 5, 84, 22)
+        self.time_lbl.setAlignment(Qt.AlignCenter)
+        font = QFont(theme.UI_FAMILY)
+        font.setPixelSize(11)
+        if hasattr(QFont, "Tag"):
+            font.setFeature(QFont.Tag("tnum"), 1)
+        self.time_lbl.setFont(font)
+        pal = self.time_lbl.palette()
+        pal.setColor(QPalette.WindowText, QColor(theme.SECONDARY))
+        self.time_lbl.setPalette(pal)
+        self._actions = QWidget(self)
+        self._actions.setGeometry(self.time_lbl.geometry())
+        for i, button in enumerate((self.min_btn, self.restore_btn, self.close_btn)):
+            button.setParent(self._actions)
+            button.move(2 + 28 * i, 0)
+        self._actions_opacity = QGraphicsOpacityEffect(self._actions)
+        self._actions.setGraphicsEffect(self._actions_opacity)
+        self._time_opacity = QGraphicsOpacityEffect(self.time_lbl)
+        self.time_lbl.setGraphicsEffect(self._time_opacity)
+        self._fade = QVariantAnimation(self)
+        self._fade.setDuration(150)
+        self._fade.setEasingCurve(QEasingCurve.Linear)
+        self._fade.valueChanged.connect(self._set_fade)
+        self._set_fade(0)
+        self.progress.preview.connect(self._preview)
+
+    def _icon_btn(self, icon_name: str, size: float, fixed: int) -> QToolButton:
+        b = QToolButton(self)
         b.setObjectName("AudioMiniIconBtn")
         b.setProperty("btnSize", str(fixed))
         f = theme.icon_font(size)
@@ -551,9 +336,8 @@ class MiniPlayerBar(QWidget):
         b.setFocusPolicy(Qt.NoFocus)
         return b
 
-    @staticmethod
-    def _chrome_btn(icon_name: str, *, danger: bool) -> QToolButton:
-        b = QToolButton()
+    def _chrome_btn(self, icon_name: str, *, danger: bool) -> QToolButton:
+        b = QToolButton(self)
         b.setObjectName("AudioMiniChromeBtn")
         b.setProperty("danger", bool(danger))
         f = theme.icon_font(8.5)
@@ -564,11 +348,8 @@ class MiniPlayerBar(QWidget):
         b.setFocusPolicy(Qt.NoFocus)
         return b
 
-    def set_title(self, text: str, artist: str = ""):
-        self.title_lbl.setText(text or "No audio loaded")
-        self.artist_lbl.setText(artist or "")
-
     def set_paused(self, paused: bool):
+        self.play_btn.setAccessibleName("Play" if paused else "Pause")
         self.play_btn.setText(theme.icon("play" if paused else "pause"))
 
     def set_volume_state(self, vol: int, muted: bool):
@@ -581,19 +362,116 @@ class MiniPlayerBar(QWidget):
         self.prev_btn.setEnabled(multi or has_track)
         self.next_btn.setEnabled(multi)
 
-    def cancel_scrub(self):
-        self.cover.cancel_scrub()
+    def _set_fade(self, value: float):
+        # Не даём нажать на ещё невидимый крестик при быстром входе мыши.
+        self._actions.setAttribute(Qt.WA_TransparentForMouseEvents, value < 0.5 or not self._hovered)
+        self._actions_opacity.setOpacity(max(0.0, 2 * value - 1))
+        self._time_opacity.setOpacity(max(0.0, 1 - 2 * value))
+
+    def _show_actions(self, show: bool, *, immediate=False):
         if self.single_row:
-            self.progress.setSliderDown(False)
+            return
+        _transition(self._fade, show, self._animations and not immediate)
+
+    def enterEvent(self, e):
+        self._hovered = True
+        self._show_actions(True)
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._hovered = False
+        self._show_actions(False)
+        super().leaveEvent(e)
+
+    def hideEvent(self, e):
+        self._hovered = False
+        self.cancel_scrub()
+        self._show_actions(False, immediate=True)
+        super().hideEvent(e)
+
+    def set_animations(self, enabled: bool):
+        self._animations = enabled
+        self.pin_btn.set_animations(enabled)
+        self.progress.set_hover_animation(enabled)
+        self._show_actions(self._hovered and self._preview_frac < 0, immediate=True)
+
+    def set_accent(self, accent: QColor, accent_hi: QColor) -> None:
+        self.cover.set_accent(accent_hi)
+        self.progress.set_fill_color(accent_hi)
+        self.pin_btn.accent = QColor(accent_hi)
+        self.pin_btn.update()
+        self.restore_btn.set_accent(accent_hi)
+
+    def set_title(self, text: str, artist: str = ""):
+        self.title_lbl.setText(text or "No audio loaded")
+        self.artist_lbl.setText(artist or "")
+
+    def _update_time(self):
+        if self.single_row:
+            return
+        pos = self._preview_frac * self._duration if self._preview_frac >= 0 else self._position
+        elapsed = fmt_time(pos).removeprefix("0")
+        total = fmt_time(self._duration).removeprefix("0")
+        display = f"{elapsed} / {total}"
+        if self.time_lbl.fontMetrics().horizontalAdvance(display) > self.time_lbl.width():
+            display = elapsed
+        if self.time_lbl.text() != display:
+            self.time_lbl.setText(display)
+
+    def mouseMoveEvent(self, e):
+        if (
+            not self.single_row
+            and self._hovered
+            and self._preview_frac < 0
+            and e.position().y() < self.progress.geometry().top()
+            and float(self._fade.endValue() or 0.0) < 0.5
+        ):
+            self._show_actions(True)
+        super().mouseMoveEvent(e)
+
+    def _cursor_above_progress(self) -> bool:
+        local = self.mapFromGlobal(QCursor.pos())
+        return self.rect().contains(local) and local.y() < self.progress.geometry().top()
+
+    def _preview(self, fraction: float):
+        was_preview = self._preview_frac >= 0
+        self._preview_frac = fraction
+        if (fraction < 0) != (not was_preview):
+            if fraction >= 0:
+                self._show_actions(False, immediate=True)
+            elif self._hovered and self._cursor_above_progress():
+                self._show_actions(True)
+        self._update_time()
+
+    def _seek(self, value: int):
+        fraction = value / self.progress.maximum()
+        self._position = fraction * self._duration
+        if self._preview_frac >= 0:
+            self._preview_frac = fraction
+        self._update_time()
+        self.seek_fraction_requested.emit(fraction)
+
+    def _finish_scrub(self):
+        self.scrub_finished.emit()
+        if not self.progress.underMouse():
+            self._preview(-1)
+
+    def cancel_scrub(self):
+        self.progress.setSliderDown(False)
+        self._preview(-1)
 
     def set_progress(self, pos: float, duration: float):
-        if self.single_row:
-            if self.isVisible() and not self.progress.isSliderDown():
-                self.progress.setEnabled(duration > 0)
-                with QSignalBlocker(self.progress):
-                    self.progress.setValue(round(10000 * pos / duration) if duration > 0 else 0)
-        else:
-            self.cover.set_progress(pos, duration)
+        self._duration = max(0.0, float(duration))
+        if not self._duration and (self.progress.isSliderDown() or self._preview_frac >= 0):
+            self.cancel_scrub()
+        if self.progress.isSliderDown():
+            return
+        self._position = min(max(0.0, pos), self._duration)
+        self.progress.setEnabled(self._duration > 0)
+        with QSignalBlocker(self.progress):
+            fraction = self._position / self._duration if self._duration else 0
+            self.progress.setValue(round(self.progress.maximum() * fraction))
+        self._update_time()
 
     def set_repeat_mode(self, mode: str, *, flash: bool = False):
         self.cover.set_repeat_mode(mode, flash=flash)

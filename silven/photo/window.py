@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QEvent, QRect, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
-from .. import APP_NAME, shortcuts
+from .. import APP_NAME
 from ..keys import key_name
 from ..settings import Settings
 from ..titlebar import (
@@ -191,6 +191,10 @@ class PhotoWindow(QWidget):
         eb.copy_clicked.connect(self.view.copy_image)
         eb.cut_clicked.connect(lambda: self.view.copy_image(cut=True))
         eb.contiguous_changed.connect(self.view.regions.set_contiguous)
+        eb.anti_alias_changed.connect(self.view.regions.set_anti_alias)
+        eb.erase_opacity_changed.connect(self.view.regions.set_erase_opacity)
+        eb.sample_all_layers_changed.connect(self.view.regions.set_sample_all_layers)
+        eb.sample_size_changed.connect(self.view.regions.set_sample_size)
         eb.save_clicked.connect(lambda: self.save_copy(None))
         eb.close_clicked.connect(lambda: self.view.toggle_editor(False))
         eb.layout_changed.connect(self.bar_autohide.place_bar)
@@ -275,6 +279,12 @@ class PhotoWindow(QWidget):
         if self._empty_home is not None:
             self._empty_home.update()
 
+    def sync_folder_and_shortcuts(self, bindings: dict[str, list[str]], sort: str) -> None:
+        self.menu_shortcuts.reload_bindings(bindings)
+        if self.view.path is not None:
+            self.view.reload_folder_files(sort)
+        self._refresh_navigation()
+
     def apply_settings_change(
         self,
         *,
@@ -285,20 +295,12 @@ class PhotoWindow(QWidget):
             fit_was_enabled = bool(self.cfg.photo_fit_window)
         if lock_was_enabled is None:
             lock_was_enabled = bool(self.cfg.photo_lock_aspect)
-        bindings = shortcuts.load(mode="photo")
-        windows = self.viewer.windows if self in self.viewer.windows else [self, *self.viewer.windows]
-        for window in windows:
-            window.menu_shortcuts.reload_bindings(bindings)
+        self.viewer.sync_photo_settings(self)
         if self.cfg.photo_glass:
             apply_backdrop(self, enabled=TRANSLUCENT, on_applied=self._on_backdrop_applied)
         else:
             self.backdrop = False
             apply_backdrop(self, enabled=False, on_applied=self._on_backdrop_applied)
-        for window in windows:
-            if window.view.path is not None:
-                window.view.reload_folder_files(self.cfg.photo_sort)
-                if window is not self:
-                    window._refresh_navigation()
         if getattr(self, "_titlebar", None) is not None:
             self._titlebar.restyle()
         if (
@@ -309,7 +311,6 @@ class PhotoWindow(QWidget):
             self._refresh()
         elif not self.cfg.photo_fit_window and not self.cfg.photo_lock_aspect:
             self._last_fit_key = None
-        self._refresh_navigation()
         self.bar_autohide.sync(initial=True)
         if self._empty_home is not None:
             self._empty_home.sync_magic()
@@ -432,7 +433,13 @@ class PhotoWindow(QWidget):
                 v.editor,
                 has_image=not v.image.isNull(),
                 tolerance=v.regions.tolerance,
-                has_preview=not v.regions.preview.isNull(),
+                contiguous=v.regions.contiguous,
+                anti_alias=v.regions.anti_alias,
+                erase_opacity=v.regions.erase_opacity,
+                sample_all_layers=v.regions.sample_all_layers,
+                sample_size=v.regions.sample_size,
+                has_preview=v.regions.has_color_preview(),
+                preview_ready=not v.regions.preview.isNull(),
                 has_selection=not v.regions.selection.isEmpty(),
                 has_pending_commit=v.has_pending_draw(),
             )

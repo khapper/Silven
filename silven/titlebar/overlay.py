@@ -16,6 +16,7 @@ class TitleOverlay(QWidget):
     def __init__(self, target: QWidget, *, tooltips: bool = True, on_pin: Callable[[], None] | None = None,
                  on_queue: Callable[[], None] | None = None, on_mini: Callable[[], None] | None = None,
                  on_settings: Callable[[], None] | None = None, highlight_active: bool = False,
+                 animations: Callable[[], bool] | None = None,
                  marquee_enabled: Callable[[], bool] | None = None):
         super().__init__(
             target,
@@ -28,6 +29,7 @@ class TitleOverlay(QWidget):
             target,
             floating=True,
             highlight_active=highlight_active,
+            animations=animations,
             marquee_enabled=marquee_enabled,
             tooltips=tooltips,
             on_drag=lambda: start_system_drag(target, source=self),

@@ -72,6 +72,7 @@ class TitleBarContent(QFrame):
         floating: bool = False,
         tooltips: bool = True,
         highlight_active: bool = False,
+        animations: Callable[[], bool] | None = None,
         marquee_enabled: Callable[[], bool] | None = None,
         on_drag: Callable[[], None] | None = None,
         on_toggle_max: Callable[[], None] | None = None,
@@ -89,6 +90,7 @@ class TitleBarContent(QFrame):
         self._tooltips = tooltips
         self._highlight_active = highlight_active
         self._highlighted = False
+        self._animations_cb = animations
         self._marquee_enabled_cb = marquee_enabled
         self._on_drag = on_drag
         self._on_toggle_max = on_toggle_max
@@ -170,8 +172,12 @@ class TitleBarContent(QFrame):
         self.restyle()
 
     def _make_btn(self, icon_name: str, tip: str, size: float, *, checkable: bool = False, danger: bool = False) -> QToolButton:
-        if danger and self._floating:
-            b: QToolButton = _PipCloseButton()
+        if icon_name == "pin":
+            from ..widgets.common import PinButton
+
+            b: QToolButton = PinButton(animations=self._animations_cb)
+        elif danger and self._floating:
+            b = _PipCloseButton()
         elif icon_name == "mini" and self._floating:
             b = _PipMiniButton()
         else:
@@ -179,10 +185,11 @@ class TitleBarContent(QFrame):
         b.setObjectName("TitleBarBtn")
         b.setProperty("tbDanger", danger)
         b.setProperty("tbAccent", checkable)
-        f = theme.icon_font(size)
-        if f is not None:
-            b.setFont(f)
-        b.setText(theme.icon(icon_name))
+        if icon_name != "pin":
+            f = theme.icon_font(size)
+            if f is not None:
+                b.setFont(f)
+            b.setText(theme.icon(icon_name))
         if self._tooltips and tip:
             b.setToolTip(tip)
         b.setCheckable(checkable)
@@ -236,10 +243,16 @@ class TitleBarContent(QFrame):
 
         return bool(Settings().animations)
 
+    def set_accent(self, color: QColor | None) -> None:
+        if hasattr(self.pin_btn, "set_accent"):
+            self.pin_btn.set_accent(color)
+
     def restyle(self) -> None:
         color = "#ffffff" if self._highlighted else theme.SECONDARY
         self.title_lbl.set_color(color)
         self.title_lbl.set_marquee_enabled(self._marquee_enabled())
+        if hasattr(self.pin_btn, "sync_animation_state"):
+            self.pin_btn.sync_animation_state()
         highlighted = bool(self._highlighted)
         floating = bool(self._floating)
         actions_only = bool(self._actions_only)

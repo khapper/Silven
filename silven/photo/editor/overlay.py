@@ -175,6 +175,7 @@ class OverlayLayer:
         brush_base_px: float,
         *,
         clip_path: QPainterPath | None = None,
+        clip_mask=None,
     ) -> None:
         """Стереть отрезок на верхнем слое, переводя координаты холста в пиксели слоя."""
         if self.image.isNull() or self.rect.width() <= 0 or self.rect.height() <= 0:
@@ -182,7 +183,8 @@ class OverlayLayer:
         lp1, sx, sy = self.map_to_layer_xy(p1_base)
         lp2, _, _ = self.map_to_layer_xy(p2_base)
         _draw_on_qimage(
-            self.image, lp1, lp2, float(brush_base_px), erase=True, scale_xy=(sx, sy), clip_path=clip_path,
+            self.image, lp1, lp2, float(brush_base_px), erase=True, scale_xy=(sx, sy),
+            clip_path=clip_path, clip_mask=clip_mask,
         )
 
     def restore_segment(
@@ -192,6 +194,7 @@ class OverlayLayer:
         brush_base_px: float,
         *,
         clip_path: QPainterPath | None = None,
+        clip_mask=None,
     ) -> None:
         """Восстановить стёртые пиксели верхнего слоя из исходного снимка pristine."""
         if self.image.isNull() or self.pristine is None or self.pristine.isNull():
@@ -201,7 +204,8 @@ class OverlayLayer:
         lp1, sx, sy = self.map_to_layer_xy(p1_base)
         lp2, _, _ = self.map_to_layer_xy(p2_base)
         _restore_on_qimage(
-            self.image, self.pristine, lp1, lp2, float(brush_base_px), scale_xy=(sx, sy), clip_path=clip_path,
+            self.image, self.pristine, lp1, lp2, float(brush_base_px), scale_xy=(sx, sy),
+            clip_path=clip_path, clip_mask=clip_mask,
         )
 
     def crop_to_base_rect(self, crop_rect: QRect) -> bool:

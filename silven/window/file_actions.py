@@ -16,43 +16,44 @@ from .common import pick_open_files, same_file
 from .ports import FileEditChoice, PendingFileEdits, TrashStatus
 
 if TYPE_CHECKING:
-    from .main import MainWindow
+    from .ports import FileWindowHost
 
 
 class QtFileHost:
-    """Keep the parent window inside the adapter for file operations."""
+    """Адаптер файловых операций с отдельным родительским виджетом для диалогов."""
 
-    def __init__(self, window: MainWindow) -> None:
-        self._window = window
+    def __init__(self, window: FileWindowHost) -> None:
+        self.host = window
+        self._widget = window.as_widget()
 
     @property
     def idle(self) -> bool:
-        return self._window.idle
+        return self.host.idle
 
     @property
     def current_path(self) -> str | None:
-        return self._window.current_path
+        return self.host.current_path
 
     @property
     def saving_busy(self) -> bool:
-        return self._window.saving.busy
+        return self.host.saving.busy
 
     @property
     def replacing_file(self) -> bool:
-        return self._window.saving.swapping
+        return self.host.saving.swapping
 
     def has_unsaved(self) -> bool:
-        return self._window.edit_state.has_unsaved()
+        return self.host.edit_state.has_unsaved()
 
     def pending_edits(self) -> PendingFileEdits:
-        window = self._window
+        window = self.host
         state = window.edit_state
         return PendingFileEdits(window.current_path, state.snapshot()._replace(zoom=None),
                                 tuple(state.unsaved_summary()))
 
     def choose_edit_action(self, edits: PendingFileEdits) -> FileEditChoice:
         name = Path(edits.source or "").name or "video"
-        box = QMessageBox(self._window)
+        box = QMessageBox(self._widget)
         box.setIcon(QMessageBox.Warning)
         box.setWindowTitle(APP_NAME)
         box.setText(f"Save your edits to “{name}”?")
@@ -75,28 +76,28 @@ class QtFileHost:
         return FileEditChoice.CANCEL
 
     def notify(self, message: str) -> None:
-        self._window.player.osd(message, 2000)
+        self.host.player.osd(message, 2000)
 
     def save_then(self, action: Callable[[], None]) -> None:
-        self._window.saving.save_copy(after_success=action)
+        self.host.saving.save_copy(after_success=action)
 
     def replace_then(self, action: Callable[[], None]) -> None:
-        self._window.saving.replace_original(confirmed=True, after_success=action)
+        self.host.saving.replace_original(confirmed=True, after_success=action)
 
     def reset_edit(self) -> None:
-        self._window.reset_edit()
+        self.host.reset_edit()
 
     def set_keep_open(self, value: str) -> None:
-        self._window.player.set("keep-open", value)
+        self.host.player.set("keep-open", value)
 
     def choose_files(self) -> list[str]:
-        window = self._window
+        window = self.host
         start = window.settings.value("last_dir", str(Path.home()))
         patterns = " ".join(f"*.{ext}" for ext in sorted(VIDEO_AND_AUDIO_EXTS | PLAYLIST_EXTS))
-        return pick_open_files(window, "Open", start, f"Media & playlists ({patterns});;All files (*)")
+        return pick_open_files(self._widget, "Open", start, f"Media & playlists ({patterns});;All files (*)")
 
     def show_window(self) -> None:
-        window = self._window
+        window = self._widget
         if not window.isVisible():
             window.show()
         restore_minimized(window)
@@ -104,7 +105,7 @@ class QtFileHost:
         window.activateWindow()
 
     def stop_video(self) -> None:
-        window = self._window
+        window = self.host
         if window.isFullScreen():
             window.exit_fullscreen()
         window.persist_playback_position()
@@ -120,19 +121,19 @@ class QtFileHost:
         window._refresh_recent()
 
     def open_files(self, paths: list[str]) -> None:
-        self._window.open_files(paths)
+        self.host.open_files(paths)
 
     def load_videos(self, paths: list[str], *, from_queue: bool) -> None:
-        from .queue_store import load_last_position
+        from ..resume import load_last_position
 
-        window = self._window
+        window = self.host
         window.persist_playback_position()
         if not from_queue:
             window.queue_store.leave_active()
         first = Path(paths[0])
         if first.exists():
             window.settings.setValue("last_dir", str(first.parent))
-        if not from_queue and not window._has_unsaved() and getattr(window.cfg, "video_resume_playback", True):
+        if not from_queue and not self.has_unsaved() and getattr(window.cfg, "video_resume_playback", True):
             resume_pos = load_last_position(window.settings, "video", str(first))
             window.set_pending_resume(str(first), resume_pos)
         else:
@@ -142,10 +143,10 @@ class QtFileHost:
         window.player.load(paths)
 
     def append_video(self, path: str) -> None:
-        self._window.player.cmd("loadfile", path, "append-play")
+        self.host.player.cmd("loadfile", path, "append-play")
 
     def reopen_in_queue(self, source: Path, output: Path) -> bool:
-        window = self._window
+        window = self.host
         branch = window.queue_store.active_branch()
         if branch is None:
             return False
@@ -165,13 +166,13 @@ class QtFileHost:
         return False
 
     def add_subtitle(self, path: str) -> None:
-        self._window.add_subtitle(path)
+        self.host.add_subtitle(path)
 
     def confirm_move_to_trash(self, path: Path) -> bool:
-        return confirm_move_to_trash(self._window, path, self._window.cfg)
+        return confirm_move_to_trash(self._widget, path, self.host.cfg)
 
     def prepare_delete_advance(self, path: Path) -> Callable[[], None]:
-        window = self._window
+        window = self.host
 
         def close_after_delete() -> None:
             if window.video_mini_active:
@@ -226,7 +227,7 @@ class QtFileHost:
             return close_after_delete
 
         # 3. Обычный режим папки
-        items, raw_pos = window.playback._neighbors()
+        items, raw_pos = window.playback.neighbors()
         remaining_folder = [str(f) for f in items if f is not None and not same_file(str(f), str(path))]
         if not remaining_folder:
             return close_after_delete
@@ -235,7 +236,7 @@ class QtFileHost:
         return lambda: window.open_files([next_file])
 
     def release_media_for_delete(self) -> Callable[[], None]:
-        window = self._window
+        window = self.host
         player = window.player
         path = window.current_path
         position = window.now()
@@ -265,8 +266,7 @@ class QtFileHost:
                     player.cmd("playlist-move", count - index + i, i)
 
         window.bar.clear_hover()
-        if window.editing.thumbs is not None:
-            window.editing.thumbs.cancel_running()
+        window.cancel_thumbnails()
         window.player.cmd("stop")
         deadline = time.monotonic() + 1.2
         while time.monotonic() < deadline:
@@ -278,7 +278,7 @@ class QtFileHost:
 
     def move_to_trash(self, path: Path) -> tuple[TrashStatus, str]:
         try:
-            move_to_trash(path, hwnd=int(self._window.winId()))
+            move_to_trash(path, hwnd=int(self._widget.winId()))
         except TrashCancelled:
             return TrashStatus.CANCELLED, ""
         except OSError as exc:

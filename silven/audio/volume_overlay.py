@@ -5,7 +5,7 @@ import sys
 import time
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QObject, QSignalBlocker, Qt, QTimer, QVariantAnimation
+from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QObject, QSignalBlocker, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QCursor, QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -26,6 +26,8 @@ if TYPE_CHECKING:
 
 class VolumeOverlayController(QObject):
     """Управляет виджетом громкости, анимацией затухания, жестом mute и колёсиком мыши."""
+
+    volume_changed = Signal()
 
     def __init__(self, host: VolumeOverlayHost):
         super().__init__(host.as_widget())
@@ -78,6 +80,7 @@ class VolumeOverlayController(QObject):
         row.setSpacing(8)
         self.vol = QSlider(Qt.Horizontal)
         self.vol.setFocusPolicy(Qt.NoFocus)
+        self.vol.setCursor(Qt.PointingHandCursor)
         self.vol.setRange(0, 100)
         self.vol.valueChanged.connect(self.on_slider)
         self.vol.sliderPressed.connect(self.hold_feedback)
@@ -155,7 +158,7 @@ class VolumeOverlayController(QObject):
         self.host.mute_btn.setText(theme.icon("mute" if muted or vol == 0 else "volume"))
         if hasattr(self.host, "mini_pane"):
             self.host.mini_pane.set_volume_state(vol, muted)
-        self.host.win_media.sync_taskbar_state()
+        self.volume_changed.emit()
 
     def toggle_mute(self, *, show_feedback: bool = True) -> None:
         new_muted = not self._muted

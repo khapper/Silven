@@ -34,15 +34,13 @@ class AudioMixerController:
     # ======================================================================
     # Звуковые дорожки и микшер
     # ======================================================================
-    def _audio_tracks(self) -> list[dict[str, Any]]:
+    def audio_tracks(self) -> list[dict[str, Any]]:
         """Звуковые дорожки самого файла (подключённые отдельно не считаем)."""
         h = self.host
         return [
             t for t in (h.player.get("track-list", []) or [])
             if isinstance(t, dict) and t.get("type") == "audio" and not t.get("external")
         ]
-
-    audio_tracks = _audio_tracks
 
     def _all_audio_tracks(self) -> list[dict[str, Any]]:
         """Все звуковые дорожки в mpv, включая подключённые внешние."""
@@ -76,10 +74,10 @@ class AudioMixerController:
 
     audio_label = _audio_label
 
-    def _update_audio_tracks(self) -> None:
+    def update_audio_tracks(self) -> list[dict[str, Any]]:
         """Кнопка ♪ активна, когда дорожек > 1 (или подключена внешняя); выбор в монтаже — по встроенным."""
         h = self.host
-        tracks = self.host._audio_tracks()
+        tracks = self.audio_tracks()
         all_tracks = self._all_audio_tracks()
         has_ext = any(t.get("external") for t in all_tracks)
         h.bar.set_audio_tracks(len(all_tracks) > 1 or has_ext)
@@ -87,15 +85,13 @@ class AudioMixerController:
             self.audio_mix = [(True, 1.0)] * len(tracks)
             self.audio_clean = [False] * len(tracks)
             self.audio_solo = None
-        edit = h.editing.existing_panel
+        edit = h.existing_edit
         if edit is not None:
             edit.set_audio(count=len(tracks))
             self._push_mix()
             h._update_summary()
         self._apply_audio_preview()
-        h._restore_pending_audio(tracks)  # кусок склейки: его громкости и дорожка
-
-    update_audio_tracks = _update_audio_tracks
+        return tracks
 
     def _mix_volumes(self) -> list[float]:
         return [level if on else 0.0 for on, level in self.audio_mix]
@@ -104,12 +100,22 @@ class AudioMixerController:
 
     def _push_mix(self) -> None:
         h = self.host
-        edit = h.editing.existing_panel
+        edit = h.existing_edit
         if edit is not None:
-            labels = [self._audio_label(n, t) for n, t in enumerate(self.host._audio_tracks(), 1)]
+            labels = [self._audio_label(n, t) for n, t in enumerate(self.audio_tracks(), 1)]
             edit.set_mix(labels, self.audio_mix, self.audio_solo, self.audio_clean)
 
     push_mix = _push_mix
+
+    def set_audio_mode(self, mode: str) -> None:
+        h = self.host
+        h.cfg.set("export_audio", mode)
+        if mode != "mix":
+            self.clear_solo()
+        if h.existing_edit is not None:
+            h.existing_edit.set_audio(mode=mode)
+        self._apply_audio_preview()
+        h._update_summary()
 
     def _set_mix(self, index: int, on: bool, level: float) -> None:
         if not 0 <= index < len(self.audio_mix):
@@ -118,7 +124,7 @@ class AudioMixerController:
         self.audio_mix[index] = (on, level)
         self._push_mix()
         if h.cfg.export_audio != "mix":
-            h._set_audio_mode("mix")  # уровни имеют смысл только для смеси
+            self.set_audio_mode("mix")  # уровни имеют смысл только для смеси
         else:
             self._apply_audio_preview()
             h._update_summary()
@@ -155,7 +161,7 @@ class AudioMixerController:
         h = self.host
         if count >= 2:
             return (list(self.audio_clean) + [False] * count)[:count]
-        return [bool((h.saving.custom or {}).get("clean_voice"))] * count
+        return [bool((h.export_state.custom or {}).get("clean_voice"))] * count
 
     clean_flags = _clean_flags
 
@@ -166,14 +172,14 @@ class AudioMixerController:
         aid = self._aid_before_mix if (self._lavfi or self.audio_solo is not None) else h.player.get("aid")
         if isinstance(aid, int) and not isinstance(aid, bool):
             return aid
-        tracks = self.host._audio_tracks()
+        tracks = self.audio_tracks()
         return tracks[0].get("id") if tracks else None
 
     chosen_aid = _chosen_aid
 
     def audio_index(self) -> int | None:
         """Индекс выбранной звуковой дорожки для ffmpeg (0 — первая)."""
-        tracks = self.host._audio_tracks()
+        tracks = self.audio_tracks()
         if not tracks:
             return None
         aid = self._chosen_aid()
@@ -187,7 +193,7 @@ class AudioMixerController:
         """Звук в плеере = звук клипа: смесь дорожек, «послушать одну», очистка голоса.
         "" — обычное воспроизведение mpv без фильтров."""
         h = self.host
-        tracks = self.host._audio_tracks()
+        tracks = self.audio_tracks()
         if h.idle or not tracks or not h._preview_on():
             return ""
         ids = [t.get("id") for t in tracks]
@@ -227,7 +233,7 @@ class AudioMixerController:
     def _apply_audio_preview(self) -> None:
         """Включить в плеере смесь / одну дорожку «послушать» / обычный звук."""
         h = self.host
-        tracks = self.host._audio_tracks()
+        tracks = self.audio_tracks()
         ids = [t.get("id") for t in tracks]
         graph = self._audio_graph_preview()
         solo_aid = (
@@ -381,7 +387,7 @@ class AudioMixerController:
                     self._lavfi = ""
                     h.player.set("lavfi-complex", "")
                 self._aid_before_mix = None
-                h._set_audio_mode("one")
+                self.set_audio_mode("one")
             h.player.set("aid", aid)
             raw = ext.get("external-filename") or ext.get("title") or "external"
             h.player.osd(f"Audio: {Path(str(raw)).name}")
@@ -392,12 +398,12 @@ class AudioMixerController:
             self.audio_solo = None
             self._aid_before_mix = aid
             self._push_mix()
-            h._set_audio_mode("one")
+            self.set_audio_mode("one")
         self.select_audio_for_preview(aid)
         self._apply_audio_preview()  # на новой дорожке может быть очистка голоса (или нет)
         self._resync_audio_after_switch(has_external and prev_aid != aid)
         h._update_summary()  # «audio track N» в сводке монтажа
-        track = next((i for i, t in enumerate(self.host._audio_tracks(), 1) if t.get("id") == aid), None)
+        track = next((i for i, t in enumerate(self.audio_tracks(), 1) if t.get("id") == aid), None)
         if track is not None:
             h.player.osd(f"Audio: track {track}")
 
@@ -454,17 +460,17 @@ class AudioMixerController:
                 self._lavfi = ""
                 h.player.set("lavfi-complex", "")
             self._aid_before_mix = None
-            h._set_audio_mode("one")
+            self.set_audio_mode("one")
         if h.player.cmd("audio-add", path, "select"):
             h.player.osd(f"Audio loaded: {Path(path).name}")
-            self._update_audio_tracks()
+            self.update_audio_tracks()
         else:
             h.player.osd("Couldn’t load audio track")
 
     def audio_menu(self, parent: QWidget | None) -> QMenu:
         h = self.host
         m = RoundMenu("Audio Track", parent)
-        tracks = self.host._audio_tracks()
+        tracks = self.audio_tracks()
         ext_tracks = [t for t in self._all_audio_tracks() if t.get("external")]
         aid = self._chosen_aid()
         mixed = h.cfg.export_audio == "mix" and self.audio_solo is None
@@ -497,7 +503,7 @@ class AudioMixerController:
             m.addSeparator()
             mix = m.addAction(
                 "All tracks mixed (levels: Edit → Export → Audio)",
-                lambda: h._set_audio_mode("mix"),
+                lambda: self.set_audio_mode("mix"),
             )
             mix.setCheckable(True)
             mix.setChecked(mixed)

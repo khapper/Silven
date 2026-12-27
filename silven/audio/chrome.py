@@ -362,6 +362,10 @@ class AudioChromeController:
             else self.host.rect()
         )
         accent = self.host.accent_color()
+        art = None
+        if not mini and self.host.cover.isVisible():
+            origin = self.host.cover.mapTo(self.host.as_widget(), QPoint())
+            art = self.host.cover.cover_rect().translated(origin)
         key = (
             w,
             h,
@@ -374,7 +378,7 @@ class AudioChromeController:
             pane.y(),
             pane.width(),
             pane.height(),
-            accent.rgba(),
+            accent.rgba(), art,
         )
         if self._bg_cache is not None and self._bg_cache_key == key:
             return self._bg_cache
@@ -401,17 +405,26 @@ class AudioChromeController:
         bp.setCompositionMode(QPainter.CompositionMode_SourceOver)
 
         glow = QRadialGradient(
-            pane.center().x(),
-            pane.top() + pane.height() * 0.34,
+            art.center().x() if art else pane.left() + 37 if mini else pane.center().x(),
+            art.center().y() if art else pane.top() + pane.height() * 0.34,
             max(pane.width(), pane.height()) * 0.7,
         )
         c1 = QColor(accent)
-        c1.setAlpha(44 if mini else 72)
+        c1.setAlpha(82 if mini else 100 if art else 72)
         c0 = QColor(accent)
         c0.setAlpha(0)
         glow.setColorAt(0.0, c1)
         glow.setColorAt(1.0, c0)
         bp.fillRect(self.host.rect(), glow)
+        if art:
+            # Рисуем ореол в кэше окна, чтобы тень не обрезалась полями виджета.
+            bp.setPen(Qt.NoPen)
+            tint = QColor(accent)
+            for spread in range(32, 0, -2):
+                tint.setAlpha(round(5 * (1 - spread / 34)))
+                bp.setBrush(tint)
+                box = art.translated(0, 5).adjusted(-spread, -spread, spread, spread)
+                bp.drawRoundedRect(box, 16 + spread, 16 + spread)
         bp.end()
         self._bg_cache = pm
         self._bg_cache_key = key

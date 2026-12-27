@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import math
+from typing import Callable
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QVariantAnimation, Signal
 from PySide6.QtGui import (
     QColor,
     QPainter,
@@ -72,10 +73,14 @@ def style_menu(
     """Применить единый стиль Silven к меню и всем его существующим подменю."""
     sheet = qss if qss is not None else menu_qss(accent=accent, panel_alpha=panel_alpha)
     menu.setStyleSheet(sheet)
+    if accent is not None and hasattr(menu, "_menu_accent"):
+        col = QColor(accent)
+        if col.isValid():
+            menu._menu_accent = col
     for act in menu.actions():
         sub = act.menu()
         if sub is not None:
-            style_menu(sub, qss=sheet)
+            style_menu(sub, accent=accent, qss=sheet)
     return menu
 
 
@@ -121,7 +126,9 @@ def paint_expand_player_icon(
 
 
 class PlaybackButton(QToolButton):
-    """Vector artwork in logical pixels, independent of the Windows icon font."""
+    """Векторная кнопка воспроизведения с опциональной светлой подложкой."""
+
+    filled = False
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -131,10 +138,14 @@ class PlaybackButton(QToolButton):
         scale = d / 40 * (0.94 if self.isDown() else 1)
         p.scale(scale, scale)
         p.setPen(Qt.NoPen)
-        if self.isDown() or self.underMouse():
+        if self.filled:
+            p.setBrush(QColor("#cfd4df" if self.isDown() else "#ffffff" if self.underMouse() else theme.TEXT))
+            p.drawEllipse(QPointF(), 20, 20)
+        elif self.isDown() or self.underMouse():
             p.setBrush(QColor(255, 255, 255, 36 if self.isDown() else 20))
             p.drawEllipse(QPointF(), 19, 19)
-        p.setBrush(QColor(theme.TEXT if self.isEnabled() else "#74747a"))
+        fg = "#182130" if self.filled else theme.TEXT
+        p.setBrush(QColor(fg if self.isEnabled() else "#74747a"))
         if self.text() == theme.icon("play"):
             glyph = QPainterPath()
             glyph.moveTo(-5.5, -8)
@@ -223,7 +234,38 @@ class RoundMenu(QMenu):
         self.anchor = None
         self.anchor_gap = 4
         self._closed_at = 0.0
+        self._menu_accent: QColor | None = None
         self.setStyleSheet(menu_qss())
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        acc = self._menu_accent if self._menu_accent is not None and self._menu_accent.isValid() else QColor(theme.ACCENT)
+        acc_hi = acc.lighter(145)
+        active = self.activeAction()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        for act in self.actions():
+            if not act.isVisible() or act.isSeparator() or not (act.isCheckable() and act.isChecked()):
+                continue
+            r = self.actionGeometry(act)
+            if not r.isValid() or r.isEmpty():
+                continue
+            selected = act is active and act.isEnabled()
+            col = QColor("#ffffff") if selected else (acc_hi if act.isEnabled() else QColor(theme.TERTIARY))
+            # Компактная вертикальная полоска слева — никогда не перекрывает текст и шорткаты
+            bar = QRectF(r.left() + 3.0, r.center().y() - 5.5, 2.5, 11.0)
+            p.setPen(Qt.NoPen)
+            p.setBrush(col)
+            p.drawRoundedRect(bar, 1.25, 1.25)
+            # Чёткая галочка справа, если пункт без шортката и подменю
+            if act.menu() is None and "\t" not in act.text():
+                cx = r.right() - 14.0
+                cy = r.center().y() + 0.5
+                p.setPen(QPen(col, 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.setBrush(Qt.NoBrush)
+                p.drawLine(QPointF(cx - 3.5, cy), QPointF(cx - 1.0, cy + 2.6))
+                p.drawLine(QPointF(cx - 1.0, cy + 2.6), QPointF(cx + 3.8, cy - 2.6))
+        p.end()
 
     def hideEvent(self, e):
         import time
@@ -258,6 +300,8 @@ class RoundMenu(QMenu):
             sub = RoundMenu(args[0], self)
             if self.styleSheet():
                 sub.setStyleSheet(self.styleSheet())
+            if self._menu_accent is not None:
+                sub._menu_accent = QColor(self._menu_accent)
             super().addMenu(sub)
             return sub
         return super().addMenu(*args)
@@ -315,3 +359,129 @@ def confirm_move_to_trash(parent: QWidget, path, settings) -> bool:
     if cb.isChecked():
         settings.set("confirm_delete_to_trash", False)
     return True
+
+
+class PinButton(QToolButton):
+    """Анимированная кнопка закрепления поверх окон: в покое под 45°, активная — вертикально вниз."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        compact_pill: bool = False,
+        animations: Callable[[], bool] | None = None,
+    ):
+        super().__init__(parent)
+        self._compact_pill = compact_pill
+        self._animations_cb = animations
+        self._animations = True
+        self._accent: QColor | None = None
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setCheckable(True)
+        self.setAccessibleName("Always on top")
+        self._turn = QVariantAnimation(self)
+        self._turn.setDuration(150)
+        self._turn.setEasingCurve(QEasingCurve.OutCubic)
+        self._turn.setStartValue(0.0)
+        self._turn.setEndValue(0.0)
+        self._turn.setCurrentTime(self._turn.duration())
+        self._turn.valueChanged.connect(lambda _: self.update())
+        self.toggled.connect(self._sync)
+
+    @property
+    def accent(self) -> QColor:
+        return QColor(self._accent) if self._accent is not None else QColor(theme.ACCENT_HI)
+
+    @accent.setter
+    def accent(self, color: QColor | None) -> None:
+        self.set_accent(color)
+
+    def set_accent(self, color: QColor | None) -> None:
+        col = QColor(color) if color is not None and color.isValid() else None
+        if col != self._accent:
+            self._accent = col
+            self.update()
+
+    def _animations_enabled(self) -> bool:
+        if self._animations_cb is not None:
+            return bool(self._animations_cb())
+        return self._animations
+
+    def set_animations(self, enabled: bool) -> None:
+        self._animations = bool(enabled)
+        if not self._animations:
+            self._sync(self.isChecked())
+
+    def sync_animation_state(self) -> None:
+        if not self._animations_enabled():
+            self._sync(self.isChecked())
+
+    def _sync(self, checked: bool) -> None:
+        target = 1.0 if checked else 0.0
+        value = float(self._turn.currentValue() or 0.0)
+        self._turn.stop()
+        self._turn.setStartValue(value)
+        self._turn.setEndValue(target)
+        if self._animations_enabled() and self.isVisible() and value != target:
+            self._turn.start()
+        else:
+            self._turn.setCurrentTime(self._turn.duration())
+            self.update()
+
+    def paintEvent(self, e):
+        t = float(self._turn.currentValue() or 0.0)
+        accent = self.accent
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+
+        if self._compact_pill:
+            p.save()
+            p.translate(self.width() / 2.0, self.height() / 2.0)
+            if self.underMouse() or self.isDown():
+                p.setBrush(QColor(255, 255, 255, 36 if self.isDown() else 18))
+                p.drawRoundedRect(QRectF(-10.0, -10.0, 20.0, 20.0), 6.0, 6.0)
+            if t > 0.001:
+                tint = QColor(accent)
+                tint.setAlpha(round(48 * t))
+                p.setBrush(tint)
+                p.drawRoundedRect(QRectF(-10.0, -10.0, 20.0, 20.0), 6.0, 6.0)
+            p.restore()
+            col = accent if self.isChecked() else QColor(theme.TEXT if self.underMouse() else theme.SECONDARY)
+        else:
+            actions_only = bool(self.property("tbActionsOnly"))
+            floating = bool(self.property("tbFloating"))
+            highlighted = bool(self.property("tbHighlighted"))
+            radius = 5.0 if (floating or actions_only) else 0.0
+            rect = QRectF(self.rect())
+            if self.underMouse() or self.isDown():
+                p.setBrush(QColor(255, 255, 255, 42 if self.isDown() else 22))
+                if radius > 0.0:
+                    p.drawRoundedRect(rect, radius, radius)
+                else:
+                    p.fillRect(rect, p.brush())
+            if actions_only and t > 0.001:
+                tint = QColor(accent)
+                tint.setAlpha(round(48 * t))
+                p.setBrush(tint)
+                p.drawRoundedRect(rect, radius, radius)
+            if self.isChecked():
+                col = accent
+            elif self.underMouse() or self.isDown() or highlighted:
+                col = QColor("#ffffff")
+            elif actions_only:
+                col = QColor(theme.TEXT)
+            else:
+                col = QColor(theme.SECONDARY)
+
+        p.translate(self.width() / 2.0, self.height() / 2.0)
+        p.rotate(45.0 * (1.0 - t))
+        p.setPen(QPen(col, 1.25, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        path = QPainterPath(QPointF(-3.0, -5.5))
+        for x, y in ((3.0, -5.5), (2.4, -1.0), (4.4, 1.0), (-4.4, 1.0), (-2.4, -1.0)):
+            path.lineTo(x, y)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawLine(QPointF(0.0, 1.0), QPointF(0.0, 6.0))
+        p.end()

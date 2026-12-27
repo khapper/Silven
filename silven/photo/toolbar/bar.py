@@ -61,6 +61,10 @@ class PhotoEditBar(QFrame):
     copy_clicked = Signal()
     cut_clicked = Signal()
     contiguous_changed = Signal(bool)
+    anti_alias_changed = Signal(bool)
+    erase_opacity_changed = Signal(int)
+    sample_all_layers_changed = Signal(bool)
+    sample_size_changed = Signal(int)
     save_clicked = Signal()
     close_clicked = Signal()
     layout_changed = Signal()
@@ -106,6 +110,10 @@ class PhotoEditBar(QFrame):
         self.local_scope_btn = ctx.local_scope_btn
         self.all_scope_btn = ctx.all_scope_btn
         self.connected_btn = ctx.local_scope_btn
+        self.aa_btn = ctx.aa_btn
+        self.sample_size_btn = ctx.sample_size_btn
+        self.sample_layers_btn = ctx.sample_layers_btn
+        self.erase_opacity_lbl = ctx.erase_opacity_lbl
         self.font_btn = ctx.font_btn
         self.font_size = ctx.font_size
         self.bold_btn = ctx.bold_btn
@@ -131,6 +139,10 @@ class PhotoEditBar(QFrame):
         ctx.palette_requested.connect(self._toggle_palette)
         ctx.shape_mode_changed.connect(self.shape_mode_changed)
         ctx.contiguous_changed.connect(self.contiguous_changed)
+        ctx.anti_alias_changed.connect(self.anti_alias_changed)
+        ctx.erase_opacity_changed.connect(self.erase_opacity_changed)
+        ctx.sample_all_layers_changed.connect(self.sample_all_layers_changed)
+        ctx.sample_size_changed.connect(self.sample_size_changed)
         ctx.recolor_mode_changed.connect(self.recolor_mode_changed)
         ctx.font_menu_requested.connect(self._font_menu)
         ctx.font_size_changed.connect(self._on_font_size)
@@ -683,8 +695,14 @@ class PhotoEditBar(QFrame):
         editor,
         *,
         has_image: bool,
-        tolerance: int = 35,
+        tolerance: int = 32,
+        contiguous: bool = True,
+        anti_alias: bool = True,
+        erase_opacity: int = 100,
+        sample_all_layers: bool = False,
+        sample_size: int = 1,
         has_preview: bool = False,
+        preview_ready: bool = True,
         has_selection: bool = False,
         has_pending_commit: bool = False,
     ) -> None:
@@ -705,12 +723,18 @@ class PhotoEditBar(QFrame):
             editor,
             compact=self._compact,
             tolerance=tolerance,
+            contiguous=contiguous,
+            anti_alias=anti_alias,
+            erase_opacity=erase_opacity,
+            sample_all_layers=sample_all_layers,
+            sample_size=sample_size,
             has_preview=has_preview,
             has_selection=has_selection,
             has_pending_commit=has_pending_commit,
             palette_popup=self.palette_popup,
             text_options_popup=self.text_options_popup,
         )
+        self.context_row.apply_preview_btn.setEnabled(preview_ready)
         self.context_row.setVisible(has_context)
         self._row_sep.setVisible(has_context)
 

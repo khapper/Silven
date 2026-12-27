@@ -87,7 +87,7 @@ class PlaybackController:
             self._nav_osd = ""
 
     # --- соседние файлы ----------------------------------------------------
-    def _neighbors(self) -> tuple[list, float]:
+    def neighbors(self) -> tuple[list, float]:
         """Список, по которому листаем, и позиция текущего файла в нём.
 
         Открыто несколько файлов — листаем их (плейлист mpv), иначе — папку.
@@ -115,7 +115,7 @@ class PlaybackController:
 
     def _update_file_nav(self) -> None:
         h = self.host
-        items, pos = self._neighbors()
+        items, pos = self.neighbors()
         others = len(items) - (1 if pos == int(pos) else 0)
         if h.idle or others < 1:
             h.bar.set_file_nav(None, None, False)
@@ -135,7 +135,7 @@ class PlaybackController:
         h = self.host
         if h.idle:
             return
-        items, pos = self._neighbors()
+        items, pos = self.neighbors()
         target = self._step_index(pos, step)
         if not 0 <= target < len(items):
             h.player.osd("This is the last file" if step > 0 else "This is the first file")
@@ -488,6 +488,20 @@ class PlaybackController:
             h.player.osd(f"Screenshot saved  ·  {h.cfg.screenshots_path().name}")
         else:
             h.player.osd("Couldn’t save screenshot")
+
+    def copy_frame(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        h = self.host
+        if h.idle:
+            return
+        img = h.player.screenshot_image()
+        clipboard = QApplication.clipboard()
+        if img is not None and not img.isNull() and clipboard is not None:
+            clipboard.setImage(img)
+            h.player.osd("Frame copied to clipboard")
+        else:
+            h.player.osd("Couldn’t copy frame")
 
     # ======================================================================
     # Перемотка и плавный скраббинг

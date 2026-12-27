@@ -5,9 +5,9 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QEvent, QPoint, QRect, QSettings, Qt, QTimer, Signal,
+    QEasingCurve, QEvent, QPoint, QRect, QSettings, Qt, QTimer, QVariantAnimation, Signal,
 )
-from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont
+from PySide6.QtGui import QColor, QCursor, QDragEnterEvent, QDropEvent, QFont
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -40,7 +40,7 @@ from ..titlebar import (
     start_system_drag,
     sync_titlebar_on_show,
 )
-from ..widgets.common import PlaybackButton, RoundMenu
+from ..widgets.common import PlaybackButton, RoundMenu, fmt_time
 from ..widgets.sliders import SeekSlider
 from ..winintegration import reveal_in_explorer
 from .chrome import AudioChromeController
@@ -49,6 +49,7 @@ from .common import (
     AudioVectorButton,
     QueueEdgeButton,
     MarqueeLabel,
+    derive_ui_accent,
     dropped_image_path,
     export_m3u_dialog,
     sample_cover_accent,
@@ -58,7 +59,10 @@ from .mini import MiniPlayerBar
 from .mini_controller import MiniModeController
 from .playback import AudioPlaybackController
 from .playlist import AudioPlaylist
+from ..cache import media_cache
+from .tag_cache import TrackCache
 from .queue_panel import QueueSidebar
+from .favorites import _norm_key
 from .saved_playlists_bridge import SavedPlaylistsBridge
 from .tag_dialog import CoverArtCard
 from .tag_writer import AudioTagWriter
@@ -130,6 +134,7 @@ class AudioWindow(QWidget):
             settings=self._settings,
             lib_dir=self._lib_dir,
             schedule_fn=QTimer.singleShot,
+            disk_tags=TrackCache(media_cache()),
         )
 
         self.engine = AudioEngine(CONFIG_DIR, self)
@@ -158,8 +163,12 @@ class AudioWindow(QWidget):
         self.tag_writer = AudioTagWriter(self)
         self.volume_ui = VolumeOverlayController(self)
         self.saved_playlists = SavedPlaylistsBridge(self)
+        self.favorites = self.saved_playlists.store().favorites
+        self.favorites.changed.connect(self.sync_favorite)
         self.track_meta = TrackMetaController(self)
         self.playback = AudioPlaybackController(self)
+        self.playback.track_cleared.connect(self.mini_ctrl.sync_from_current)
+        self.volume_ui.volume_changed.connect(self.win_media.sync_taskbar_state)
 
         self.engine.prop_changed.connect(self.playback.on_prop)
         self.engine.error.connect(self.playback.on_error)
@@ -318,7 +327,7 @@ class AudioWindow(QWidget):
 
     @shuffle_enabled.setter
     def shuffle_enabled(self, value: bool) -> None:
-        self.playlist.shuffle_enabled = bool(value)
+        self.playlist.set_shuffle_for_load(value)
 
     @property
     def index(self) -> int:
@@ -361,6 +370,7 @@ class AudioWindow(QWidget):
             outer.addWidget(self._titlebar.compact_bar)
         self._build_splitter(outer)
         self._build_mini_bar(outer)
+        self.sync_favorite()
 
     def _build_splitter(self, outer: QVBoxLayout):
         # Единый сплиттер [Плеер | Очередь]: справа выдвигается плейлист
@@ -370,6 +380,7 @@ class AudioWindow(QWidget):
         self.splitter.setHandleWidth(6)
 
         self.queue_panel = QueueSidebar(self)
+        self.queue_panel.bind_favorites(self.favorites)
         self._undo_notice = QToolButton(self)
         self._undo_notice.setObjectName("AudioUndoNotice")
         self._undo_notice.hide()
@@ -380,7 +391,7 @@ class AudioWindow(QWidget):
         self.queue_panel.folder_requested.connect(self.open_folder_requested.emit)
         self.queue_panel.track_picked.connect(lambda idx: self.play_index(idx, ensure_visible=False))
         saved_shuffle = str(self._settings.value("audio_shuffle", "false")).lower() in ("true", "1")
-        self.playlist.shuffle_enabled = saved_shuffle
+        self.playlist.set_shuffle_for_load(saved_shuffle)
         _blk = self.queue_panel.shuffle_btn.blockSignals(True)
         self.queue_panel.shuffle_btn.setChecked(saved_shuffle)
         self.queue_panel.shuffle_btn.blockSignals(_blk)
@@ -404,7 +415,7 @@ class AudioWindow(QWidget):
 
     def _build_player_area(self):
         root = QVBoxLayout(self.player_pane)
-        root.setContentsMargins(18, 12, 18, 16)
+        root.setContentsMargins(18, 8, 18, 16)
         root.setSpacing(10)
 
         self._build_top_bar(root)
@@ -491,14 +502,14 @@ class AudioWindow(QWidget):
         self.cover_queue.setGeometry(round(art.right()) - width, round(art.top()), width, round(art.height()))
 
     def _build_metadata_area(self, root: QVBoxLayout):
-        # Метаданные трека (+ малозаметный карандаш редактирования тегов рядом с названием)
+        # Метаданные трека (+ карандаш редактирования тегов, проявляющийся при наведении на блок заголовка)
         meta = QVBoxLayout()
         meta.setContentsMargins(0, 4, 0, 0)
         meta.setSpacing(3)
 
-        title_row = QHBoxLayout()
-        title_row.setContentsMargins(0, 0, 0, 0)
-        title_row.setSpacing(4)
+        self._title_row = QHBoxLayout()
+        self._title_row.setContentsMargins(0, 0, 0, 0)
+        self._title_row.setSpacing(4)
         self.title_lbl = MarqueeLabel(
             "No audio loaded",
             align=Qt.AlignCenter,
@@ -513,15 +524,23 @@ class AudioWindow(QWidget):
         self.tags_btn = AudioVectorButton("pencil", fixed=(22, 22), parent=self)
         self.tags_btn.setAccessibleName("Edit Tags & Cover")
         self.tags_btn.setEnabled(False)
+        self.tags_btn.set_reveal(0.0)
         self.tags_btn.clicked.connect(lambda: self.open_tag_editor())
+        self._tags_reveal_anim = QVariantAnimation(self)
+        self._tags_reveal_anim.setDuration(150)
+        self._tags_reveal_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._tags_reveal_anim.valueChanged.connect(self._set_title_actions_opacity)
+        self.favorite_btn = AudioVectorButton("favorite", fixed=(22, 22), parent=self)
+        self.favorite_btn.clicked.connect(self.toggle_favorite)
+        self.favorite_btn.set_reveal(0.0)
 
-        # Равный отступ слева (22 + 4 = 26 px) удерживает короткие названия ровно по центру
-        title_row.addSpacing(26)
-        title_row.addStretch(1)
-        title_row.addWidget(self.title_lbl)
-        title_row.addWidget(self.tags_btn)
-        title_row.addStretch(1)
-        meta.addLayout(title_row)
+        # Симметричные кнопки удерживают название по центру.
+        self._title_row.addStretch(1)
+        self._title_row.addWidget(self.tags_btn)
+        self._title_row.addWidget(self.title_lbl)
+        self._title_row.addWidget(self.favorite_btn)
+        self._title_row.addStretch(1)
+        meta.addLayout(self._title_row)
 
         self.artist_lbl = QLabel("")
         self.artist_lbl.setObjectName("AudioArtistLabel")
@@ -529,6 +548,41 @@ class AudioWindow(QWidget):
         self.artist_lbl.setMouseTracking(True)
         meta.addWidget(self.artist_lbl)
         root.addLayout(meta)
+
+    def toggle_favorite(self):
+        self.favorites.toggle(self, self.current_path)
+
+    def sync_favorite(self, added_key: str = ""):
+        path = self.current_path
+        animate = bool(added_key and path and added_key == _norm_key(path) and self.cfg.animations)
+        liked = self.favorites.contains(path)
+        for button in (self.favorite_btn, self.mini_pane.favorite_btn):
+            button.setEnabled(path is not None)
+            button.set_favorite(liked, animate=animate and button.isVisible())
+
+    def _set_title_actions_opacity(self, value: float):
+        self.tags_btn.set_reveal(value)
+        self.favorite_btn.set_reveal(value)
+
+    def _title_hover_contains(self, global_pos: QPoint) -> bool:
+        if not self.player_pane.isVisible():
+            return False
+        local = self.player_pane.mapFromGlobal(global_pos)
+        row_rect = self._title_row.geometry()
+        if row_rect.isValid():
+            return row_rect.adjusted(-8, -4, 8, 4).contains(local)
+        return self.title_lbl.geometry().united(self.tags_btn.geometry()).adjusted(-8, -4, 8, 4).contains(local)
+
+    def _set_tags_revealed(self, shown: bool, *, immediate: bool = False) -> None:
+        target = 1.0 if (shown and self.tags_btn.isEnabled()) else 0.0
+        cur = self.tags_btn.reveal_opacity()
+        self._tags_reveal_anim.stop()
+        if immediate or not self.cfg.animations or abs(target - cur) < 1e-3:
+            self._set_title_actions_opacity(target)
+            return
+        self._tags_reveal_anim.setStartValue(cur)
+        self._tags_reveal_anim.setEndValue(target)
+        self._tags_reveal_anim.start()
 
     def _build_seek_area(self, root: QVBoxLayout):
         # Полоса перемотки и время
@@ -540,13 +594,28 @@ class AudioWindow(QWidget):
         timeline = QWidget(area)
         timeline_layout = QVBoxLayout(timeline)
         timeline_layout.setContentsMargins(0, 0, 0, 0)
-        timeline_layout.setSpacing(root.spacing())
+        timeline_layout.setSpacing(3)
         self.seek = SeekSlider(self)
-        self.seek.unsetCursor()
+        self.seek.show_hover_dot = True
+        self.seek.hovered.connect(self._on_seek_hover)
+        self.seek.sliderPressed.connect(self._hide_seek_tip)
         self.seek.sliderPressed.connect(self.playback.on_seek_press)
         self.seek.sliderMoved.connect(self.playback.on_seek_move)
         self.seek.sliderReleased.connect(self.playback.on_seek_release)
         timeline_layout.addWidget(self.seek)
+
+        self._seek_tip = QLabel("", self.player_pane)
+        self._seek_tip.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._seek_tip.setAlignment(Qt.AlignCenter)
+        tip_font = QFont(theme.UI_FAMILY)
+        tip_font.setPixelSize(11)
+        tip_font.setWeight(theme.SEMIBOLD)
+        tip_font.setHintingPreference(QFont.PreferNoHinting)
+        if hasattr(QFont, "Tag"):
+            tip_font.setFeature(QFont.Tag("tnum"), 1)
+        self._seek_tip.setFont(tip_font)
+        self._seek_tip.setObjectName("AudioSeekTip")
+        self._seek_tip.hide()
 
         times = QHBoxLayout()
         self.time_l = QLabel("0:00")
@@ -569,11 +638,63 @@ class AudioWindow(QWidget):
         self.vol = self.volume_ui.vol
         root.addWidget(area)
 
+    def _hide_seek_tip(self) -> None:
+        tip = getattr(self, "_seek_tip", None)
+        if tip is not None and tip.isVisible():
+            tip.hide()
+
+    def _on_seek_hover(self, x: float, sec: float) -> None:
+        tip = getattr(self, "_seek_tip", None)
+        if tip is None:
+            return
+        if (
+            x < 0
+            or self.duration <= 0
+            or self.seek.isSliderDown()
+            or self.is_mini_mode()
+            or self.volume_ui.alpha > 0.05
+        ):
+            tip.hide()
+            return
+        text = fmt_time(max(0.0, min(self.duration, sec)))
+        if tip.text() != text:
+            tip.setText(text)
+            tip.adjustSize()
+            tip.resize(tip.width() + 12, max(20, tip.height() + 4))
+        seek_pos = self.seek.mapTo(self.player_pane, QPoint(round(x), 0))
+        tx = max(8, min(self.player_pane.width() - tip.width() - 8, seek_pos.x() - tip.width() // 2))
+        ty = max(4, seek_pos.y() - tip.height() - 2)
+        tip.move(tx, ty)
+        if tip.isHidden():
+            tip.show()
+        tip.raise_()
+
+    def ui_accent_colors(self) -> tuple[QColor, QColor]:
+        if self.cfg.audio_dynamic_accent:
+            return derive_ui_accent(self._accent)
+        return QColor(theme.ACCENT), QColor(theme.ACCENT_HI)
+
+    def _apply_dynamic_accent(self) -> None:
+        acc, acc_hi = self.ui_accent_colors()
+        self.volume_ui.restyle(acc)
+        self.seek.set_fill_color(acc_hi)
+        self.seek.set_hover_animation(self.cfg.animations)
+        if hasattr(self, "repeat_btn"):
+            self.repeat_btn.set_accent(acc, acc_hi)
+        if hasattr(self, "queue_btn"):
+            self.queue_btn.set_accent(acc, acc_hi)
+        if hasattr(self, "queue_panel"):
+            self.queue_panel.set_accent(acc, acc_hi)
+        if hasattr(self, "mini_pane"):
+            self.mini_pane.set_accent(acc, acc_hi)
+        if getattr(self, "_titlebar", None) is not None:
+            self._titlebar.set_accent(acc_hi)
+
     def _set_cover_accent(self, image, *, precomputed=None):
         accent = precomputed if precomputed is not None else sample_cover_accent(image)
         if accent != self._accent:
             self._accent = accent
-            self.volume_ui.restyle(accent)
+            self._apply_dynamic_accent()
             self.update()
 
     def _build_transport_bar(self, root: QVBoxLayout):
@@ -613,9 +734,10 @@ class AudioWindow(QWidget):
         root.addLayout(transport)
 
     def _build_mini_bar(self, outer: QVBoxLayout):
-        # Минималистичная компактная полоса (при сворачивании с Always on Top)
         self.mini_pane = MiniPlayerBar(self, single_row=self._system_frame)
         self.mini_pane.hide()
+        self.mini_pane.pin_btn.clicked.connect(self.toggle_on_top)
+        self.mini_pane.favorite_btn.clicked.connect(self.toggle_favorite)
         self.mini_pane.minimize_clicked.connect(self.minimize_from_mini)
         self.mini_pane.restore_clicked.connect(self.exit_mini_mode)
         self.mini_pane.close_clicked.connect(self.close)
@@ -712,6 +834,7 @@ class AudioWindow(QWidget):
         title_marquee = bool(self.cfg.animations and self.cfg.audio_marquee)
         queue_marquee = bool(self.cfg.animations and self.cfg.audio_queue_marquee)
         self.title_lbl.set_marquee_enabled(title_marquee)
+        self.mini_pane.set_animations(self.cfg.animations)
         self.mini_pane.title_lbl.set_marquee_enabled(title_marquee)
         self.mini_pane.artist_lbl.set_marquee_enabled(title_marquee)
         self.queue_panel.set_marquee_enabled(queue_marquee)
@@ -720,6 +843,7 @@ class AudioWindow(QWidget):
         self.track_meta.refresh_track_labels()
         self.track_meta.refresh_tech_label()
         self.track_meta.sync_live_bitrate_timer()
+        self._apply_dynamic_accent()
         self.win_media.reset_failed()
         self.win_media.sync_system_media()
 
@@ -833,6 +957,9 @@ class AudioWindow(QWidget):
                 win_media.on_win_id_change()
         elif e.type() in (QEvent.WindowDeactivate, QEvent.Hide) and hasattr(self, "mute_btn"):
             self.volume_ui.cancel_gesture(immediate=True)
+            self._hide_seek_tip()
+            if hasattr(self, "_tags_reveal_anim"):
+                self._set_tags_revealed(False, immediate=True)
         return super().event(e)
 
     def changeEvent(self, e):
@@ -842,6 +969,8 @@ class AudioWindow(QWidget):
                 QTimer.singleShot(0, self.mini_ctrl.maximize_from_mini)
             else:
                 self.mini_ctrl.set_mini_caption(False)
+                if self.on_top and e.oldState() & Qt.WindowMinimized:
+                    apply_on_top(self, True)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -850,6 +979,8 @@ class AudioWindow(QWidget):
             chrome.on_resize_event()
 
     def eventFilter(self, watched, e):
+        if watched is self.cover and e.type() in (QEvent.Enter, QEvent.Leave, QEvent.Hide):
+            self.cover_queue.set_cover_hovered(e.type() == QEvent.Enter)
         if e.type() == QEvent.Resize:
             if watched is self.cover:
                 self._place_queue_handle()
@@ -857,15 +988,17 @@ class AudioWindow(QWidget):
                 self.track_meta.fit_tech_label()
         if (e.type() == QEvent.MouseButtonPress and e.button() == Qt.LeftButton
                 and isinstance(watched, QWidget) and watched.window() is self
-                and not self._closing and self.queue_panel.list.isVisible()):
-            tracks = self.queue_panel.list
-            if watched is tracks.viewport():
-                if tracks.itemAt(e.position().toPoint()) is None:
-                    tracks.clearSelection()
-            elif (not tracks.isAncestorOf(watched) and watched is not tracks
-                  and not isinstance(watched, (QToolButton, QLineEdit, QSlider))
-                  and watched.childAt(e.position().toPoint()) is None):
-                tracks.clearSelection()
+                and not self._closing and self.queue_panel.isVisible()):
+            tracks = self.queue_panel.visible_track_list()
+            if tracks is not None:
+                pos = e.position().toPoint()
+                if watched is tracks.viewport():
+                    if tracks.itemAt(pos) is None:
+                        tracks.selectionModel().clear()
+                elif (not tracks.isAncestorOf(watched) and watched is not tracks
+                      and not isinstance(watched, (QToolButton, QLineEdit, QSlider))
+                      and watched.childAt(pos) is None):
+                    tracks.selectionModel().clear()
         if e.type() == QEvent.KeyPress and isinstance(watched, QWidget) and watched.window() is self and not self._closing:
             if isinstance(watched, QLineEdit):
                 name = key_name(e)
@@ -881,9 +1014,29 @@ class AudioWindow(QWidget):
                     return True
             elif self._run_audio_shortcut(e):
                 return True
+            elif e.key() in (Qt.Key_Escape, Qt.Key_A):
+                tracks = self.queue_panel.visible_track_list()
+                if tracks is not None:
+                    if e.key() == Qt.Key_Escape and not e.modifiers() and tracks.selectedItems():
+                        tracks.selectionModel().clear()
+                        return True
+                    if e.key() == Qt.Key_A and e.modifiers() == Qt.ControlModifier:
+                        tracks.selectAll()
+                        return True
         if watched is self.queue_panel.search and e.type() == QEvent.KeyPress and e.key() == Qt.Key_Escape:
-            self.setFocus(Qt.ShortcutFocusReason)
+            if self.queue_panel.search.text():
+                self.queue_panel.search.clear()
+            else:
+                self.setFocus(Qt.ShortcutFocusReason)
             return True
+        if watched in (getattr(self, "player_pane", None), getattr(self, "title_lbl", None),
+                       getattr(self, "tags_btn", None), getattr(self, "favorite_btn", None)):
+            kind = e.type()
+            if kind in (QEvent.MouseMove, QEvent.Enter, QEvent.HoverEnter):
+                self._set_tags_revealed(self._title_hover_contains(QCursor.pos()))
+            elif kind in (QEvent.Leave, QEvent.HoverLeave):
+                if not self._title_hover_contains(QCursor.pos()):
+                    self._set_tags_revealed(False)
         if watched is getattr(self, "vol", None):
             if self.volume_ui.handle_slider_event(e):
                 return True
@@ -921,6 +1074,13 @@ class AudioWindow(QWidget):
         super().mousePressEvent(e)
 
     def wheelEvent(self, e):
+        if self.is_mini_mode() and (e.modifiers() & Qt.ShiftModifier) and self.current_path is not None:
+            dy = e.angleDelta().y()
+            if dy != 0:
+                step = self.cfg.seek_step if dy > 0 else -self.cfg.seek_step
+                self.engine.seek(step)
+                e.accept()
+                return
         if (not self.is_mini_mode() and hasattr(self, "queue_panel")
                 and self.queue_panel.isVisible()):
             qp_pos = self.queue_panel.mapFrom(self, e.position().toPoint())
@@ -1021,6 +1181,7 @@ class AudioWindow(QWidget):
 
         act = m.addAction("Play Next", lambda: apply_many(self.playback.play_next_many))
         act.setEnabled(self.index >= 0 and any(i not in (self.index, self.index + 1) for i in rows))
+        self.favorites.populate_menu(m, paths)
         if self.cfg.audio_saved_playlists:
             self.saved_playlists.populate_add_menu(m, paths)
         m.addSeparator()
@@ -1083,6 +1244,7 @@ class AudioWindow(QWidget):
 
     def toggle_on_top(self):
         self.on_top = not self.on_top
+        self.mini_pane.pin_btn.setChecked(self.on_top)
         apply_on_top(self, self.on_top, sync_titlebar=True)
 
     # --- редактор тегов и обложки -------------------------------------------
@@ -1104,6 +1266,7 @@ class AudioWindow(QWidget):
             "repeat": self.playback.cycle_repeat,
             "shuffle": lambda: self.queue_panel.shuffle_btn.toggle(),
             "queue": self.toggle_queue,
+            "favorite": self.toggle_favorite,
             "edit_tags": self.open_tag_editor,
             "mini": self.toggle_mini_mode,
             "on_top": self.toggle_on_top,
@@ -1139,10 +1302,6 @@ class AudioWindow(QWidget):
                 e.accept()
                 return
             if self.is_queue_open() and self.queue_panel.is_queue_tab():
-                if e.modifiers() == Qt.ControlModifier and e.key() == Qt.Key_A:
-                    self.queue_panel.list.selectAll()
-                    e.accept()
-                    return
                 if e.key() == Qt.Key_Delete and not e.modifiers():
                     if not e.isAutoRepeat():
                         self.playback.remove_many(self.playback.selected_rows())
@@ -1215,6 +1374,8 @@ class AudioWindow(QWidget):
         edit_act.setEnabled(self.current_path is not None and not self.tag_writer.is_busy())
         rev = m.addAction("Show in Explorer", self._reveal)
         rev.setEnabled(self.current_path is not None)
+        if self.current_path is not None:
+            self.favorites.populate_menu(m, [self.current_path])
         if self.cfg.audio_saved_playlists and self.current_path is not None:
             self.saved_playlists.populate_add_menu(m, [self.current_path])
         m.addSeparator()

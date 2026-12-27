@@ -39,6 +39,12 @@ class StrokeController:
             return regions.selection
         return None
 
+    def _active_clip_mask(self):
+        regions = self.host.regions_if_created()
+        if regions is not None and regions.mask is not None and not regions.mask.is_empty():
+            return regions.mask
+        return None
+
     def _brush_rect(self, p1: QPointF, p2: QPointF) -> QRectF:
         pad = float(self.host.editor.brush_size) * 0.5 + 2.0
         return QRectF(p1, p2).normalized().adjusted(-pad, -pad, pad, pad)
@@ -50,9 +56,12 @@ class StrokeController:
         self._anchor = pt
         self._smooth = (pt, pt)
         clip = self._active_clip()
-        if clip is not None:
+        clip_mask = self._active_clip_mask()
+        if clip is not None or clip_mask is not None:
             self.host.regions.mark_selection_committed()
-        h.editor.begin_brush_stroke(h.image, kind=h.active_tool, clip_path=clip)
+        h.editor.begin_brush_stroke(
+            h.image, kind=h.active_tool, clip_path=clip, clip_mask=clip_mask, region_state=h.snapshot_region()
+        )
         h.editor.rasterize_overlapping_annotations(self._brush_rect(pt, pt), h.image)
         h.editor.brush_segment(pt, pt, h.image, kind=h.active_tool)
         h.image = h.editor.base_image if h.editor.base_image is not None else h.image
@@ -61,16 +70,19 @@ class StrokeController:
     def begin_erase(self, screen_pos: QPointF, modifiers) -> None:
         h = self.host
         pt = h.camera.to_image(screen_pos)
-        h.editor.push_undo(h.image)
+        clip = self._active_clip()
+        clip_mask = self._active_clip_mask()
+        if clip is not None or clip_mask is not None:
+            h.regions.mark_selection_committed()
+        h.editor.push_undo(h.image, region_state=h.snapshot_region())
         h.editor.rasterize_overlapping_annotations(self._brush_rect(pt, pt), h.image)
         self._last = pt
         self._smooth = (pt, pt)
-        clip = self._active_clip()
         restore = (h.active_tool == "restore") or bool(modifiers & Qt.AltModifier)
         if restore:
-            h.editor.restore_segment(pt, pt, h.image, clip_path=clip)
+            h.editor.restore_segment(pt, pt, h.image, clip_path=clip, clip_mask=clip_mask)
         else:
-            h.editor.erase_segment(pt, pt, h.image, clip_path=clip)
+            h.editor.erase_segment(pt, pt, h.image, clip_path=clip, clip_mask=clip_mask)
         h.image = h.editor.base_image if h.editor.base_image is not None else h.image
         h.update()
 
@@ -81,9 +93,9 @@ class StrokeController:
         if h.active_tool in DRAW_TOOLS:
             h.editor.brush_segment(p1, p2, h.image, kind=h.active_tool)
         elif h.active_tool == "restore" or bool(modifiers & Qt.AltModifier):
-            h.editor.restore_segment(p1, p2, h.image, clip_path=self._active_clip())
+            h.editor.restore_segment(p1, p2, h.image, clip_path=self._active_clip(), clip_mask=self._active_clip_mask())
         else:
-            h.editor.erase_segment(p1, p2, h.image, clip_path=self._active_clip())
+            h.editor.erase_segment(p1, p2, h.image, clip_path=self._active_clip(), clip_mask=self._active_clip_mask())
 
     def _paint_smooth_to(self, pt: QPointF, modifiers) -> None:
         """Сгладить быстрый свободный мазок квадратичной кривой Безье через середины отрезков."""

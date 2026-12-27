@@ -32,6 +32,8 @@ from PySide6.QtWidgets import (
 )
 
 from . import APP_NAME, media, theme
+from .cache import LIMITS
+from .storage_ui import StoragePanel
 from . import winintegration as wi
 from .paths import LIB_DIR
 from .settings import (
@@ -546,6 +548,10 @@ class SettingsDialog(QDialog):
         general_scroll, general_col = self._make_scroll_page()
         self._build_appearance_section(self._add_section(general_col, "Appearance"), settings)
         self._build_player_section(self._add_section(general_col, "System"), settings)
+        storage = self._add_section(general_col, "Storage")
+        limits = [("Auto" if n == 0 else "1 GB" if n == 1024 else f"{n} MB", n) for n in LIMITS]
+        self.storage = StoragePanel(_combo(limits, settings.cache_limit_mb), general_scroll)
+        storage.lay.addWidget(self.storage)
         general_col.addStretch(1)
         self._scrolls["general"] = general_scroll
 
@@ -812,9 +818,11 @@ class SettingsDialog(QDialog):
         return None
 
     def _build_controls_section(self, card: Card, settings: Settings):
+        from .settings import HWDEC_CHOICES
         from .sound import VIDEO_SOUND
 
         self.video_sound = _combo(VIDEO_SOUND, settings.video_sound)
+        self.video_hwdec = _combo(HWDEC_CHOICES, settings.video_hwdec)
         self.video_audio_device = self._audio_device_combo(
             self._mpv_audio_backend("player"), settings.video_audio_device,
         )
@@ -872,6 +880,11 @@ class SettingsDialog(QDialog):
             "Show on-screen notifications (OSD)",
             self.show_osd,
             "Brief status messages over the video (volume, seek, speed, edits)",
+        )
+        card.add_row(
+            "Hardware decoding",
+            self.video_hwdec,
+            "Switch to Copy-back or Off if playback stutters or shows artifacts",
         )
 
     def _build_clips_section(self, card: Card, settings: Settings):
@@ -1020,6 +1033,7 @@ class SettingsDialog(QDialog):
         self.audio_start_paused = Switch(settings.audio_start_paused)
         self.audio_resume_playback = Switch(settings.audio_resume_playback)
         self.audio_large_cover = Switch(settings.audio_large_cover)
+        self.audio_dynamic_accent = Switch(settings.audio_dynamic_accent)
         self.audio_show_album = Switch(settings.audio_show_album)
         self.audio_folder_cover = Switch(settings.audio_folder_cover)
         self.audio_saved_playlists = Switch(settings.audio_saved_playlists)
@@ -1045,6 +1059,11 @@ class SettingsDialog(QDialog):
             "Continue the last audio track from where you closed the player",
         )
         card.add_row("Show large cover", self.audio_large_cover, "Hide the cover to reduce the window height")
+        card.add_row(
+            "Dynamic accent from cover",
+            self.audio_dynamic_accent,
+            "Tint active audio controls, queue highlight, and mini-player progress from the track cover",
+        )
         card.add_row(
             "Show album name",
             self.audio_show_album,
@@ -1541,6 +1560,7 @@ class SettingsDialog(QDialog):
         # Video
         s.set("wheel_volume_step", self.video_wheel.value())
         s.set("video_sound", self.video_sound.currentData())
+        s.set("video_hwdec", self.video_hwdec.currentData())
         s.set("video_audio_device", self.video_audio_device.currentData())
         if wi.IS_WIN:
             s.set("video_audio_exclusive", self.video_audio_exclusive.isChecked())
@@ -1575,6 +1595,7 @@ class SettingsDialog(QDialog):
         # Audio
         s.set("audio_folder_cover", self.audio_folder_cover.isChecked())
         s.set("audio_large_cover", self.audio_large_cover.isChecked())
+        s.set("audio_dynamic_accent", self.audio_dynamic_accent.isChecked())
         s.set("audio_show_album", self.audio_show_album.isChecked())
         s.set("audio_saved_playlists", self.audio_saved_playlists.isChecked())
         s.set("audio_autohide_scrollbar", self.audio_autohide_scrollbar.isChecked())
@@ -1603,6 +1624,7 @@ class SettingsDialog(QDialog):
         s.set("photo_drop_as_layer", self.photo_drop_as_layer.isChecked())
 
         # General / System / Appearance
+        self.storage.save_limit(s)
         s.set("single_instance", self.single.isChecked())
         s.set("check_updates", self.check_updates.isChecked())
         prev_warmup = s.background_warmup

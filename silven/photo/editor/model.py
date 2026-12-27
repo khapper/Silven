@@ -54,6 +54,7 @@ class PhotoEditor:
         self._stroke_target = "base"
         self._stroke_kind = "brush"
         self._stroke_clip: QPainterPath | None = None
+        self._stroke_clip_mask = None
         self.last_region_state: object | None = None
 
     def reset(self) -> None:
@@ -72,6 +73,7 @@ class PhotoEditor:
         self.base_dirty = False
         self._stroke_buf = None
         self._stroke_clip = None
+        self._stroke_clip_mask = None
         self.last_region_state = None
         self._undo.clear()
         self._redo.clear()
@@ -226,6 +228,8 @@ class PhotoEditor:
         self.dirty = snap.dirty
         self.base_dirty = snap.base_dirty
         self._stroke_buf = None
+        self._stroke_clip = None
+        self._stroke_clip_mask = None
         self.last_region_state = snap.region_state
         return True
 
@@ -282,8 +286,10 @@ class PhotoEditor:
         *,
         kind: str = "brush",
         clip_path: QPainterPath | None = None,
+        clip_mask=None,
+        region_state: object | None = None,
     ) -> None:
-        self.push_undo(fallback_base)
+        self.push_undo(fallback_base, region_state=region_state)
         if self.active_layer == "overlay" and self.overlay is not None:
             self._stroke_target = "overlay"
             source = self.overlay.image
@@ -291,7 +297,13 @@ class PhotoEditor:
             self._stroke_target = "base"
             source = self.ensure_base(fallback_base)
         self._stroke_kind = kind
-        self._stroke_clip = QPainterPath(clip_path) if (clip_path is not None and not clip_path.isEmpty()) else None
+        has_soft = clip_mask is not None and not clip_mask.is_empty()
+        self._stroke_clip_mask = clip_mask.copy() if has_soft else None
+        self._stroke_clip = (
+            None
+            if has_soft
+            else (QPainterPath(clip_path) if (clip_path is not None and not clip_path.isEmpty()) else None)
+        )
         self._stroke_buf = StrokeTiles(source, kind, self.brush_size)
 
     def stroke_overlay_image(self) -> QImage | None:
@@ -307,6 +319,43 @@ class PhotoEditor:
     def paint_stroke(self, painter, target):
         if self._stroke_buf is not None:
             painter.save()
+            if self._stroke_clip_mask is not None and not self._stroke_clip_mask.is_empty():
+                # Маскируем только активную область тайлов через alpha_image (без двойного AA).
+                buf_size = self._stroke_buf.size
+                tiles = self._stroke_buf.tiles
+                if not tiles:
+                    painter.restore()
+                    return
+                area = QRect()
+                for (tx, ty), tile in tiles.items():
+                    r = tile.rect().translated(tx, ty)
+                    area = r if area.isEmpty() else area.united(r)
+                area = area.intersected(QRect(0, 0, buf_size.width(), buf_size.height())).intersected(
+                    self._stroke_clip_mask.bounds()
+                )
+                if area.isEmpty():
+                    painter.restore()
+                    return
+                patch = QImage(area.size(), QImage.Format_ARGB32_Premultiplied)
+                patch.setDevicePixelRatio(1.0)
+                patch.fill(Qt.transparent)
+                with QPainter(patch) as pp:
+                    for (tx, ty), tile in tiles.items():
+                        pp.drawImage(tx - area.x(), ty - area.y(), tile)
+                    pp.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+                    pp.drawImage(0, 0, self._stroke_clip_mask.alpha_image(area))
+                sx = target.width() / max(1, buf_size.width())
+                sy = target.height() / max(1, buf_size.height())
+                dst = QRectF(
+                    target.left() + area.x() * sx,
+                    target.top() + area.y() * sy,
+                    area.width() * sx,
+                    area.height() * sy,
+                )
+                painter.setOpacity(self.active_stroke_opacity())
+                painter.drawImage(dst, patch)
+                painter.restore()
+                return
             if self._stroke_clip is not None and not self._stroke_clip.isEmpty():
                 w = max(1, self._stroke_buf.size.width())
                 h = max(1, self._stroke_buf.size.height())
@@ -365,6 +414,7 @@ class PhotoEditor:
             self.paint_stroke(painter, QRectF(target.rect()))
         self._stroke_buf = None
         self._stroke_clip = None
+        self._stroke_clip_mask = None
         self.dirty = True
 
     def render_annotations(self, skip: int | None = None) -> QImage:
@@ -491,12 +541,13 @@ class PhotoEditor:
         fallback_base: QImage,
         *,
         clip_path: QPainterPath | None = None,
+        clip_mask=None,
     ) -> None:
         if self.active_layer == "overlay" and self.overlay is not None:
-            self.overlay.erase_segment(p1, p2, float(self.brush_size), clip_path=clip_path)
+            self.overlay.erase_segment(p1, p2, float(self.brush_size), clip_path=clip_path, clip_mask=clip_mask)
         else:
             base = self.ensure_base(fallback_base)
-            _draw_on_qimage(base, p1, p2, float(self.brush_size), erase=True, clip_path=clip_path)
+            _draw_on_qimage(base, p1, p2, float(self.brush_size), erase=True, clip_path=clip_path, clip_mask=clip_mask)
             self._base_unrotated = None
             self._base_pristine_unrotated = None
             self.base_angle = 0.0
@@ -529,14 +580,18 @@ class PhotoEditor:
         fallback_base: QImage,
         *,
         clip_path: QPainterPath | None = None,
+        clip_mask=None,
     ) -> None:
         """Восстанавливающий ластик: возвращает стёртые пиксели из исходного снимка активного слоя."""
         if self.active_layer == "overlay" and self.overlay is not None:
-            self.overlay.restore_segment(p1, p2, float(self.brush_size), clip_path=clip_path)
+            self.overlay.restore_segment(p1, p2, float(self.brush_size), clip_path=clip_path, clip_mask=clip_mask)
         else:
             base = self.ensure_base(fallback_base)
             if self.base_pristine is not None and not self.base_pristine.isNull():
-                _restore_on_qimage(base, self.base_pristine, p1, p2, float(self.brush_size), clip_path=clip_path)
+                _restore_on_qimage(
+                    base, self.base_pristine, p1, p2, float(self.brush_size),
+                    clip_path=clip_path, clip_mask=clip_mask,
+                )
                 self._base_unrotated = None
                 self.base_angle = 0.0
                 self.base_dirty = True

@@ -35,7 +35,6 @@ from PySide6.QtGui import (
     QMouseEvent,
     QPainter,
     QPainterPath,
-    QPen,
     QPixmap,
 )
 from PySide6.QtWidgets import (
@@ -60,6 +59,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import theme
+from .favorites import Favorites, _norm_key
 from ..audiotags import AudioTags, find_folder_cover, read_audio_tags
 from ..marquee import measure_text_width
 from .common import (
@@ -68,6 +68,7 @@ from .common import (
     MARQUEE_HOVER_PAUSE_S,
     ROLE_ARTIST,
     ROLE_CURRENT,
+    ROLE_DURATION,
     ROLE_INDEX,
     ROLE_MISSING,
     ROLE_NUM,
@@ -77,8 +78,11 @@ from .common import (
     AudioVectorButton,
     alpha_color,
     decode_square_thumb,
+    draw_heart,
+    heart_animation,
     MarqueeTickHandle,
     draw_marquee_text,
+    fmt_short_duration,
     format_track_entry,
     load_cached_thumb,
     save_cached_thumb,
@@ -90,59 +94,6 @@ THUMB_DISPLAY_PX = 32
 THUMB_DECODE_PX = 64
 MAX_CACHED_THUMBS = 200
 MAX_CACHED_FOLDER_THUMBS = 24
-
-
-_silven_mark_paths: tuple[QPainterPath, QPainterPath, QPainterPath] | None = None
-
-
-def _get_silven_mark_paths() -> tuple[QPainterPath, QPainterPath, QPainterPath]:
-    """Закэшированные контуры знака Silven (не пересчитываем subtracted() каждый кадр)."""
-    global _silven_mark_paths
-    if _silven_mark_paths is not None:
-        return _silven_mark_paths
-    outer = QPainterPath()
-    outer.addEllipse(QPointF(-1.0, 0.0), 9.8, 9.8)
-    cut = QPainterPath()
-    cut.addEllipse(QPointF(2.9, -1.6), 7.8, 7.8)
-    crescent = outer.subtracted(cut)
-
-    def _star(sx: float, sy: float, r_out: float, r_in: float) -> QPainterPath:
-        sp = QPainterPath()
-        sp.moveTo(sx, sy - r_out)
-        sp.quadTo(sx + r_in * 0.55, sy - r_in * 0.55, sx + r_out, sy)
-        sp.quadTo(sx + r_in * 0.55, sy + r_in * 0.55, sx, sy + r_out)
-        sp.quadTo(sx - r_in * 0.55, sy + r_in * 0.55, sx - r_out, sy)
-        sp.quadTo(sx - r_in * 0.55, sy - r_in * 0.55, sx, sy - r_out)
-        sp.closeSubpath()
-        return sp
-
-    _silven_mark_paths = (crescent, _star(3.0, -1.0, 5.2, 1.45), _star(8.4, -6.6, 1.9, 0.55))
-    return _silven_mark_paths
-
-
-def _draw_silven_mark(painter: QPainter, rect: QRectF, color: QColor) -> None:
-    """Тонкий контурный силуэт знака Silven (полумесяц и 4-лучевые звёзды) без заливки."""
-    side = min(rect.width(), rect.height()) * 0.72
-    if side < 8.0:
-        return
-    cx, cy = rect.center().x(), rect.center().y()
-    s = side / 24.0
-    crescent, big_star, small_star = _get_silven_mark_paths()
-    painter.save()
-    painter.translate(cx, cy)
-    painter.scale(s, s)
-    painter.setRenderHint(QPainter.Antialiasing, True)
-    pen = QPen(color, 0.85 / s)
-    pen.setCapStyle(Qt.RoundCap)
-    pen.setJoinStyle(Qt.RoundJoin)
-    painter.setPen(pen)
-    painter.setBrush(Qt.NoBrush)
-    painter.drawPath(crescent)
-    painter.drawPath(big_star)
-    pen.setWidthF(0.68 / s)
-    painter.setPen(pen)
-    painter.drawPath(small_star)
-    painter.restore()
 
 
 class MarqueeItemDelegate(QStyledItemDelegate):
@@ -158,21 +109,45 @@ class MarqueeItemDelegate(QStyledItemDelegate):
         view: QListWidget,
         *,
         thumb_provider: Callable[[Path], QPixmap | None] | None = None,
-        show_remove_on_hover: bool = False,
         parent=None,
     ):
         super().__init__(parent or view)
         self._view = view
         self._thumb_provider = thumb_provider
-        self._show_remove_on_hover = bool(show_remove_on_hover)
+        self.favorites: Favorites | None = None
+        self._beat = heart_animation(view.viewport())
+        self._beat_key = ""
+        self.animations = True
         self._cur_t0 = time.monotonic()
         self._hover_t0 = time.monotonic()
         self._hovered_row = -1
-        self._remove_hovered_row = -1
         self._current_row = -1
         self._marquee_enabled = True
-        self._fonts_cache: tuple[str, QFont, QFont] | None = None
+        self._accent = QColor(theme.ACCENT)
+        self._accent_hi = QColor(theme.ACCENT_HI)
+        self._fonts_cache: tuple[str, QFont, QFont, QFont] | None = None
         self._timer = MarqueeTickHandle(self, self._on_tick)
+
+    def set_accent(self, accent: QColor, accent_hi: QColor) -> None:
+        acc = QColor(accent) if accent.isValid() else QColor(theme.ACCENT)
+        acc_hi = QColor(accent_hi) if accent_hi.isValid() else QColor(theme.ACCENT_HI)
+        if acc != self._accent or acc_hi != self._accent_hi:
+            self._accent = acc
+            self._accent_hi = acc_hi
+            vp = self._view.viewport()
+            if vp is not None:
+                vp.update()
+
+    def bind_favorites(self, favorites: Favorites):
+        self.favorites = favorites
+        favorites.changed.connect(self._favorites_changed)
+
+    def _favorites_changed(self, key: str):
+        self._beat.stop()
+        self._beat_key = key
+        if key and self.animations and self._view.isVisible():
+            self._beat.start()
+        self._view.viewport().update()
 
     def set_marquee_enabled(self, enabled: bool) -> None:
         self._marquee_enabled = bool(enabled)
@@ -187,18 +162,14 @@ class MarqueeItemDelegate(QStyledItemDelegate):
             self._cur_t0 = time.monotonic()
         self.sync()
 
-    def set_hovered_row(self, row: int, *, remove_hovered: bool = False):
-        next_rem = row if (self._show_remove_on_hover and remove_hovered and row >= 0) else -1
-        if row == self._hovered_row and next_rem == self._remove_hovered_row:
+    def set_hovered_row(self, row: int):
+        if row == self._hovered_row:
             return
         old = self._hovered_row
-        old_rem = self._remove_hovered_row
         self._hovered_row = row
-        self._remove_hovered_row = next_rem
-        if row != old:
-            self._hover_t0 = time.monotonic()
+        self._hover_t0 = time.monotonic()
         vp = self._view.viewport()
-        for r in {old, row, old_rem}:
+        for r in {old, row}:
             if 0 <= r < self._view.count():
                 vp.update(self._view.visualRect(self._view.model().index(r, 0)))
         self.sync()
@@ -210,20 +181,14 @@ class MarqueeItemDelegate(QStyledItemDelegate):
         right_pad = -4 if self._scrollbar_visible() else 0
         return item_rect.adjusted(2, 1, right_pad, -1)
 
-    @staticmethod
-    def remove_button_rect(item_rect: QRect, *, scrollbar_visible: bool = False) -> QRect:
-        right_pad = -4 if scrollbar_visible else 0
-        box = item_rect.adjusted(2, 1, right_pad, -1)
-        return QRect(box.right() - 26, box.top() + (box.height() - 22) // 2, 22, 22)
-
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
         # Нулевая ширина запрещает QListWidget расширять viewport и включать горизонтальный скролл
         return QSize(0, self.ROW_HEIGHT)
 
-    def _fonts(self, base: QFont) -> tuple[QFont, QFont]:
+    def _fonts(self, base: QFont) -> tuple[QFont, QFont, QFont]:
         fam = theme.UI_FAMILY or base.family()
         if self._fonts_cache is not None and self._fonts_cache[0] == fam:
-            return self._fonts_cache[1], self._fonts_cache[2]
+            return self._fonts_cache[1], self._fonts_cache[2], self._fonts_cache[3]
         f_title = QFont(fam)
         f_title.setPointSizeF(9.5)
         # Используем встроенный Inter SemiBold, чтобы FreeType не перебирал шрифты Windows
@@ -234,17 +199,35 @@ class MarqueeItemDelegate(QStyledItemDelegate):
         f_artist.setPointSizeF(8.25)
         f_artist.setWeight(QFont.Normal)
         f_artist.setHintingPreference(QFont.PreferNoHinting)
-        self._fonts_cache = (fam, f_title, f_artist)
-        return f_title, f_artist
 
-    def _columns(self, item_rect: QRect, *, has_remove: bool = False) -> tuple[QRect, QRect, int]:
+        f_dur = QFont(fam)
+        f_dur.setPointSizeF(8.0)
+        f_dur.setWeight(QFont.Normal)
+        f_dur.setHintingPreference(QFont.PreferNoHinting)
+        if hasattr(QFont, "Tag"):
+            f_dur.setFeature(QFont.Tag("tnum"), 1)
+        self._fonts_cache = (fam, f_title, f_artist, f_dur)
+        return f_title, f_artist, f_dur
+
+    def _duration_width(self, dur_text: str, f_dur: QFont) -> int:
+        if not dur_text:
+            return 0
+        return int(measure_text_width(dur_text, f_dur) + 1.5)
+
+    def _columns(
+        self,
+        item_rect: QRect,
+        *,
+        dur_w: int = 0,
+    ) -> tuple[QRect, QRect, int, int]:
         box = self._box_rect(item_rect)
         ty = box.top() + max((box.height() - THUMB_DISPLAY_PX) // 2, 0)
         thumb_rect = QRect(box.left() + 7, ty, THUMB_DISPLAY_PX, THUMB_DISPLAY_PX)
         text_x = thumb_rect.right() + 10
-        right_pad = 32 if has_remove else 10
-        text_w = max(box.right() - right_pad - text_x, 0)
-        return box, thumb_rect, text_w
+        artist_right_pad = dur_w + 15 if dur_w > 0 else 10
+        title_w = max(box.right() - 10 - text_x, 0)
+        artist_w = max(box.right() - artist_right_pad - text_x, 0)
+        return box, thumb_rect, title_w, artist_w
 
     def _row_has_overflow(self, row: int) -> bool:
         if not (0 <= row < self._view.count()) or not self._view.isVisible():
@@ -253,19 +236,21 @@ class MarqueeItemDelegate(QStyledItemDelegate):
         vr = self._view.visualRect(self._view.model().index(row, 0))
         if not vr.isValid() or vr.bottom() < 0 or vr.top() > vp.height():
             return False
-        f_title, f_artist = self._fonts(self._view.font())
-        has_remove = self._show_remove_on_hover and row == self._hovered_row
-        _, _, text_w = self._columns(QRect(0, 0, vp.width(), self.ROW_HEIGHT), has_remove=has_remove)
-        if text_w <= 8:
-            return False
+        f_title, f_artist, f_dur = self._fonts(self._view.font())
         idx = self._view.model().index(row, 0)
+        is_missing = bool(idx.data(ROLE_MISSING))
+        dur_text = "" if is_missing else str(idx.data(ROLE_DURATION) or "")
+        dur_w = self._duration_width(dur_text, f_dur)
+        _, _, title_w, artist_w = self._columns(QRect(0, 0, vp.width(), self.ROW_HEIGHT), dur_w=dur_w)
+        if title_w <= 8:
+            return False
         title = str(idx.data(ROLE_TITLE) or idx.data(Qt.DisplayRole) or "")
         artist = str(idx.data(ROLE_ARTIST) or "")
-        if bool(idx.data(ROLE_MISSING)) and not artist:
+        if is_missing and not artist:
             artist = "Missing file"
         return bool(
-            (title and measure_text_width(title, f_title) > text_w)
-            or (artist and measure_text_width(artist, f_artist) > text_w)
+            (title and measure_text_width(title, f_title) > title_w)
+            or (artist and artist_w > 8 and measure_text_width(artist, f_artist) > artist_w)
         )
 
     def _needs_animation(self) -> bool:
@@ -301,10 +286,9 @@ class MarqueeItemDelegate(QStyledItemDelegate):
                 vr = self._view.visualRect(self._view.model().index(row, 0))
                 if vr.isValid() and vp.rect().intersects(vr):
                     # Обновляем только область текста, не перерисовывая обложку, рамку и силуэт.
-                    has_remove = self._show_remove_on_hover and row == self._hovered_row
-                    _, thumb_rect, text_w = self._columns(vr, has_remove=has_remove)
-                    if text_w > 0:
-                        text_rect = QRect(thumb_rect.right() + 10, vr.top() + 1, text_w, max(1, vr.height() - 2))
+                    _, thumb_rect, title_w, _ = self._columns(vr)
+                    if title_w > 0:
+                        text_rect = QRect(thumb_rect.right() + 10, vr.top() + 1, title_w, max(1, vr.height() - 2))
                         vp.update(text_rect)
                     else:
                         vp.update(vr)
@@ -320,6 +304,7 @@ class MarqueeItemDelegate(QStyledItemDelegate):
         is_sel: bool,
         *,
         is_missing: bool = False,
+        hover: bool = False,
     ):
         pm = None if is_missing else (
             self._thumb_provider(path) if (path is not None and self._thumb_provider is not None) else None
@@ -337,14 +322,16 @@ class MarqueeItemDelegate(QStyledItemDelegate):
             painter.setPen(alpha_color(theme.DANGER, 195) if is_missing else alpha_color(theme.TERTIARY, 185))
             painter.drawText(thumb_rect, Qt.AlignCenter, "!" if is_missing else "\u266b")
 
-        if is_current and not is_missing:
-            painter.fillRect(rf, QColor(0, 0, 0, 96))
-            col = QColor(255, 255, 255, 198) if is_sel else alpha_color(theme.ACCENT_HI, 192)
-            _draw_silven_mark(painter, rf, col)
+        liked = self.favorites is not None and self.favorites.contains(path)
+        show_heart_hover = bool(hover and is_current and not is_missing and self.favorites is not None and path)
+        if show_heart_hover:
+            painter.fillRect(rf, QColor(0, 0, 0, 140))
+            pulse = liked and self._beat.state() == QAbstractAnimation.Running and self._beat_key == _norm_key(path)
+            draw_heart(painter, rf.center(), 17 * (self._beat.currentValue() if pulse else 1), liked)
         painter.restore()
 
         if is_current and not is_missing:
-            border = QColor(theme.ACCENT)
+            border = QColor(self._accent)
         elif is_missing:
             border = alpha_color(theme.DANGER, 80)
         else:
@@ -352,6 +339,12 @@ class MarqueeItemDelegate(QStyledItemDelegate):
         painter.setPen(border)
         painter.setBrush(Qt.NoBrush)
         painter.drawRoundedRect(rf.adjusted(0.5, 0.5, -0.5, -0.5), 6.0, 6.0)
+        if liked and not show_heart_hover:
+            center = rf.bottomRight() - QPointF(5, 5)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#18131c"))
+            painter.drawEllipse(center, 7.0, 7.0)
+            draw_heart(painter, center, 9.0, True)
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex):
         row = index.row()
@@ -359,10 +352,11 @@ class MarqueeItemDelegate(QStyledItemDelegate):
         is_current = bool(index.data(ROLE_CURRENT))
         is_missing = bool(index.data(ROLE_MISSING))
         is_hover = row == self._hovered_row or bool(option.state & QStyle.State_MouseOver)
-        has_remove = self._show_remove_on_hover and is_hover
 
-        f_title, f_artist = self._fonts(option.font)
-        box, thumb_rect, text_w = self._columns(option.rect, has_remove=has_remove)
+        f_title, f_artist, f_dur = self._fonts(option.font)
+        dur_text = "" if is_missing else str(index.data(ROLE_DURATION) or "")
+        dur_w = self._duration_width(dur_text, f_dur)
+        box, thumb_rect, title_w, artist_w = self._columns(option.rect, dur_w=dur_w)
         text_x = thumb_rect.right() + 10
 
         painter.save()
@@ -370,17 +364,17 @@ class MarqueeItemDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
 
         if is_current:
-            painter.setPen(QColor(theme.ACCENT) if is_sel else alpha_color(theme.ACCENT, 110))
-            painter.setBrush(alpha_color(theme.ACCENT, 76 if is_sel else 52))
+            painter.setPen(QColor(self._accent) if is_sel else alpha_color(self._accent, 110))
+            painter.setBrush(alpha_color(self._accent, 76 if is_sel else 52))
             painter.drawRoundedRect(QRectF(box).adjusted(0.5, 0.5, -0.5, -0.5), 7.0, 7.0)
         elif is_sel or is_hover:
             painter.setPen(Qt.NoPen)
-            painter.setBrush(alpha_color(theme.ACCENT, 130) if is_sel else QColor(255, 255, 255, 18))
+            painter.setBrush(alpha_color(self._accent, 130) if is_sel else QColor(255, 255, 255, 18))
             painter.drawRoundedRect(QRectF(box), 7.0, 7.0)
 
         raw_path = index.data(ROLE_PATH)
         track_path = raw_path if isinstance(raw_path, Path) else (Path(raw_path) if raw_path else None)
-        self._draw_thumb(painter, thumb_rect, track_path, is_current, is_sel, is_missing=is_missing)
+        self._draw_thumb(painter, thumb_rect, track_path, is_current, is_sel, is_missing=is_missing, hover=is_hover)
 
         title = str(index.data(ROLE_TITLE) or index.data(Qt.DisplayRole) or "")
         artist = str(index.data(ROLE_ARTIST) or "")
@@ -397,38 +391,106 @@ class MarqueeItemDelegate(QStyledItemDelegate):
             title_col = QColor("#ffffff") if (is_sel or is_current) else QColor(theme.TEXT)
             artist_col = QColor(255, 255, 255, 200) if is_sel else QColor(theme.SECONDARY)
 
-        if artist:
+        if artist or (dur_text and dur_w > 0):
             draw_marquee_text(
-                painter, QRect(text_x, box.top() + 5, text_w, 18), f_title, title_col, title,
+                painter, QRect(text_x, box.top() + 5, title_w, 18), f_title, title_col, title,
                 animate=animate, t0=t0, pause_s=pause_s,
             )
-            draw_marquee_text(
-                painter, QRect(text_x, box.top() + 24, text_w, 15), f_artist, artist_col, artist,
-                animate=animate, t0=t0, pause_s=pause_s,
-            )
+            if artist and artist_w > 0:
+                draw_marquee_text(
+                    painter, QRect(text_x, box.top() + 24, artist_w, 15), f_artist, artist_col, artist,
+                    animate=animate, t0=t0, pause_s=pause_s,
+                )
         else:
             draw_marquee_text(
-                painter, QRect(text_x, box.top(), text_w, box.height()), f_title, title_col, title,
+                painter, QRect(text_x, box.top(), title_w, box.height()), f_title, title_col, title,
                 animate=animate, t0=t0, pause_s=pause_s,
             )
 
-        if has_remove:
-            rem_rect = self.remove_button_rect(option.rect, scrollbar_visible=self._scrollbar_visible())
-            rem_hot = row == self._remove_hovered_row
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(alpha_color(theme.DANGER, 92) if rem_hot else QColor(255, 255, 255, 24))
-            rf = QRectF(rem_rect)
-            painter.drawRoundedRect(rf, 6.0, 6.0)
-            cross_col = QColor("#ffffff") if rem_hot else QColor(theme.SECONDARY)
-            painter.setPen(QPen(cross_col, 1.5, Qt.SolidLine, Qt.RoundCap))
-            c = rf.center()
-            r = 3.2
-            painter.drawLine(QPointF(c.x() - r, c.y() - r), QPointF(c.x() + r, c.y() + r))
-            painter.drawLine(QPointF(c.x() + r, c.y() - r), QPointF(c.x() - r, c.y() + r))
+        if dur_text and dur_w > 0:
+            dur_col = (
+                QColor(255, 255, 255, 195)
+                if is_sel
+                else (alpha_color(theme.TEXT, 165) if is_current else QColor(theme.TERTIARY))
+            )
+            painter.setFont(f_dur)
+            painter.setPen(dur_col)
+            dur_rect = QRect(box.right() - 8 - dur_w, box.top() + 24, dur_w, 15)
+            painter.drawText(dur_rect, Qt.AlignRight | Qt.AlignVCenter, dur_text)
         painter.restore()
 
 
-class QueueListWidget(QListWidget):
+class TrackListBase(QListWidget):
+    """Отличает клик по обложке от запуска трека, выделения и перетаскивания."""
+
+    track_activated = Signal(object)
+    _press_state: tuple[QPoint, str, bool] | None = None
+
+    def refresh_tag_rows(self, paths: set[Path], get_tags):
+        # Не пересоздаём строки под курсором при поступлении очередной порции тегов.
+        for i in range(self.count()):
+            item = self.item(i)
+            raw = item.data(ROLE_PATH)
+            path = raw if isinstance(raw, Path) else Path(raw)
+            if path not in paths:
+                continue
+            tags = get_tags(path)
+            if tags is None:
+                continue
+            title, artist, _, display = format_track_entry(path, tags)
+            item.setText(display)
+            item.setData(ROLE_TITLE, title)
+            if not item.data(ROLE_MISSING):
+                item.setData(ROLE_ARTIST, artist)
+                item.setData(ROLE_DURATION, fmt_short_duration(tags.duration) if tags.duration > 0 else "")
+
+    def _on_thumb(self, item, pos: QPoint) -> bool:
+        delegate = self.itemDelegate()
+        return (
+            isinstance(delegate, MarqueeItemDelegate)
+            and delegate.favorites is not None
+            and bool(item.data(ROLE_CURRENT))
+            and not bool(item.data(ROLE_MISSING))
+            and delegate._columns(self.visualItemRect(item))[1].contains(pos)
+        )
+
+    def mousePressEvent(self, e):
+        self._press_state = None
+        if e.button() == Qt.LeftButton and e.modifiers() == Qt.NoModifier:
+            pos = e.position().toPoint()
+            item = self.itemAt(pos)
+            if item is not None:
+                self._press_state = (pos, str(item.data(ROLE_PATH)), self._on_thumb(item, pos))
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._press_state is not None:
+            if (e.position().toPoint() - self._press_state[0]).manhattanLength() >= QApplication.startDragDistance():
+                self._press_state = None
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        press = self._press_state
+        self._press_state = None
+        super().mouseReleaseEvent(e)
+        if not press or e.button() != Qt.LeftButton or e.modifiers() != Qt.NoModifier:
+            return
+        start, path, thumb = press
+        pos = e.position().toPoint()
+        item = self.itemAt(pos)
+        if (item is None or str(item.data(ROLE_PATH)) != path or self._on_thumb(item, pos) != thumb
+                or (pos - start).manhattanLength() >= QApplication.startDragDistance()):
+            return
+        self.clearSelection()
+        if thumb:
+            delegate = self.itemDelegate()
+            if isinstance(delegate, MarqueeItemDelegate) and delegate.favorites is not None:
+                delegate.favorites.toggle(self, path)
+        else:
+            self.track_activated.emit(item)
+
+
+class QueueListWidget(TrackListBase):
     """Список очереди с перетаскиванием строк и сохранением пользовательского порядка."""
 
     reordered = Signal(list)
@@ -859,17 +921,26 @@ class OverlayScrollBarController(QObject):
 
 
 class _SidebarTabs(QFrame):
-    """Аккуратный segmented-переключатель вкладок без системной линии QTabBar."""
+    """Вкладки очереди и библиотеки с одинаковыми областями нажатия."""
 
     currentChanged = Signal(int)
 
     def __init__(self, labels: tuple[str, str], parent=None):
         super().__init__(parent)
         self.setObjectName("AudioSidebarTabs")
-        self.setFixedHeight(28)
+        self.setFixedHeight(32)
+        self._accent = QColor(theme.ACCENT_HI)
+        self._animations_enabled = True
+        self._slide = QVariantAnimation(self)
+        self._slide.setDuration(200)
+        self._slide.setEasingCurve(QEasingCurve.InOutQuad)
+        self._slide.setStartValue(0.0)
+        self._slide.setEndValue(1.0)
+        self._slide.valueChanged.connect(lambda _: self.update())
+
         row = QHBoxLayout(self)
-        row.setContentsMargins(2, 2, 2, 2)
-        row.setSpacing(2)
+        row.setContentsMargins(0, 0, 0, 4)
+        row.setSpacing(0)
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
         self._buttons: list[QPushButton] = []
@@ -882,7 +953,53 @@ class _SidebarTabs(QFrame):
             row.addWidget(btn, 1)
             self._buttons.append(btn)
         self._buttons[0].setChecked(True)
+        self._group.idToggled.connect(self._move_indicator)
         self._group.idClicked.connect(self.currentChanged.emit)
+
+    def _move_indicator(self, index: int, checked: bool):
+        if not checked:
+            return
+        if not self._animations_enabled or not self.isVisible():
+            self._snap_indicator()
+            return
+        # При быстром обратном клике продолжаем с текущего кадра.
+        self._slide.setDirection(QAbstractAnimation.Forward if index else QAbstractAnimation.Backward)
+        if self._slide.state() != QAbstractAnimation.Running:
+            self._slide.start()
+
+    def _snap_indicator(self):
+        self._slide.stop()
+        self._slide.setCurrentTime(self._slide.duration() if self.currentIndex() == 1 else 0)
+
+    def set_animations_enabled(self, enabled: bool):
+        self._animations_enabled = enabled
+        if not enabled:
+            self._snap_indicator()
+
+    def hideEvent(self, e):
+        self._snap_indicator()
+        super().hideEvent(e)
+
+    def paintEvent(self, e):
+        # Доля пути остаётся верной при растягивании панели и смене Playlists на Favorites.
+        t = self._slide.currentValue()
+        left, right = self._buttons
+        center = (1 - t) * QRectF(left.geometry()).center().x() + t * QRectF(right.geometry()).center().x()
+        width = (
+            (1 - t) * left.fontMetrics().horizontalAdvance(left.text())
+            + t * right.fontMetrics().horizontalAdvance(right.text()) + 6
+        )
+        p = QPainter(self)
+        p.fillRect(0, self.height() - 1, self.width(), 1, QColor(255, 255, 255, 32))
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(self._accent)
+        p.drawRoundedRect(QRectF(center - width / 2, self.height() - 2, width, 2), 1, 1)
+        p.end()
+
+    def set_favorites_only(self, enabled: bool):
+        self._buttons[1].setText("Favorites" if enabled else "Playlists")
+        self.update()
 
     def currentIndex(self) -> int:
         return self._group.checkedId()
@@ -894,6 +1011,10 @@ class _SidebarTabs(QFrame):
             return
         self._buttons[index].setChecked(True)
         self.currentChanged.emit(index)
+
+    def set_accent(self, accent: QColor) -> None:
+        self._accent = QColor(accent)
+        self.update()
 
 
 class QueueSidebar(QFrame):
@@ -919,6 +1040,8 @@ class QueueSidebar(QFrame):
         self._autohide_scrollbar = False
         self._animations_enabled = True
         self._marquee_enabled = True
+        self._accent = QColor(theme.ACCENT)
+        self._accent_hi = QColor(theme.ACCENT_HI)
         self._playlists_pane = None
         self._last_counts = (0, 0, False)
 
@@ -969,8 +1092,8 @@ class QueueSidebar(QFrame):
         self.shuffle_btn.setAccessibleName("Shuffle")
         self.shuffle_btn.setCheckable(True)
         self.shuffle_btn.toggled.connect(self.shuffle_toggled)
-        hdr.addWidget(self.header)
         hdr.addWidget(self.folder_btn)
+        hdr.addWidget(self.header)
         hdr.addStretch(1)
         hdr.addWidget(self.shuffle_btn)
         lay.addLayout(hdr)
@@ -1005,7 +1128,7 @@ class QueueSidebar(QFrame):
         self.list.setItemDelegate(self._delegate)
         self.list.viewport().installEventFilter(self)
         self.list.verticalScrollBar().valueChanged.connect(lambda *_: self._on_scroll())
-        self.list.itemClicked.connect(self._on_click)
+        self.list.track_activated.connect(self._on_click)
         self.list.reordered.connect(self.reordered)
         self.list.item_menu_requested.connect(self.item_menu_requested)
         lay.addWidget(self.list, 1)
@@ -1014,12 +1137,23 @@ class QueueSidebar(QFrame):
     def _sync_margins(self):
         right = 12 if self._autohide_scrollbar else 10
         self._tabs_layout.setContentsMargins(8, 8, right, 0)
-        self._queue_layout.setContentsMargins(6, 8 if self._tabs_enabled else 12, right, 2)
+        self._queue_layout.setContentsMargins(6, 8 if self._tabs_enabled else 10, right, 2)
+
+    def set_accent(self, accent: QColor, accent_hi: QColor) -> None:
+        self._accent = QColor(accent) if accent.isValid() else QColor(theme.ACCENT)
+        self._accent_hi = QColor(accent_hi) if accent_hi.isValid() else QColor(theme.ACCENT_HI)
+        self._tabs.set_accent(self._accent_hi)
+        self.shuffle_btn.set_accent(self._accent, self._accent_hi)
+        self._delegate.set_accent(self._accent, self._accent_hi)
+        if self._playlists_pane is not None and hasattr(self._playlists_pane, "set_accent"):
+            self._playlists_pane.set_accent(self._accent, self._accent_hi)
 
     def set_autohide_scrollbar(self, enabled: bool, *, animations: bool | None = None):
         self._autohide_scrollbar = bool(enabled)
         if animations is not None:
             self._animations_enabled = bool(animations)
+            self._delegate.animations = self._animations_enabled
+            self._tabs.set_animations_enabled(self._animations_enabled)
         self._sync_margins()
         self._overlay_scroll.set_enabled(self._autohide_scrollbar, animations=self._animations_enabled)
         if self._playlists_pane is not None:
@@ -1044,12 +1178,18 @@ class QueueSidebar(QFrame):
         else:
             self.header.setText(f"Queue  ({shown}/{total})" if has_query else f"Queue  ({total})")
 
+    def bind_favorites(self, favorites: Favorites):
+        self._delegate.bind_favorites(favorites)
+
     def set_playlists_pane(self, pane, enabled: bool):
         self._tabs_enabled = bool(enabled)
         if pane is not None:
+            self._tabs.set_favorites_only(pane.favorites_only)
             self._playlists_pane = pane
             pane.set_autohide_scrollbar(self._autohide_scrollbar, animations=self._animations_enabled)
             pane.set_marquee_enabled(self._marquee_enabled)
+            if hasattr(pane, "set_accent"):
+                pane.set_accent(self._accent, self._accent_hi)
         if enabled and pane is not None and self._sidebar_pages.indexOf(pane) < 0:
             self._sidebar_pages.addWidget(pane)
         self._tabs_wrap.setVisible(enabled)
@@ -1071,6 +1211,13 @@ class QueueSidebar(QFrame):
 
     def is_playlists_tab(self) -> bool:
         return self._tabs.currentIndex() == 1
+
+    def visible_track_list(self) -> TrackListBase | None:
+        if self.list.isVisible():
+            return self.list
+        if self._playlists_pane is not None:
+            return self._playlists_pane.visible_track_list()
+        return None
 
     def sync_delegate(self) -> None:
         self._delegate.sync()
@@ -1349,10 +1496,13 @@ class QueueSidebar(QFrame):
     def keyPressEvent(self, e):
         win = self.window()
         if e.key() == Qt.Key_Escape and self.search.hasFocus():
-            self.search.clearFocus()
-            if win is not None:
-                win.activateWindow()
-                win.setFocus()
+            if self.search.text():
+                self.search.clear()
+            else:
+                self.search.clearFocus()
+                if win is not None:
+                    win.activateWindow()
+                    win.setFocus()
             e.accept()
             return
         if not self.search.hasFocus() and win is not None and win is not self:
@@ -1439,6 +1589,13 @@ class QueueSidebar(QFrame):
         self._on_scroll()
         return True
 
+    def refresh_tag_rows(self, paths: set[Path]):
+        if self.search.text().strip():
+            self.refresh()
+        else:
+            self.list.refresh_tag_rows(paths, self._tags.get)
+            self._delegate.sync()
+
     def _apply_item_roles(self, it: QListWidgetItem, q_idx: int, path: Path, title: str, artist: str, display: str, is_cur: bool):
         it.setData(Qt.DisplayRole, display)
         it.setData(ROLE_NUM, str(q_idx + 1))
@@ -1448,6 +1605,9 @@ class QueueSidebar(QFrame):
         it.setData(ROLE_MISSING, missing)
         it.setData(ROLE_ARTIST, "File unavailable" if missing else artist)
         it.setData(ROLE_CURRENT, is_cur)
+        tags = self._tags.get(path)
+        dur = fmt_short_duration(tags.duration) if (not missing and tags is not None and tags.duration > 0.0) else ""
+        it.setData(ROLE_DURATION, dur)
 
     def set_data(
         self,
@@ -1480,7 +1640,7 @@ class QueueSidebar(QFrame):
                 if is_cur:
                     cur_visual_row = row
                     target_it = it
-            if len(self.list.selectedItems()) < 2:
+            if not self.list.selectedItems():
                 self._select_without_scroll(target_it)
             if ensure_visible and target_it is not None and not self._row_fully_visible(cur_visual_row):
                 self.list.scrollToItem(target_it, QAbstractItemView.PositionAtCenter)
@@ -1510,7 +1670,7 @@ class QueueSidebar(QFrame):
                 it.setData(ROLE_INDEX, i)
                 self._apply_item_roles(it, i, p, title, artist, display, is_cur)
                 self.list.addItem(it)
-                if len(selected) > 1 and p in selected:
+                if p in selected:
                     it.setSelected(True)
                 if is_cur:
                     cur_visual_row = shown

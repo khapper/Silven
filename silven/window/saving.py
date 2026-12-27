@@ -1,4 +1,4 @@
-"""Контроллер сохранения клипа: копия, замена оригинала, ход экспорта."""
+"""Сохранение клипа и склейки, замена оригинала, ход экспорта."""
 from __future__ import annotations
 
 import logging
@@ -21,56 +21,49 @@ from .. import APP_NAME
 from .. import winintegration as wi
 from ..export import (
     CODEC_NAMES,
-    DENOISE,
-    SHARPEN,
-    SPEED_PRESET,
     Job,
-    Segment,
     audio_kbps_for_retry,
     audio_outputs,
-    available_encoders,
     copy_blocker,
     fmt_bytes,
     fmt_mb,
     has_enhancements,
     next_numbered_name,
     next_suffixed_name,
-    pick_encoder,
     pix_fmt,
     plan,
     retry_scale,
 )
 from ..export.ffmpeg_graph import Plan, hardware_candidates, probe_hardware_encoder
 from ..export.contracts import ExportResult, ExportStatus, PreparedExport
-from ..export.model import HARDWARE_ENCODERS, _PRESET_SPEED, limit_trim_to_source, target_plan
+from ..export.model import HARDWARE_ENCODERS, _PRESET_SPEED, target_plan
 from ..winintegration import (
     TrashCancelled,
     reveal_in_explorer,
 )
-from .export_context import ExportContext
 from .common import same_file
+from .export_builder import prepare_photos
+from .export_context import ExportContext
 
 if TYPE_CHECKING:
+    from ..joinwindow import JoinWindow
     from .ports import SaveHost
 
 log = logging.getLogger("silven.export")
 
 
 class SaveController:
-    """Сохранение клипа: копия, замена оригинала, ход экспорта."""
+    """Запуск и завершение экспорта, включая повторное кодирование и замену файла."""
 
     MAX_TRIES = 2  # повторов, если файл вышел больше лимита
     MAX_GPU_SIZE_TRIES = 3
 
     def __init__(self, host: SaveHost) -> None:
         self.host = host
-        self.custom: dict[str, Any] | None = None
         self.export_ctx: ExportContext | None = None
-        self.last_saved: Path | None = None
         self._after_save: Callable[[], Any] | None = None
         self._after_idle: Callable[[], Any] | None = None
         self._idle_timer: QTimer | None = None
-        self._file_bytes: int = 0
 
     # ======================================================================
     # Монтаж: сохранение
@@ -94,25 +87,12 @@ class SaveController:
         return self._after_idle is not None
 
     @property
-    def source_size(self) -> int:
-        return self._file_bytes
+    def custom(self) -> dict[str, Any] | None:
+        return self.host.export_state.custom
 
-    def update_source_size(self, path: str | None) -> None:
-        try:
-            self._file_bytes = os.path.getsize(path) if path else 0
-        except OSError:
-            self._file_bytes = 0
-
-    def start_join_export(
-        self, job: Job, prepare: Callable[[ExportContext], PreparedExport], on_start: Callable[[], None],
-    ) -> bool:
-        if self.busy:
-            return False
-        context: ExportContext = {"mode": "join", "job": job, "tries": 0}
-        self.export_ctx = context
-        on_start()
-        self.host.exporter.start_prepared(lambda: prepare(context))
-        return True
+    @property
+    def last_saved(self) -> Path | None:
+        return self.host.export_state.last_saved
 
     def finish_after_idle(self) -> None:
         if self._idle_timer is not None:
@@ -127,180 +107,8 @@ class SaveController:
         h._show_edit()
         h.edit.notice_error("Can’t export", text)
 
-    def _make_job(self, src: Path, dst: Path, custom=..., *, cache_only: bool = False) -> Job:
-        """Задача для ffmpeg: правки монтажа + параметры сохранения."""
-        h = self.host
-        st = h.edit_state
-        c = (self.custom if custom is ... else custom) or {}
-        cfg = h.cfg
-        audio_index = h._audio_index()
-        fps = h._num(h.player.get("container-fps")) or h._num(h.player.get("estimated-vf-fps"))
-        w, h_px, _, _ = h._oriented_size()
-        fmt = c.get("fmt", cfg.export_format)  # окно Custom показывает итог до «Apply»
-        tracks = h._audio_tracks()
-        target = c["target_mb"] if "target_mb" in c else (cfg.target_mb or None)
-        clean = (h._clean_flags(len(tracks)) if len(tracks) > 1
-                 else [bool(c.get("clean_voice"))] * len(tracks))
-        enc = self._encode_params(c, cache_only=cache_only)
-        enc["target_mb"] = target if fmt == "mp4" else None
-        job = Job(
-            src=str(src), dst=str(dst),
-            start=st.trim_in or 0.0,
-            end=st.trim_out if st.trim_out is not None else h.duration,
-            slows=[Segment(s.start, s.end, s.speed) for s in st.slows],
-            cuts=list(st.cuts),
-            ramp=cfg.ramp,
-            audio_index=audio_index, fps=fps,
-            audio_count=len(tracks),
-            audio_mode=c.get("audio_mode", cfg.export_audio),
-            audio_meta=[(t.get("lang") or "", t.get("title") or "") for t in tracks],
-            audio_volumes=h._mix_volumes(),
-            slow_audio=cfg.slow_audio,
-            copy=cfg.fast_trim,
-            crop=st.crop, rotate=st.rotate, hflip=st.hflip,
-            fmt=fmt,
-            mute=c.get("mute", st.mute_export),
-            src_size=(w, h_px),
-            voice_clean=clean,
-            **enc,
-        )
-        if (st.trim_in is not None or st.trim_out is not None or st.cuts) and not st.slows and not st.inserts:
-            limit_trim_to_source(job, self.source_size, h.duration)
-        return job
-
-    def _encode_params(self, c: dict, *, cache_only: bool = False) -> dict:
-        """Параметры кодирования: настройки + то, что задано в окне Custom (c)."""
-        h = self.host
-        cfg = h.cfg
-        codec = c.get("codec", cfg.codec)
-        speed = c.get("speed")
-        enc_name = self._encoder(codec, cache_only=cache_only) if cache_only else h._encoder(codec)
-        return dict(
-            crf=c.get("crf", cfg.crf),
-            preset=SPEED_PRESET[speed] if speed else cfg.preset,
-            codec=codec, encoder=enc_name,
-            codec_forced="codec" in c and c["codec"] != cfg.codec,
-            fit_priority=c.get("priority", cfg.fit_priority), fit_fps=float(cfg.fit_fps),
-            fit_speed=speed or cfg.fit_speed,
-            fit_single_pass=cfg.fit_single_pass,
-            h264_encoder=c.get("h264_encoder", cfg.h264_encoder),
-            audio_kbps=c.get("audio_kbps", cfg.fit_audio_kbps),
-            quality_audio_kbps=c.get("audio_kbps", 192),
-            height=c.get("height", 0), out_fps=float(c.get("fps", 0)),
-            ten_bit=c.get("ten_bit", cfg.export_ten_bit),
-            denoise=c.get("denoise", "off"), sharpen=c.get("sharpen", False),
-            stabilize=c.get("stabilize", False), loudnorm=c.get("loudnorm", False),
-            mp3_kbps=c.get("mp3_kbps", 0),
-            gif_width=c.get("gif_width", 480), gif_fps=c.get("gif_fps", 15),
-        )
-
-    def _output_template(self, dst: Path) -> Job:
-        """Параметры сохранения без правок конкретного файла — для склейки (всегда MP4)."""
-        h = self.host
-        c = self.custom or {}
-        target = c["target_mb"] if "target_mb" in c else (h.cfg.target_mb or None)
-        return Job(src="", dst=str(dst), start=0.0, end=0.0, fmt="mp4", target_mb=target,
-                   copy=h.cfg.fast_trim, **self._encode_params(c))
-
-    # --- окно Custom ---------------------------------------------------------------
-    def open_custom_export(self, allow_idle: bool = False) -> None:
-        from ..exportdialog import ExportDialog
-
-        h = self.host
-        if h.idle and not allow_idle:
-            return
-        dialog = ExportDialog(h)
-        dialog.exec()
-        dialog.deleteLater()
-
-    def apply_custom(self, values: dict, fmt: str, audio_mode: str, mute: bool) -> None:
-        """Параметры из окна Custom действуют поверх настроек до «Reset to settings»."""
-        self.custom = dict(values)
-        self._apply_shared(fmt, audio_mode, mute)
-        self._custom_changed()
-
-    def reset_custom(self) -> None:
-        if self.clear_custom():
-            self.host.player.osd("Export: back to Settings")
-
-    def clear_custom(self) -> bool:
-        if self.custom is None:
-            return False
-        self.custom = None
-        self._custom_changed()
-        return True
-
-    def save_custom_defaults(self, values: dict, fmt: str, audio_mode: str, mute: bool) -> None:
-        """«Save as Defaults»: то, что есть в настройках, записать туда; остальное в Custom."""
-        h = self.host
-        cfg, v = h.cfg, values
-        if fmt == "mp4":
-            cfg.set("codec", v["codec"])
-            if "h264_encoder" in v:
-                cfg.set("h264_encoder", v["h264_encoder"])
-            if "ten_bit" in v:
-                cfg.set("export_ten_bit", v["ten_bit"])
-        cfg.set("crf", v["crf"])
-        cfg.set("target_mb", float(v["target_mb"] or 0))
-        cfg.set("fit_speed", v["speed"])
-        cfg.set("preset", SPEED_PRESET[v["speed"]])
-        cfg.set("fit_priority", v["priority"])
-        if v["target_mb"]:
-            cfg.set("fit_audio_kbps", v["audio_kbps"])
-        extras = (any(v.get(k) for k in ("height", "fps", "sharpen", "stabilize", "loudnorm",
-                                         "clean_voice", "mp3_kbps"))
-                  or v.get("denoise", "off") != "off" or not v.get("ten_bit", True)
-                  or v.get("gif_width", 480) != 480 or v.get("gif_fps", 15) != 15
-                  or (not v.get("target_mb") and v.get("audio_kbps", 192) != 192))
-        self.custom = dict(v) if extras else None
-        self._apply_shared(fmt, audio_mode, mute)
-        if h.editing.existing_panel is not None:
-            h.edit.set_export(target=cfg.target_mb or None)
-        self._custom_changed()
-
-    def _apply_shared(self, fmt: str, audio_mode: str, mute: bool) -> None:
-        """Формат, дорожки и «без звука» — общие с кнопками панели монтажа."""
-        h = self.host
-        st = h.edit_state
-        if fmt != h.cfg.export_format:
-            h._set_format(fmt)
-        if audio_mode != h.cfg.export_audio:
-            h._set_audio_mode(audio_mode)
-        if mute != st.mute_export:
-            h._set_mute(mute)
-            if h.editing.existing_panel is not None:
-                h.edit.set_export(mute=mute)
-
-    def _custom_changed(self) -> None:
-        h = self.host
-        self._apply_custom_preview()
-        h._apply_audio_preview()  # очистка голоса у файла с одной дорожкой
-        h._update_summary()
-        h.joining.update_summary_if_open()
-
-    def _apply_custom_preview(self) -> None:
-        """Шумодав и резкость видны в плеере сразу."""
-        h = self.host
-        c = (self.custom or {}) if h._preview_on() else {}
-        chain = []
-        if c.get("denoise") == "light":
-            chain.append(DENOISE["light"])
-        if c.get("sharpen"):
-            chain.append(SHARPEN)
-        h.player.set_enhance_preview(",".join(chain))
-
-    def _encoder(self, codec: str, *, cache_only: bool = False) -> str:
-        """Кодировщик ffmpeg для кодека ("" — в этом ffmpeg такого нет или ffmpeg не найден)."""
-        h = self.host
-        ff = h._ffmpeg_path()
-        if not ff:
-            return ""
-        if cache_only and hasattr(available_encoders, "cache_info"):
-            from ..export.ffmpeg_graph import cached_available_encoders
-
-            avail = cached_available_encoders(ff)
-            return (pick_encoder(codec, avail) or "") if avail is not None else ""
-        return pick_encoder(codec, available_encoders(ff)) or ""
+    def _make_job(self, src: Path, dst: Path) -> Job:
+        return self.host.export_builder.make_job(src, dst)
 
     @staticmethod
     def _missing_codec_message(job: Job, where: str) -> str | None:
@@ -317,10 +125,6 @@ class SaveController:
             return False
         self._fail(err)
         return True
-
-    def _audio_index(self) -> int | None:
-        """Номер звуковой дорожки для ffmpeg (0 — первая)."""
-        return self.host.audio_mixer.audio_index()
 
     def open_ffmpeg_terminal(self) -> None:
         """Консоль с ffmpeg программы: папка открытого видео, его путь — в %IN%."""
@@ -437,12 +241,11 @@ class SaveController:
         h = self.host
         st = h.edit_state
         exporter = h.exporter
-        main = h.joining.capture_piece()
-        prepare_photos = h.joining.prepare_photos
+        main = h.export_builder.capture_piece()
         inserts = tuple(st.inserts)
-        out = self._output_template(out_path)
+        out = h.export_builder.output_template(out_path)
         out.mute = st.mute_export
-        opts = h._insert_options()
+        opts = h.export_builder.insert_options()
         audio_mode = (self.custom or {}).get("audio_mode", h.cfg.export_audio)
         if audio_mode in ("one", "mix") and opts.audio == "separate":
             opts.audio = "mix"
@@ -470,6 +273,83 @@ class SaveController:
         self.export_ctx = ctx
         h.edit.notice_busy(busy)
         exporter.start_prepared(prepare)
+
+    # --- сохранение склейки -----------------------------------------------------------
+    def save_joined(self, w: JoinWindow) -> None:
+        from copy import deepcopy
+
+        from .. import join
+
+        h = self.host
+        if w.importing:
+            w.set_status("Wait for the current files to finish loading")
+            return
+        if self.busy:
+            w.set_status("Wait for the current export to finish", bad=True)
+            return
+        pieces, opts = deepcopy(w.pieces), deepcopy(w.opts)
+        if not pieces:
+            return
+        ff = h._ffmpeg_path()
+        if not ff:
+            w.done("ffmpeg was not found. Run setup.bat again — it will download it.", False)
+            return
+        folder = self._clips_folder()
+        if folder is None:
+            return
+        out = h.export_builder.output_template(Path("joined.mp4"))
+        if err := self._missing_codec_message(out, "Export Settings"):
+            w.done(err, False)
+            return
+        auto_number = h.cfg.auto_number
+        exporter = h.exporter
+
+        def prepare() -> PreparedExport:
+            workdir = tempfile.mkdtemp(prefix="silven-join-")
+            ctx["workdir"] = workdir
+            photos = prepare_photos(pieces, workdir, exporter.check_cancelled)
+            sigs = []
+            if all(p.is_whole() and not p.missing() for p in pieces) and opts.transition == "cut":
+                for piece in pieces:
+                    exporter.check_cancelled()
+                    sigs.append(join.probe(ff, piece.path, cancel_event=exporter.cancel_event)["signature"])
+            exporter.check_cancelled()
+            out.dst = str(folder / "joined.mp4")
+            ext = join.plan(ff, pieces, opts, out, workdir, photos, sigs).ext
+            stem = f"{Path(pieces[0].path).stem} joined"
+            dst = next_numbered_name(folder, ext) if auto_number else next_suffixed_name(folder, stem, ext)
+            out.dst = str(dst)
+
+            def replan(job=out):
+                return join.plan(ff, pieces, opts, job, workdir, photos, sigs)
+
+            ctx.update(dst=dst, replan=replan)
+            if out.target_mb:
+                ctx["budget_job"] = join.output_job(pieces, opts, out)[0]
+            self.set_export_output(out, dst, ctx)
+            return self.prepare_hardware_export(ff, out, replan(), replan, ctx)
+
+        # Диалог выбора папки мог запустить вложенный цикл событий.
+        if self.busy:
+            w.set_status("Wait for the current export to finish", bad=True)
+            return
+        ctx: ExportContext = {"mode": "join", "job": out, "tries": 0, "join_window": w}
+        self.export_ctx = ctx
+        w.busy(f"Joining {len(pieces)} pieces…")
+        exporter.start_prepared(prepare)
+
+    def _join_finished(self, ctx: ExportContext, result: ExportResult) -> None:
+        w = ctx["join_window"]
+        if not result.ok:
+            w.done("Join stopped." if result.status is ExportStatus.CANCELLED
+                   else f"Join failed: {result.message}", False)
+            return
+        dst = Path(ctx["dst"])
+        size = fmt_bytes(dst.stat().st_size) if dst.exists() else ""
+        details = [size, ctx.get("over"), ctx.get("encoder_note")]
+        w.done("  ·  ".join([f"Saved {dst.name}", *(detail for detail in details if detail)]),
+               True, can_reveal=True)
+        self._record_saved(dst, f"Saved {dst.name}", update_nav=True)
 
     def _start_planned_export(self, ff: str, job: Job, prepare_paths, show_edit: bool = False) -> None:
         """Спланировать экспорт с учётом итогового расширения и запустить Exporter."""
@@ -673,7 +553,7 @@ class SaveController:
     def _on_export_progress(self, fraction: float) -> None:
         h = self.host
         if self.export_ctx and self.export_ctx.get("mode") == "join":
-            h.join_window().set_progress(fraction)
+            self.export_ctx["join_window"].set_progress(fraction)
         else:
             h.edit.set_progress(fraction)
 
@@ -684,7 +564,7 @@ class SaveController:
         text = f"Encoding · {encoder}"
         h = self.host
         if ctx["mode"] == "join":
-            h.join_window().busy(text)
+            ctx["join_window"].busy(text)
         else:
             h.edit.notice_busy(text, passes=passes)
 
@@ -720,7 +600,7 @@ class SaveController:
             if result.ok and not ok:
                 result = ExportResult(ExportStatus.FAILED, message)
         if ctx["mode"] == "join":
-            h._join_finished(ctx, result)
+            self._join_finished(ctx, result)
             return
         if not result.ok:
             self._after_save = None
@@ -883,7 +763,7 @@ class SaveController:
         self.export_ctx = ctx
         text = f"{fmt_bytes(size)} is over {limit_text} - encoding again a bit smaller"
         if ctx["mode"] == "join":
-            h.join_window().busy(text)
+            ctx["join_window"].busy(text)
         else:
             h.edit.notice_busy(text, passes=len(pl.commands))
         h.exporter.start(pl.commands, pl.duration, str(ctx["out"]))
@@ -892,8 +772,8 @@ class SaveController:
     def _finish_replace(self, ctx) -> None:
         h = self.host
         src, tmp, final = ctx["src"], ctx["tmp"], ctx["final"]
-        if same_file(str(src), h.current_path) and h.editing.thumbs is not None:
-            h.editing.thumbs.cancel_running()
+        if same_file(str(src), h.current_path):
+            h.cancel_thumbnails()
         expected_sig = ctx.get("src_sig")
         if expected_sig is not None and self._file_sig(src) != expected_sig:
             self._keep_as_copy(ctx, "The original changed on disk during export and was kept")
@@ -1021,17 +901,17 @@ class SaveController:
     def _record_saved(self, path: Path, title: str, update_nav: bool = False) -> None:
         """Общие действия после записи файла: запомнить путь, показать OSD и открыть в Проводнике."""
         h = self.host
-        self.last_saved = Path(path)
+        h.export_state.last_saved = Path(path)
         if update_nav:
             h._update_file_nav()
         h.player.osd(title, 2500)
         if h.cfg.reveal_after_save:
-            reveal_in_explorer(self.last_saved)
+            reveal_in_explorer(path)
 
     def _saved_elsewhere(self, path: Path, title: str, detail: str = "") -> None:
         """Файл записан, но в плеере уже открыт другой."""
         h = self.host
-        if h.editing.existing_panel is not None:
+        if h.existing_edit is not None:
             h.edit.notice_done(title, detail, can_reveal=True)
         self._record_saved(path, title)
 

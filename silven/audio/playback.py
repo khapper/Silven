@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QObject, QTimer, Signal
 
 from .. import theme
 from ..widgets.common import fmt_time
@@ -18,10 +17,13 @@ if TYPE_CHECKING:
     from .ports import PlaybackHost
 
 
-class AudioPlaybackController:
+class AudioPlaybackController(QObject):
     """Координирует загрузку треков, очередь, шафл/повтор, события mpv и перемотку."""
 
+    track_cleared = Signal()
+
     def __init__(self, host: PlaybackHost):
+        super().__init__(host.as_widget())
         self.host = host
         self.duration = 0.0
         self.repeat_mode = "all"  # off | all | one
@@ -37,7 +39,7 @@ class AudioPlaybackController:
         self._file_check = 0
         self._pending_track_load: tuple[Path, float | None, bool] | None = None
         self._last_track_switch_ts = 0.0
-        self._track_load_timer = QTimer(host.as_widget(), singleShot=True, interval=55)
+        self._track_load_timer = QTimer(self, singleShot=True, interval=55)
         self._track_load_timer.timeout.connect(self._flush_track_load)
 
     def set_scrubbing(self, value: bool) -> None:
@@ -56,6 +58,7 @@ class AudioPlaybackController:
 
     def set_paused_ui(self, paused: bool) -> None:
         self.paused = bool(paused)
+        self.host.saved_playlists.set_paused(self.paused)
         self.host.play_btn.setText(theme.icon("play" if self.paused else "pause"))
         if hasattr(self.host, "mini_pane"):
             self.host.mini_pane.set_paused(self.paused)
@@ -67,11 +70,7 @@ class AudioPlaybackController:
         active = self.host.saved_playlists.active_id
         if active:
             return f"saved:{active}"
-        if self.host.playlist._playlist_file is not None:
-            return f"m3u:{os.path.normcase(str(self.host.playlist._playlist_file))}"
-        if self.host.playlist._playlist_folder is not None:
-            return f"dir:{os.path.normcase(str(self.host.playlist._playlist_folder))}"
-        return ""
+        return self.host.playlist.source_key()
 
     def persist_queue_state(self) -> None:
         settings = self.host.qsettings()
@@ -104,30 +103,7 @@ class AudioPlaybackController:
             return None
         if not isinstance(saved_paths, list) or not saved_paths:
             return None
-        by_key = {_norm_path_key(p): p for p in pl.ordered_queue}
-        restored: list[Path] = []
-        seen: set[str] = set()
-        for item in saved_paths:
-            if not isinstance(item, str) or not item:
-                continue
-            key = _norm_path_key(item)
-            if key in by_key and key not in seen:
-                seen.add(key)
-                restored.append(by_key[key])
-        if not restored:
-            return None
-        for p in pl.ordered_queue:
-            key = _norm_path_key(p)
-            if key not in seen:
-                seen.add(key)
-                restored.append(p)
-        pl.queue = restored
-        if target_track is not None:
-            tkey = _norm_path_key(target_track)
-            for idx, p in enumerate(restored):
-                if _norm_path_key(p) == tkey:
-                    return idx
-        return 0
+        return pl.restore_shuffle_order(saved_paths, target_track)
 
     def load_tracks(
         self,
@@ -168,7 +144,11 @@ class AudioPlaybackController:
                 self.host.queue_panel.search.clear()
                 self.host.queue_panel.search.blockSignals(False)
         if chosen >= 0:
-            self.index_queue_tags(self.host.playlist.ordered_queue)
+            # Сначала строки рядом с текущим треком и начало списка, в том числе в шафле.
+            queue = self.host.queue
+            start = max(0, chosen - 10)
+            priority = queue[start:chosen + 12] + queue[:16]
+            self.index_queue_tags(list(dict.fromkeys([*priority, *self.host.playlist.ordered_queue])))
             if self._play_first_available(range(chosen, len(self.host.queue)), paused=paused):
                 return
             if self._play_first_available(range(chosen), paused=paused):
@@ -241,12 +221,12 @@ class AudioPlaybackController:
         self.host.undo_notice_widget().hide()
         current = self.host.current_path
         pl = self.host.playlist
-        pl.queue, pl.ordered_queue, old, active = self.undo_queue.pop()
+        queue, ordered, old, active = self.undo_queue.pop()
+        kept_current = pl.restore_removed_tracks(queue, ordered)
         self.host.saved_playlists.set_active(active, remember_path=(current or old) if active else None)
         self.persist_queue_state()
         self.index_queue_tags(pl.queue)
-        if current in pl.queue:
-            pl.index = pl.queue.index(current)
+        if kept_current:
             multi = len(pl.queue) > 1
             self.host.prev_btn.setEnabled(True)
             self.host.next_btn.setEnabled(multi)
@@ -307,13 +287,15 @@ class AudioPlaybackController:
         self.duration = 0.0
         self.host.seek.setRange(0, 0)
         self.update_time_labels(0.0)
+        self.host.sync_favorite()
         self.host.tags_btn.setEnabled(False)
+        self.host.tags_btn.set_reveal(0.0)
         self.host.prev_btn.setEnabled(bool(self.host.queue))
         self.host.next_btn.setEnabled(bool(self.host.queue))
         self.host.track_meta.clear_display()
         self.set_paused_ui(True)
         self.host.setWindowTitle("Audio")
-        self.host.mini_ctrl.sync_from_current()
+        self.track_cleared.emit()
         self.sync_queue_sidebar(force_rebuild=True)
 
     def selected_rows(self) -> list[int]:
@@ -340,10 +322,13 @@ class AudioPlaybackController:
 
         self.host.playlist.check_files(paths, ready, explicit=remove)
 
-    def _on_queue_tags_indexed(self) -> None:
-        if not self.host.is_closing() and hasattr(self.host, "queue_panel") and self.host.queue_panel.isVisible():
-            self.sync_queue_sidebar()
-        self.host.saved_playlists.on_tags_updated()
+    def _on_queue_tags_indexed(self, paths: set[Path]) -> None:
+        if self.host.is_closing():
+            return
+        if self.host.current_path in paths:
+            self.host.track_meta.refresh_track_labels()
+        self.host.queue_panel.refresh_tag_rows(paths)
+        self.host.saved_playlists.on_tags_updated(paths)
 
     def index_queue_tags(self, paths: list[Path]) -> None:
         """Быстро проиндексировать только текстовые теги всей очереди в фоне (0 байт картинок в кэше)."""
@@ -396,6 +381,7 @@ class AudioPlaybackController:
         self.host.seek.setRange(0, 0)
         self.host.time_l.setText("0:00")
         self.host.time_r.setText("0:00")
+        self.host.sync_favorite()
         self.host.tags_btn.setEnabled(True)
         multi = len(self.host.queue) > 1
         self.host.prev_btn.setEnabled(multi or self.host.current_path is not None)
@@ -409,7 +395,7 @@ class AudioPlaybackController:
         if start is None and self._startup_resume_eligible:
             self._startup_resume_eligible = False
             if getattr(self.host.cfg, "audio_resume_playback", False):
-                from ..window.queue_store import load_last_position
+                from ..resume import load_last_position
 
                 saved = load_last_position(self.host.qsettings(), "audio", p)
                 if saved > 0.0:
@@ -519,6 +505,11 @@ class AudioPlaybackController:
                 self.update_time_labels(pos)
         elif name == "duration":
             self.duration = float(value or 0.0)
+            if self.duration > 0.0 and self.host.current_path is not None:
+                cached = self.host.cached_tags(self.host.current_path)
+                if cached is not None and cached.duration <= 0.0:
+                    cached.duration = self.duration
+                    self.sync_queue_sidebar()
             self.host.track_meta.refresh_caption_for_duration()
             self.host.seek.setRange(0, int(round(self.duration * 1000)))
             cur_pos = min(self.duration, max(0.0, self.host.seek.value() / 1000.0)) if self.duration > 0 else 0.0
@@ -717,7 +708,7 @@ class AudioPlaybackController:
             and self._pending_track_load is None
             and same_track_path(self.host.engine.get("path", None), path)
         ):
-            from ..window.queue_store import save_last_position
+            from ..resume import save_last_position
 
             cur_pos = self.host.engine.get("time-pos", None)
             save_last_position(self.host.qsettings(), "audio", path, cur_pos, self.duration)
@@ -725,11 +716,3 @@ class AudioPlaybackController:
     def shutdown(self) -> None:
         self._track_load_timer.stop()
         self._pending_track_load = None
-
-
-def _norm_path_key(path: Path | str) -> str:
-    """Нормализовать путь для сопоставления в шафле без падения на OSError."""
-    try:
-        return os.path.normcase(str(Path(path).resolve()))
-    except OSError:
-        return os.path.normcase(str(path))

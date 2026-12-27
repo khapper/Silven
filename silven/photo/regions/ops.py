@@ -93,13 +93,19 @@ def heal_region(image: QImage, path: QPainterPath, *, cancel: Event | None = Non
     return result
 
 
-def cut_selection(image: QImage, path: QPainterPath) -> tuple[QImage, QImage, QPoint]:
+def cut_selection(image: QImage, path: QPainterPath, *, mask=None) -> tuple[QImage, QImage, QPoint]:
     """Return the cleared layer, selected fragment and original fragment origin."""
-    bounds = path.boundingRect().toAlignedRect().intersected(image.rect())
-    if bounds.isEmpty():
-        return QImage(), QImage(), QPoint()
-    mask = _mask(path, bounds)
-    if mask.isNull():
+    if mask is not None and not mask.is_empty():
+        bounds = mask.bounds().intersected(image.rect())
+        if bounds.isEmpty():
+            return QImage(), QImage(), QPoint()
+        alpha_mask = mask.alpha_image(bounds)
+    else:
+        bounds = path.boundingRect().toAlignedRect().intersected(image.rect())
+        if bounds.isEmpty():
+            return QImage(), QImage(), QPoint()
+        alpha_mask = _mask(path, bounds)
+    if alpha_mask.isNull():
         return QImage(), QImage(), QPoint()
     result = image.convertToFormat(QImage.Format_ARGB32_Premultiplied).copy()
     fragment = result.copy(bounds)
@@ -107,11 +113,11 @@ def cut_selection(image: QImage, path: QPainterPath) -> tuple[QImage, QImage, QP
         return QImage(), QImage(), QPoint()
     painter = QPainter(fragment)
     painter.setCompositionMode(QPainter.CompositionMode_DestinationIn)
-    painter.drawImage(0, 0, mask)
+    painter.drawImage(0, 0, alpha_mask)
     painter.end()
     painter = QPainter(result)
     painter.setCompositionMode(QPainter.CompositionMode_DestinationOut)
-    painter.drawImage(bounds.topLeft(), mask)
+    painter.drawImage(bounds.topLeft(), alpha_mask)
     painter.end()
     return result, fragment, bounds.topLeft()
 

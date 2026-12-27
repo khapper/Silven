@@ -5,7 +5,8 @@ from PySide6.QtCore import QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
 
 from .. import theme
-from .draw import DRAW_TOOLS, SHAPE_TOOLS, TextBox, paint_live_shape, paint_text_box
+from .interaction.tool_specs import is_paint_cursor_tool
+from .draw import SHAPE_TOOLS, TextBox, paint_live_shape, paint_text_box
 from .common import TRANSLUCENT, has_transparent_pixels, pkg_attr
 from .ports import PhotoCanvasPaintHost
 
@@ -258,7 +259,7 @@ class PhotoCanvasPainter:
     def _paint_tool_cursor(self, p, s, pure) -> None:
         h = self.host
         hover_pos = h.interaction.hover_pos
-        if pure or hover_pos is None or h.image.isNull():
+        if pure or hover_pos is None or h.image.isNull() or h.interaction.space_pan or h.interaction.drag is not None:
             return
         show_pick_loupe = h.active_tool == "eyedropper" or h.interaction.is_quick_pick_held()
         if show_pick_loupe:
@@ -298,11 +299,16 @@ class PhotoCanvasPainter:
             return
 
         if (
-            h.active_tool in ("eraser", "restore", *DRAW_TOOLS)
+            is_paint_cursor_tool(h.active_tool)
             or (h.interaction.is_size_preview_active() and h.active_tool in SHAPE_TOOLS)
         ):
             size_val = h.editor.shape_width if h.active_tool in SHAPE_TOOLS else h.editor.brush_size
-            diam = max(4.0, size_val * s)
+            diam = size_val * s
+            if h.active_tool == "heal":
+                regions = h.regions_if_created()
+                if regions is not None:
+                    diam = regions.heal_screen_diameter()
+            diam = max(4.0, diam)
             p.setRenderHint(QPainter.Antialiasing)
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(QColor(0, 0, 0, 170), 2.5))
@@ -314,10 +320,15 @@ class PhotoCanvasPainter:
                     h.editor.brush_color.blue(),
                     230,
                 )
+            elif h.active_tool == "heal":
+                ring_col = QColor(95, 225, 255, 245)
             elif h.active_tool == "restore":
                 ring_col = QColor(48, 209, 88, 230)
             else:
                 ring_col = QColor(255, 255, 255, 220)
+            if ring_col.lightness() < 90:
+                p.setPen(QPen(QColor(255, 255, 255, 215), 2.5))
+                p.drawEllipse(hover_pos, diam * 0.5, diam * 0.5)
             p.setPen(QPen(ring_col, 1.3))
             p.drawEllipse(hover_pos, diam * 0.5, diam * 0.5)
 

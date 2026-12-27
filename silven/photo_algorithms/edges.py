@@ -1,8 +1,110 @@
 """Обработка масок и границ в рабочем потоке. Зависимости нужны только инструментам."""
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF
+from dataclasses import dataclass
+from enum import Enum
+import math
+from threading import Lock
+
+from PySide6.QtCore import QPoint, QPointF
 from PySide6.QtGui import QImage, QPainterPath
+
+DEFAULT_TOLERANCE = 32
+FRINGE_LEVELS = 216
+SAMPLE_SIZES = (1, 3, 5)
+_DIST_CACHE_MIN_PIXELS = 512 * 512
+_DIST_CACHE_LOCK = Lock()
+_DIST_CACHE: tuple[tuple, object] | None = None
+
+
+@dataclass(frozen=True)
+class WandSelection:
+    """Результат Magic Wand с контуром QPainterPath и компактной 8-битной маской покрытия."""
+
+    path: QPainterPath
+    mask: QImage
+    origin: QPoint
+
+    def isEmpty(self) -> bool:
+        return self.path.isEmpty() and self.mask.isNull()
+
+
+def clear_distance_cache() -> None:
+    """Сбросить одноэлементный кэш карты цветовых расстояний (4K/8K)."""
+    global _DIST_CACHE
+    with _DIST_CACHE_LOCK:
+        _DIST_CACHE = None
+
+
+def average_seed_color(rgba, seed, sample_size: int, np):
+    """Усреднение seed по квадрату sample_size×sample_size с весом по альфе (PhotoCraft #11777).
+
+    Возвращает копию цвета с альфой самого кликнутого пикселя.
+    Если sample_size <= 1 или в окне нет непрозрачных пикселей — возвращает сам пиксель.
+    """
+    clicked = rgba[seed.y(), seed.x()].copy()
+    size = int(sample_size)
+    if size <= 1 or clicked[3] == 0:
+        return clicked
+    half = size // 2
+    h, w = rgba.shape[:2]
+    y0 = max(0, seed.y() - half)
+    y1 = min(h, seed.y() + half + 1)
+    x0 = max(0, seed.x() - half)
+    x1 = min(w, seed.x() + half + 1)
+    patch = rgba[y0:y1, x0:x1]
+    weights = patch[..., 3].astype(np.int64)
+    total_w = int(weights.sum())
+    if total_w <= 0:
+        return clicked
+    avg = clicked.copy()
+    for c in range(3):
+        avg[c] = np.uint8(max(0, min(255, round(int((patch[..., c].astype(np.int64) * weights).sum()) / total_w))))
+    return avg
+
+
+class ColorDistance(Enum):
+    """Метрика цветового расстояния для 8-битного RGBA (по PhotoCraft selection.rs)."""
+
+    LARGEST_CHANNEL = "largest_channel"
+    SPREAD = "spread"
+    HALVED_PAIRS = "halved_pairs"
+
+
+class WandBound(Enum):
+    """Правило включения граничного значения допуска (по PhotoCraft selection.rs)."""
+
+    AT_MOST = "at_most"
+    BELOW = "below"
+
+
+class MatchRule(Enum):
+    """Правило сравнения альфы и цвета для инструментов областей."""
+
+    WAND = "wand"
+    BUCKET_VISIBLE = "bucket_visible"
+    BUCKET_BAND = "bucket_band"
+
+
+def wand_max_diff(tolerance: float | int, bound: WandBound = WandBound.AT_MOST) -> int:
+    """Максимальная допустимая целочисленная разница каналов (0..255)."""
+    tol = float(tolerance)
+    if bound is WandBound.BELOW:
+        if math.isnan(tol) or tol <= 1.0:
+            return 0
+        if tol >= 256.0:
+            return 255
+        return math.ceil(tol) - 1
+    if math.isnan(tol) or tol <= 0.0:
+        return 0
+    return max(0, min(255, math.floor(tol + 1e-3)))
+
+
+def fringe_coverage(over, alpha, np):
+    """Покрытие (0..255) однопиксельной каймы Anti-alias (PhotoCraft #11776)."""
+    safe_over = np.maximum(over, 0).astype(np.int32)
+    safe_alpha = np.clip(alpha, 0, 255).astype(np.int32)
+    return ((np.maximum(FRINGE_LEVELS - safe_over, 0) * safe_alpha + FRINGE_LEVELS // 2) // FRINGE_LEVELS).astype(np.uint8)
 
 
 def _libraries():
@@ -21,30 +123,98 @@ def _pixels(image, np):
 # Adapted from PhotoCraft 0.24.6, crates/algo/src/{selection,erase,magnetic}.rs.
 # Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
 # MIT license: silven/assets/PhotoCraft-LICENSE.txt.
-def _distance(pixels, key, np):
-    r, g, b = (np.subtract(pixels[..., c], key[c], dtype=np.int16) for c in range(3))
-    hi = np.maximum(np.maximum(r, g), np.maximum(b, 0))
-    lo = np.minimum(np.minimum(r, g), np.minimum(b, 0))
-    opaque = (pixels[..., 3] == 255) & (key[3] == 255)
-    return np.where(opaque, hi - lo, np.maximum(hi, -lo))
+def _distance(pixels, key, np, *, metric: ColorDistance = ColorDistance.SPREAD):
+    """Расстояние цвета между пикселями и seed по выбранной метрике (без переполнения uint8)."""
+    key_r, key_g, key_b, key_a = (int(key[c]) for c in range(4))
+    p_r = pixels[..., 0].astype(np.int16)
+    p_g = pixels[..., 1].astype(np.int16)
+    p_b = pixels[..., 2].astype(np.int16)
+    dr = p_r - key_r
+    dg = p_g - key_g
+    db = p_b - key_b
+    largest = np.maximum(np.maximum(np.abs(dr), np.abs(dg)), np.abs(db))
+    if metric is ColorDistance.LARGEST_CHANNEL or key_a != 255:
+        return largest
+    if metric is ColorDistance.SPREAD:
+        hi = np.maximum(np.maximum(dr, dg), np.maximum(db, np.int16(0)))
+        lo = np.minimum(np.minimum(dr, dg), np.minimum(db, np.int16(0)))
+        return np.where(pixels[..., 3] == 255, hi - lo, largest)
+    # HALVED_PAIRS: деление вниз (// 2) на знаковом int16 совпадает с div_euclid(2) в Rust.
+    p01 = (p_r - p_g) // 2
+    p12 = (p_g - p_b) // 2
+    p20 = (p_b - p_r) // 2
+    k01 = (key_r - key_g) // 2
+    k12 = (key_g - key_b) // 2
+    k20 = (key_b - key_r) // 2
+    pairs = np.maximum(np.maximum(np.abs(p01 - k01), np.abs(p12 - k12)), np.abs(p20 - k20))
+    halved = np.maximum(largest, (pairs * np.int16(2)).astype(np.int16))
+    return np.where(pixels[..., 3] == 255, halved, largest)
 
 
-def _matching_pixels(pixels, key, limit, cv2):
-    # The channel bounds are sufficient for translucent pixels. For opaque
-    # pairs also bound the spread between the largest and smallest RGB deltas.
-    if limit == 255:
-        return cv2.inRange(pixels, (0, 0, 0, 1), (255, 255, 255, 255))
-    low = tuple(max(int(value) - limit, int(i == 3)) for i, value in enumerate(key))
-    high = tuple(min(int(value) + limit, 255) for value in key)
-    matches = cv2.inRange(pixels, low, high)
-    if not limit or key[3] != 255 or all(value == 255 for value in key[:3]) or not any(key[:3]):
+def _matching_pixels(
+    pixels,
+    key,
+    limit: int,
+    cv2,
+    np,
+    *,
+    metric: ColorDistance = ColorDistance.SPREAD,
+    rule: MatchRule = MatchRule.WAND,
+):
+    key_r, key_g, key_b, key_a = (int(key[c]) for c in range(4))
+    if key_a == 0:
+        if rule is MatchRule.WAND:
+            low = (max(key_r - limit, 0), max(key_g - limit, 0), max(key_b - limit, 0), 0)
+            high = (min(key_r + limit, 255), min(key_g + limit, 255), min(key_b + limit, 255), limit)
+            matches = cv2.inRange(pixels, low, high)
+            matches[pixels[..., 3] == 0] = 255
+            return matches
+        return np.where(pixels[..., 3] == 0, 255, 0).astype(np.uint8)
+
+    if rule is MatchRule.BUCKET_VISIBLE:
+        if limit == 255:
+            return cv2.inRange(pixels, (0, 0, 0, 1), (255, 255, 255, 255))
+        low = (max(key_r - limit, 0), max(key_g - limit, 0), max(key_b - limit, 0), 1)
+        high = (min(key_r + limit, 255), min(key_g + limit, 255), min(key_b + limit, 255), 255)
+        matches = cv2.inRange(pixels, low, high)
+    elif rule is MatchRule.BUCKET_BAND:
+        low_a = 1 if key_a != 255 else max(key_a - limit, 0)
+        low = (max(key_r - limit, 0), max(key_g - limit, 0), max(key_b - limit, 0), low_a)
+        high = (min(key_r + limit, 255), min(key_g + limit, 255), min(key_b + limit, 255), 255)
+        matches = cv2.inRange(pixels, low, high)
+        alpha = pixels[..., 3]
+        if key_a != 255:
+            same_rgb = (
+                (pixels[..., 0] == key_r)
+                & (pixels[..., 1] == key_g)
+                & (pixels[..., 2] == key_b)
+                & (alpha > 0)
+            )
+            in_band = np.abs(alpha.astype(np.int16) - key_a) <= limit
+            matches[(matches > 0) & ~in_band] = 0
+            matches[same_rgb] = 255
+        else:
+            matches[np.abs(alpha.astype(np.int16) - key_a) > limit] = 0
+    else:
+        low = tuple(max(int(value) - limit, 0) for value in key)
+        high = tuple(min(int(value) + limit, 255) for value in key)
+        matches = cv2.inRange(pixels, low, high)
+
+    if not limit or key_a != 255 or metric is ColorDistance.LARGEST_CHANNEL:
         return matches
-    red, green, blue, alpha = cv2.split(pixels)
-    r = cv2.subtract(red, int(key[0]), dtype=cv2.CV_16S)
-    g = cv2.subtract(green, int(key[1]), dtype=cv2.CV_16S)
-    b = cv2.subtract(blue, int(key[2]), dtype=cv2.CV_16S)
-    spread = cv2.max(cv2.max(r, g), b) - cv2.min(cv2.min(r, g), b)
-    matches[(alpha == 255) & (spread > limit)] = 0
+    # Для SPREAD у чисто белого/чёрного seed все разности одного знака (spread == largest).
+    # Для HALVED_PAIRS такой шорткат неверен из-за округления отрицательных разностей вниз.
+    if metric is ColorDistance.SPREAD and ((key_r == 255 and key_g == 255 and key_b == 255) or (key_r == 0 and key_g == 0 and key_b == 0)):
+        return matches
+    alpha = pixels[..., 3]
+    cand = (matches > 0) & (alpha == 255)
+    if not np.any(cand):
+        return matches
+    yy, xx = np.nonzero(cand)
+    dist = _distance(pixels[yy, xx], key, np, metric=metric)
+    reject = dist > limit
+    if np.any(reject):
+        matches[yy[reject], xx[reject]] = 0
     return matches
 
 
@@ -64,6 +234,18 @@ def _rasterize_clip_mask(clip_path, width, height, np):
     return arr.copy()
 
 
+def _get_or_build_distance_map(rgba, key, metric, cache_key, np):
+    """Одноэлементный кэш полной карты расстояний int16 для крупных изображений (4K/8K)."""
+    global _DIST_CACHE
+    with _DIST_CACHE_LOCK:
+        if _DIST_CACHE is not None and _DIST_CACHE[0] == cache_key:
+            return _DIST_CACHE[1]
+    dmap = _distance(rgba, key, np, metric=metric)
+    with _DIST_CACHE_LOCK:
+        _DIST_CACHE = (cache_key, dmap)
+    return dmap
+
+
 def _color_mask(
     rgba,
     seed,
@@ -74,23 +256,32 @@ def _color_mask(
     cv2,
     *,
     smooth,
+    metric: ColorDistance = ColorDistance.SPREAD,
+    rule: MatchRule = MatchRule.WAND,
+    bound: WandBound = WandBound.AT_MOST,
     allow_transparent_seed=False,
+    protect_thin=True,
+    sample_size: int = 1,
+    cache_id: int | None = None,
     clip_mask=None,
 ):
     if clip_mask is not None and not clip_mask[seed.y(), seed.x()]:
         return None
-    key = rgba[seed.y(), seed.x()].copy()
-    limit = round(255 * (max(0, min(100, tolerance)) / 100) ** 2)
+    clicked = rgba[seed.y(), seed.x()].copy()
+    key = average_seed_color(rgba, seed, sample_size, np) if sample_size > 1 else clicked
+    limit = wand_max_diff(tolerance, bound)
     height, width = rgba.shape[:2]
 
-    if not key[3]:
+    if not clicked[3]:
         if not allow_transparent_seed:
             return None
         marks = np.empty((height, width), np.uint8)
         for y in range(0, height, 128):
             if cancel and cancel.is_set():
                 return None
-            marks[y:y + 128] = np.where(rgba[y:y + 128, :, 3] <= limit, 255, 0).astype(np.uint8)
+            marks[y:y + 128] = _matching_pixels(
+                rgba[y:y + 128], key, limit, cv2, np, metric=metric, rule=rule,
+            )
         if clip_mask is not None:
             marks &= np.where(clip_mask > 0, 255, 0).astype(np.uint8)
         if cancel and cancel.is_set():
@@ -100,8 +291,8 @@ def _color_mask(
             marks = cv2.inRange(marks, 2, 2)
         if cancel and cancel.is_set():
             return None
-        if smooth:
-            # Приём PhotoCraft (paint.rs): 8-соседняя полупрозрачная кайма получает покрытие 1 - α.
+        if smooth and rule in (MatchRule.BUCKET_VISIBLE, MatchRule.BUCKET_BAND):
+            # Приём PhotoCraft (paint.rs #12528): 8-соседняя полупрозрачная кайма получает покрытие 1 - α.
             ring = cv2.subtract(cv2.dilate(marks, np.ones((3, 3), np.uint8)), marks)
             if clip_mask is not None:
                 ring &= np.where(clip_mask > 0, 255, 0).astype(np.uint8)
@@ -111,11 +302,42 @@ def _color_mask(
                 marks[yy, xx] = (255 - edge_a).astype(np.uint8)
         return marks
 
-    marks = np.empty((height, width), np.uint8)
-    for y in range(0, height, 128):
-        if cancel and cancel.is_set():
+    # При Sample Size > 1: если сам кликнутый пиксель не попал в допуск от среднего,
+    # связная заливка не начинается (PhotoCraft selection.rs:786).
+    if contiguous and sample_size > 1:
+        seed_dist = int(_distance(clicked.reshape(1, 4), key, np, metric=metric)[0])
+        if seed_dist > limit:
             return None
-        marks[y:y + 128] = _matching_pixels(rgba[y:y + 128], key, limit, cv2)
+
+    use_cache = (
+        cache_id is not None
+        and width * height >= _DIST_CACHE_MIN_PIXELS
+        and int(key[3]) == 255
+        and metric is not ColorDistance.LARGEST_CHANNEL
+    )
+    if use_cache:
+        ckey = (cache_id, width, height, int(key[0]), int(key[1]), int(key[2]), int(key[3]), metric.value)
+        dmap = _get_or_build_distance_map(rgba, key, metric, ckey, np)
+        if rule is MatchRule.BUCKET_VISIBLE:
+            marks = np.where((rgba[..., 3] > 0) & (dmap <= limit), 255, 0).astype(np.uint8)
+        elif rule is MatchRule.BUCKET_BAND:
+            alpha = rgba[..., 3]
+            marks = np.where(
+                (dmap <= limit) & (np.abs(alpha.astype(np.int16) - int(key[3])) <= limit), 255, 0,
+            ).astype(np.uint8)
+        else:
+            alpha = rgba[..., 3]
+            marks = np.where(
+                (dmap <= limit) & (np.abs(alpha.astype(np.int16) - int(key[3])) <= limit), 255, 0,
+            ).astype(np.uint8)
+    else:
+        marks = np.empty((height, width), np.uint8)
+        for y in range(0, height, 128):
+            if cancel and cancel.is_set():
+                return None
+            marks[y:y + 128] = _matching_pixels(
+                rgba[y:y + 128], key, limit, cv2, np, metric=metric, rule=rule,
+            )
     if clip_mask is not None:
         marks &= np.where(clip_mask > 0, 255, 0).astype(np.uint8)
     if cancel and cancel.is_set():
@@ -125,10 +347,11 @@ def _color_mask(
         marks = cv2.inRange(marks, 2, 2)
     if cancel and cancel.is_set():
         return None
-    if not smooth or not limit or limit == 255:
+    if not smooth:
         return marks
 
     # Only the outer ring gets partial coverage. Never propagate the fringe.
+    # Anti-alias не зависит от tolerance (работает и при limit == 0, PhotoCraft #11776).
     ring = cv2.subtract(cv2.dilate(marks, np.ones((3, 3), np.uint8)), marks)
     if clip_mask is not None:
         ring &= np.where(clip_mask > 0, 255, 0).astype(np.uint8)
@@ -140,18 +363,31 @@ def _color_mask(
             continue
         yy += y
         edge = rgba[yy, xx]
-        over = np.maximum(_distance(edge, key, np) - limit, 0)
-        alpha = np.minimum(edge[:, 3], key[3]).astype(np.int32)
-        coverage = ((np.maximum(216 - over, 0) * alpha + 108) // 216).astype(np.uint8)
-        # Preserve isolated one-pixel strokes between two background samples.
-        for dx, dy in ((1, 0), (0, 1)):
-            a = rgba[np.maximum(yy - dy, 0), np.maximum(xx - dx, 0)]
-            b = rgba[np.minimum(yy + dy, height - 1), np.minimum(xx + dx, width - 1)]
-            thin = ((_distance(a, key, np) <= limit) & (_distance(b, key, np) <= limit)
-                    & (a[:, 3] == key[3]) & (b[:, 3] == key[3]) & (over > 32))
-            coverage[thin] = 0
+        over = np.maximum(_distance(edge, key, np, metric=metric) - limit, 0)
+        alpha = np.minimum(edge[:, 3], key[3])
+        coverage = fringe_coverage(over, alpha, np)
+        if protect_thin:
+            # Preserve isolated one-pixel strokes between two background samples.
+            for dx, dy in ((1, 0), (0, 1)):
+                a = rgba[np.maximum(yy - dy, 0), np.maximum(xx - dx, 0)]
+                b = rgba[np.minimum(yy + dy, height - 1), np.minimum(xx + dx, width - 1)]
+                thin = (
+                    (_distance(a, key, np, metric=metric) <= limit)
+                    & (_distance(b, key, np, metric=metric) <= limit)
+                    & (a[:, 3] == key[3])
+                    & (b[:, 3] == key[3])
+                    & (over > 32)
+                )
+                coverage[thin] = 0
         marks[yy, xx] = coverage
     return marks
+
+
+def _prepare_sample(sample_image, target_image, fallback_rgba, np):
+    if sample_image is not None and not sample_image.isNull() and sample_image.size() == target_image.size():
+        converted = sample_image.convertToFormat(QImage.Format_RGBA8888)
+        return converted, _pixels(converted, np)
+    return None, fallback_rgba
 
 
 def _rgb_tuple(color) -> tuple[int, int, int]:
@@ -197,19 +433,27 @@ def flood_fill(
     *,
     opacity=1.0,
     contiguous=True,
+    anti_alias=True,
+    bound=WandBound.AT_MOST,
+    metric=ColorDistance.HALVED_PAIRS,
+    rule=MatchRule.BUCKET_VISIBLE,
+    sample_image=None,
     clip_path=None,
     cancel=None,
 ):
-    """Заливка (Paint Bucket) по допуску с поддержкой прозрачного seed и клипинга по выделению."""
+    """Заливка (Paint Bucket) по линейному допуску 0–255 с метрикой HalvedPairs и BucketAlpha::Visible."""
     if not image.rect().contains(seed) or (cancel and cancel.is_set()):
         return QImage()
     np, cv2 = _libraries()
     out = image.convertToFormat(QImage.Format_RGBA8888)
     rgba = _pixels(out, np)
+    _sample_holder, sample_rgba = _prepare_sample(sample_image, out, rgba, np)
+    cache_src = sample_image if (sample_image is not None and not sample_image.isNull() and sample_image.size() == out.size()) else image
     clip_mask = _rasterize_clip_mask(clip_path, out.width(), out.height(), np)
     mask = _color_mask(
-        rgba, seed, tolerance, contiguous, cancel, np, cv2,
-        smooth=True, allow_transparent_seed=True, clip_mask=clip_mask,
+        sample_rgba, seed, tolerance, contiguous, cancel, np, cv2,
+        smooth=anti_alias, metric=metric, rule=rule, bound=bound,
+        allow_transparent_seed=True, cache_id=cache_src.cacheKey(), clip_mask=clip_mask,
     )
     if mask is None:
         return QImage()
@@ -246,7 +490,11 @@ def recolor_region(
     *,
     opacity=1.0,
     contiguous=True,
+    anti_alias=True,
     mode="color",
+    metric=ColorDistance.SPREAD,
+    bound=WandBound.AT_MOST,
+    sample_image=None,
     clip_path=None,
     cancel=None,
 ):
@@ -256,10 +504,13 @@ def recolor_region(
     np, cv2 = _libraries()
     out = image.convertToFormat(QImage.Format_RGBA8888)
     rgba = _pixels(out, np)
+    _sample_holder, sample_rgba = _prepare_sample(sample_image, out, rgba, np)
+    cache_src = sample_image if (sample_image is not None and not sample_image.isNull() and sample_image.size() == out.size()) else image
     clip_mask = _rasterize_clip_mask(clip_path, out.width(), out.height(), np)
     mask = _color_mask(
-        rgba, seed, tolerance, contiguous, cancel, np, cv2,
-        smooth=True, allow_transparent_seed=False, clip_mask=clip_mask,
+        sample_rgba, seed, tolerance, contiguous, cancel, np, cv2,
+        smooth=anti_alias, metric=metric, rule=MatchRule.WAND, bound=bound,
+        allow_transparent_seed=False, cache_id=cache_src.cacheKey(), clip_mask=clip_mask,
     )
     if mask is None:
         return QImage()
@@ -294,13 +545,37 @@ def recolor_region(
     return out.convertToFormat(QImage.Format_ARGB32_Premultiplied)
 
 
-def erase_background(image, seed, tolerance, *, cancel=None, contiguous=True):
+def erase_background(
+    image,
+    seed,
+    tolerance,
+    *,
+    cancel=None,
+    contiguous=True,
+    anti_alias=True,
+    opacity=1.0,
+    metric=ColorDistance.SPREAD,
+    bound=WandBound.AT_MOST,
+    sample_image=None,
+):
+    """Magic Eraser (PhotoCraft #11995 / #18069): Spread для непрозрачных RGB8, линейный допуск 0–255."""
     if not image.rect().contains(seed) or (cancel and cancel.is_set()):
+        return QImage()
+    # Шаг силы стирания в 255-х долях (PhotoCraft #18069: 50% -> 128/255).
+    op = max(0.0, min(1.0, float(opacity)))
+    strength = round(op * 255.0)
+    if strength <= 0:
         return QImage()
     np, cv2 = _libraries()
     out = image.convertToFormat(QImage.Format_RGBA8888)
     rgba = _pixels(out, np)
-    mask = _color_mask(rgba, seed, tolerance, contiguous, cancel, np, cv2, smooth=True)
+    _sample_holder, sample_rgba = _prepare_sample(sample_image, out, rgba, np)
+    cache_src = sample_image if (sample_image is not None and not sample_image.isNull() and sample_image.size() == out.size()) else image
+    mask = _color_mask(
+        sample_rgba, seed, tolerance, contiguous, cancel, np, cv2,
+        smooth=anti_alias, metric=metric, rule=MatchRule.WAND, bound=bound,
+        allow_transparent_seed=False, cache_id=cache_src.cacheKey(),
+    )
     if mask is None:
         return QImage()
     for y in range(0, out.height(), 128):
@@ -308,7 +583,12 @@ def erase_background(image, seed, tolerance, *, cancel=None, contiguous=True):
             return QImage()
         pixels = rgba[y:y + 128]
         alpha = pixels[:, :, 3]
-        keep = 255 - mask[y:y + 128]
+        chunk_mask = mask[y:y + 128]
+        if strength < 255:
+            effective = ((chunk_mask.astype(np.uint16) * strength + 127) // 255).astype(np.uint8)
+        else:
+            effective = chunk_mask
+        keep = 255 - effective
         alpha[:] = (alpha.astype(np.uint16) * keep + 127) // 255
         # Conversion to premultiplied ARGB clears RGB where alpha is zero.
     return out.convertToFormat(QImage.Format_ARGB32_Premultiplied)
@@ -343,27 +623,15 @@ def selection_outline(path, transform, width, height):
     return result
 
 
-def wand_selection(image, seed, tolerance, *, cancel, contiguous=True):
+def _mask_to_path(binary, cancel, np) -> QPainterPath | str:
     path = QPainterPath()
-    if not image.rect().contains(seed) or cancel.is_set():
-        return path
-    np, cv2 = _libraries()
-    # Red and blue are interchangeable for the distance metric.
-    src = image if image.format() in (QImage.Format_RGB32, QImage.Format_ARGB32, QImage.Format_RGBA8888) else image.convertToFormat(QImage.Format_RGBA8888)
-    pixels = np.ndarray((src.height(), src.width(), 4), np.uint8, buffer=src.constBits(),
-                        strides=(src.bytesPerLine(), 4, 1))
-    mask = _color_mask(pixels, seed, tolerance, contiguous, cancel, np, cv2, smooth=False)
-    if mask is None:
-        return path
-    # Merge identical scan lines; preserve holes and disconnected islands.
-    # Non-overlapping horizontal spans need no repeated QRegion unions.
     top = count = 0
-    for y in range(1, len(mask) + 1):
+    for y in range(1, len(binary) + 1):
         if cancel.is_set():
             return QPainterPath()
-        if y < len(mask) and np.array_equal(mask[top], mask[y]):
+        if y < len(binary) and np.array_equal(binary[top], binary[y]):
             continue
-        row = mask[top]
+        row = binary[top]
         ends = np.flatnonzero(row[:-1] != row[1:]) + 1
         runs = ends.tolist()
         if row[0]:
@@ -377,6 +645,79 @@ def wand_selection(image, seed, tolerance, *, cancel, contiguous=True):
             path.addRect(left, top, right - left, y - top)
         top = y
     return path
+
+
+def wand_selection(
+    image,
+    seed,
+    tolerance,
+    *,
+    cancel,
+    contiguous=True,
+    anti_alias=False,
+    sample_size=1,
+    bound=WandBound.AT_MOST,
+    allow_transparent_seed=True,
+    sample_image=None,
+    return_mask=False,
+):
+    """Magic Wand (PhotoCraft wand_region): LargestChannel, линейный допуск 0–255, мягкая маска AA и Sample Size."""
+    empty_path = QPainterPath()
+    if not image.rect().contains(seed) or cancel.is_set():
+        return WandSelection(empty_path, QImage(), QPoint()) if return_mask else empty_path
+    np, cv2 = _libraries()
+    sample_src = (
+        sample_image
+        if (sample_image is not None and not sample_image.isNull() and sample_image.size() == image.size())
+        else image
+    )
+    # Red and blue are interchangeable for LARGEST_CHANNEL (never use premultiplied!).
+    src = (
+        sample_src
+        if sample_src.format() in (QImage.Format_RGB32, QImage.Format_ARGB32, QImage.Format_RGBA8888)
+        else sample_src.convertToFormat(QImage.Format_RGBA8888)
+    )
+    pixels = np.ndarray((src.height(), src.width(), 4), np.uint8, buffer=src.constBits(),
+                        strides=(src.bytesPerLine(), 4, 1))
+    mask = _color_mask(
+        pixels,
+        seed,
+        tolerance,
+        contiguous,
+        cancel,
+        np,
+        cv2,
+        smooth=bool(anti_alias and return_mask),
+        metric=ColorDistance.LARGEST_CHANNEL,
+        rule=MatchRule.WAND,
+        bound=bound,
+        allow_transparent_seed=allow_transparent_seed,
+        sample_size=sample_size,
+    )
+    if mask is None:
+        return WandSelection(empty_path, QImage(), QPoint()) if return_mask else empty_path
+    binary = mask >= 128
+    if not np.any(binary):
+        if np.any(mask > 0):
+            binary = mask > 0
+        else:
+            return WandSelection(empty_path, QImage(), QPoint()) if return_mask else empty_path
+    path = _mask_to_path(binary, cancel, np)
+    if isinstance(path, str):
+        return path
+    if not return_mask:
+        return path
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return WandSelection(empty_path, QImage(), QPoint())
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    bbox_arr = mask[y0:y1, x0:x1]
+    gray = QImage(x1 - x0, y1 - y0, QImage.Format_Grayscale8)
+    gray.setDevicePixelRatio(1.0)
+    dst = np.frombuffer(gray.bits(), np.uint8).reshape(gray.height(), gray.bytesPerLine())[:, :gray.width()]
+    dst[:] = bbox_arr
+    return WandSelection(path, gray, QPoint(x0, y0))
 
 
 def _simplify_rdp(pts, eps: float = 0.4, max_span: float = 12.0):

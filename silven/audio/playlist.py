@@ -6,11 +6,21 @@ import os
 import random
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import Any, Callable, Protocol
 
 from ..audiotags import AudioTags, read_audio_tags
 from ..media import find_ffmpeg
 from ..paths import LIB_DIR
+from .tag_cache import TrackCache, signature
+
+
+def _norm_path_key(path: Path | str) -> str:
+    """Нормализовать путь для сопоставления в шафле без падения на OSError."""
+    try:
+        return os.path.normcase(str(Path(path).resolve()))
+    except OSError:
+        return os.path.normcase(str(path))
 
 
 class SettingsStore(Protocol):
@@ -83,6 +93,68 @@ def save_custom_order(tracks: list[Path], settings: SettingsStore | None) -> Non
     settings.sync()
 
 
+def index_text_tags(executor, paths, *, schedule, active, apply_batch, disk: TrackCache | None = None) -> Future:
+    """Передаём готовые теги в поток интерфейса, не дожидаясь последнего файла."""
+    ready = SimpleQueue()
+
+    generation = disk.manager.generation("tags") if disk else 0
+
+    def worker():
+        # Сначала отдаём попадания даже при медленном или новом файле в начале очереди.
+        missing = []
+        for offset in range(0, len(paths), 128):
+            if not active():
+                return
+            group = paths[offset:offset + 128]
+            hits = disk.lookup(group) if disk else {}
+            for path in group:
+                if path in hits:
+                    ready.put((path, hits[path]))
+                else:
+                    missing.append(path)
+        pending = []
+        for path in missing:
+            if not active():
+                break
+            stamp = signature(path) if disk else None
+            try:
+                tags = read_audio_tags(path, ffmpeg=None, include_folder_cover=False, include_cover=False)
+            except (OSError, ValueError, OverflowError):
+                continue
+            ready.put((path, tags))
+            if disk and stamp:
+                pending.append((path, stamp, tags))
+                if len(pending) >= 64:
+                    disk.save(pending, generation)
+                    pending.clear()
+        if disk and pending:
+            disk.save(pending, generation)
+
+    future = executor.submit(worker)
+
+    def poll():
+        if not active():
+            return
+        done = future.done()
+        batch = {}
+        while True:
+            try:
+                path, tags = ready.get_nowait()
+            except Empty:
+                break
+            batch[path] = tags
+        if batch:
+            apply_batch(batch)
+        if not done and schedule is not None:
+            schedule(180 if batch else 40, poll)
+
+    if schedule is None:
+        future.add_done_callback(lambda _: poll())
+    else:
+        schedule(8, poll)
+    return future
+
+
 class AudioPlaylist:
     """Очередь треков, шафл, ручная сортировка папки и фоновая индексация тегов/обложек."""
 
@@ -93,8 +165,10 @@ class AudioPlaylist:
         lib_dir: Path | None = None,
         schedule_fn: Callable[[int, Callable[[], None]], None] | None = None,
         executor: ThreadPoolExecutor | None = None,
+        disk_tags: TrackCache | None = None,
     ):
         self._settings = settings
+        self.disk_tags = disk_tags
         self._lib_dir = Path(lib_dir) if lib_dir is not None else LIB_DIR
         self._schedule = schedule_fn
         self._owns_executor = executor is None
@@ -119,6 +193,13 @@ class AudioPlaylist:
         """Есть ли в очереди хотя бы один трек."""
         return bool(self.queue)
 
+    def source_key(self) -> str:
+        if self._playlist_file is not None:
+            return f"m3u:{os.path.normcase(str(self._playlist_file))}"
+        if self._playlist_folder is not None:
+            return f"dir:{os.path.normcase(str(self._playlist_folder))}"
+        return ""
+
     def load_tracks(self, tracks: list[Path], start_index: int = 0, *,
                     preserve_order: bool = False, playlist_file: Path | None = None,
                     playlist_folder: Path | None = None) -> int:
@@ -130,6 +211,7 @@ class AudioPlaylist:
         self._playlist_file = playlist_file
         self._playlist_folder = playlist_folder
         self.queue = list(ordered)
+        self._index_gen += 1
         self.tag_cache.clear()
         self.clear_current_track()
         if not self.queue:
@@ -155,6 +237,45 @@ class AudioPlaylist:
         if added:
             self._preserve_order = True
         return added
+
+    def set_shuffle_for_load(self, enabled: bool) -> None:
+        """Выбрать режим следующей загрузки, не перемешивая уходящую очередь."""
+        self.shuffle_enabled = bool(enabled)
+
+    def restore_shuffle_order(self, saved_paths: list, target_track: Path | None) -> int | None:
+        """Вернуть сохранённый порядок, дописав новые треки в конец."""
+        by_key = {_norm_path_key(p): p for p in self.ordered_queue}
+        restored: list[Path] = []
+        seen: set[str] = set()
+        for item in saved_paths:
+            if not isinstance(item, str) or not item:
+                continue
+            key = _norm_path_key(item)
+            if key in by_key and key not in seen:
+                seen.add(key)
+                restored.append(by_key[key])
+        if not restored:
+            return None
+        for p in self.ordered_queue:
+            key = _norm_path_key(p)
+            if key not in seen:
+                seen.add(key)
+                restored.append(p)
+        self.queue = restored
+        if target_track is not None:
+            tkey = _norm_path_key(target_track)
+            for idx, p in enumerate(restored):
+                if _norm_path_key(p) == tkey:
+                    return idx
+        return 0
+
+    def restore_removed_tracks(self, queue: list[Path], ordered: list[Path]) -> bool:
+        """Восстановить очередь после удаления и сохранить текущий трек, если он ещё есть."""
+        self.queue, self.ordered_queue = queue, ordered
+        if self.current_path is None or self.current_path not in self.queue:
+            return False
+        self.index = self.queue.index(self.current_path)
+        return True
 
     def rebuild_shuffled_queue(self, anchor: Path | None = None) -> None:
         """Перемешать очередь, оставив anchor первым (если передан и есть в очереди)."""
@@ -365,7 +486,7 @@ class AudioPlaylist:
         self,
         paths: list[Path],
         *,
-        on_ready: Callable[[], None] | None = None,
+        on_ready: Callable[[set[Path]], None] | None = None,
     ) -> Future | None:
         """Быстро проиндексировать только текстовые теги всей очереди в фоне (0 байт обложек в кэше)."""
         self._index_gen += 1
@@ -374,29 +495,19 @@ class AudioPlaylist:
         if not missing:
             return None
 
-        def worker() -> list[tuple[Path, AudioTags]]:
-            out: list[tuple[Path, AudioTags]] = []
-            for p in missing:
-                if self._closing or gen != self._index_gen:
-                    return out
-                out.append((p, read_audio_tags(p, ffmpeg=None, include_folder_cover=False, include_cover=False)))
-            return out
+        def apply_batch(batch):
+            present = set(self.ordered_queue)
+            added = (batch.keys() & present) - self.tag_cache.keys()
+            for path in added:
+                self.tag_cache[path] = batch[path]
+            if added and on_ready is not None:
+                on_ready(added)
 
-        def finish(done_fut: Future) -> None:
-            if self._closing or gen != self._index_gen:
-                return
-            try:
-                pairs = done_fut.result()
-            except Exception:
-                return
-            for p, tags in pairs:
-                self.tag_cache.setdefault(p, tags)
-            if on_ready is not None:
-                on_ready()
-
-        fut = self._executor.submit(worker)
-        self._watch_future(fut, 20, 40, finish)
-        return fut
+        return index_text_tags(
+            self._executor, missing, schedule=self._schedule,
+            active=lambda: not self._closing and gen == self._index_gen,
+            apply_batch=apply_batch, disk=self.disk_tags,
+        )
 
     def update_tags(self, path: Path, tags: AudioTags) -> None:
         """Принять свежие теги и отменить ожидающий результат чтения текущего трека."""
@@ -427,7 +538,12 @@ class AudioPlaylist:
         def worker() -> tuple[AudioTags, Any]:
             if self._closing or req_id != self._queued_request_id:
                 return AudioTags(), None
+            disk = self.disk_tags
+            generation = disk.manager.generation("tags") if disk else 0
+            stamp = signature(path) if disk else None
             tags = read_audio_tags(path, ffmpeg=ff)
+            if disk and stamp:
+                disk.save([(path, stamp, tags)], generation, full=True)
             if self._closing or req_id != self._queued_request_id:
                 return tags, None
             extra = transform(tags) if transform is not None else None

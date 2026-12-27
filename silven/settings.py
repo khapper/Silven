@@ -87,6 +87,12 @@ FIT_AUDIO = [
     ("256 kbps — music", 256),
 ]
 
+HWDEC_CHOICES = [  # (название, значение mpv hwdec)
+    ("Auto (recommended)", "auto-safe"),
+    ("Auto copy-back (safer with filters)", "auto-copy-safe"),
+    ("Off (CPU software decode)", "no"),
+]
+
 DEFAULTS = {
     "wheel_volume_step": 5,
     "key_volume_step": 5,
@@ -115,6 +121,8 @@ DEFAULTS = {
     "show_osd": True,
     "audio_folder_cover": True,
     "audio_large_cover": True,
+    "cache_limit_mb": 0,
+    "audio_dynamic_accent": True,
     "audio_show_album": False,
     "audio_saved_playlists": True,
     "audio_autohide_scrollbar": False,
@@ -129,6 +137,7 @@ DEFAULTS = {
     "video_sound": "original",
     "video_audio_device": "auto",
     "video_audio_exclusive": False,
+    "video_hwdec": "auto-safe",
     "video_fit_window": False,
     "video_lock_aspect": False,
     "video_autohide_bar": False,

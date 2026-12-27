@@ -272,7 +272,7 @@ class LassoSelectionTool:
         if tool == "heal":
             self.closing_hover = False
             self.hovered_anchor = None
-            self.host.as_widget().setCursor(Qt.CrossCursor)
+            self.host.as_widget().setCursor(Qt.BlankCursor)
             return
         if self.stroke and tool in ("polygon", "magnetic_lasso"):
             if self._closing_path:
@@ -498,9 +498,12 @@ class LassoSelectionTool:
                 path.lineTo(self.polygon_tip)
         return path
 
+    def heal_width(self) -> float:
+        return min(512.0, max(1.0, self.host.editor.brush_size * self._layer_scale()))
+
     def heal_path(self) -> QPainterPath:
         pen = QPainterPathStroker()
-        width = min(512.0, max(1.0, self.host.editor.brush_size * self._layer_scale()))
+        width = self.heal_width()
         pen.setWidth(width)
         pen.setCapStyle(Qt.RoundCap)
         pen.setJoinStyle(Qt.RoundJoin)

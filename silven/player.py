@@ -8,12 +8,15 @@ from __future__ import annotations
 from pathlib import Path
 
 import logging
+import os
 import sys
+import tempfile
 import time
 from collections import deque
 
 import mpv
 from PySide6.QtCore import QObject, Signal
+from PySide6.QtGui import QImage
 
 log = logging.getLogger("silven.player")
 
@@ -38,6 +41,8 @@ OBSERVED = (
     "track-list",
     "sid",
     "eof-reached",
+    "chapter-list",
+    "chapter",
 )
 
 # Мышь над видео обрабатывает mpv (это его окно), мы перехватываем события.
@@ -60,9 +65,10 @@ class Player(QObject):
     error = Signal(str)
 
     def __init__(self, wid: int, config_dir: Path, screenshot_dir: Path,
-                 screenshot_format: str = "png", parent=None):
+                 screenshot_format: str = "png", parent=None, hwdec: str = "auto-safe"):
         super().__init__(parent)
         self.osd_enabled = True
+        self._hwdec_pref = _norm_hwdec(hwdec)
         _mkdir(screenshot_dir)
         _mkdir(config_dir)
         osd_font = {"osd_font": "Segoe UI Semibold"} if sys.platform == "win32" else {}
@@ -80,7 +86,7 @@ class Player(QObject):
             osc=False,
             idle="yes",
             keep_open="yes",
-            hwdec="auto-safe",
+            hwdec=self._hwdec_pref,
             # Малый аудиобуфер (по умолчанию в mpv 0.2 с) убирает рассинхрон и пропуск
             # начальных кадров при резком входе в замедление/ускорение предпросмотра.
             audio_buffer=0.04,
@@ -274,8 +280,57 @@ class Player(QObject):
                 self.set("hwdec", self._hwdec_saved)
                 self._hwdec_saved = ""
 
+    def set_hwdec_pref(self, mode: str) -> None:
+        """Применить выбранный в настройках режим hwdec с учётом активных vf-фильтров."""
+        pref = _norm_hwdec(mode)
+        self._hwdec_pref = pref
+        if not self._alive:
+            return
+        if self._vf_on:
+            self._hwdec_saved = pref
+            effective = pref if pref in ("no", "auto-copy-safe") else "auto-copy-safe"
+            self.set("hwdec", effective)
+        else:
+            self._hwdec_saved = ""
+            self.set("hwdec", pref)
+
+    def reset_picture(self) -> None:
+        """Сбросить временные настройки просмотра картинки к значениям по умолчанию."""
+        if not self._alive:
+            return
+        self.set("video-aspect-override", -1)
+        self.set("deinterlace", "no")
+        for prop in ("brightness", "contrast", "gamma", "saturation"):
+            self.set(prop, 0)
+
     def screenshot(self) -> bool:
         return self.cmd("screenshot", "video")
+
+    def screenshot_image(self) -> QImage | None:
+        """Вернуть чистый кадр видео (без субтитров и OSD) как QImage для буфера обмена."""
+        if not self._alive:
+            return None
+        try:
+            res = self.mpv.command("screenshot-raw", "video")
+            if isinstance(res, dict):
+                img = _qimage_from_mpv_raw(res)
+                if img is not None and not img.isNull():
+                    return img
+        except Exception as exc:
+            log.debug("screenshot-raw failed, falling back to temp file: %s", exc)
+        # Fallback на временный PNG (если драйвер/mpv вернул неподдерживаемый формат).
+        fd, tmp_name = tempfile.mkstemp(prefix="silven-clip-", suffix=".png")
+        os.close(fd)
+        try:
+            if not self.cmd("screenshot-to-file", tmp_name, "video"):
+                return None
+            img = QImage(tmp_name)
+            return None if img.isNull() else img.copy()
+        finally:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
     def ab_loop(self):
         self.cmd("ab-loop")
@@ -288,6 +343,29 @@ class Player(QObject):
             self.mpv.terminate()
         except Exception:
             pass
+
+
+def _norm_hwdec(mode: str | None) -> str:
+    return mode if mode in ("auto-safe", "auto-copy-safe", "no") else "auto-safe"
+
+
+def _qimage_from_mpv_raw(res: dict) -> QImage | None:
+    fmt = res.get("format")
+    w = int(res.get("w") or 0)
+    h = int(res.get("h") or 0)
+    stride = int(res.get("stride") or 0)
+    data = res.get("data")
+    if w <= 0 or h <= 0 or stride <= 0 or not data:
+        return None
+    raw = bytes(data)
+    if fmt == "bgr0":
+        return QImage(raw, w, h, stride, QImage.Format_RGB32).copy()
+    if fmt == "bgra":
+        return QImage(raw, w, h, stride, QImage.Format_ARGB32).copy()
+    if fmt in ("rgb0", "rgba"):
+        qt_fmt = QImage.Format_RGBX8888 if fmt == "rgb0" else QImage.Format_RGBA8888
+        return QImage(raw, w, h, stride, qt_fmt).copy()
+    return None
 
 
 def _mkdir(path: Path):

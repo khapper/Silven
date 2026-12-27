@@ -78,6 +78,7 @@ class CropController:
             if h.active_tool == "crop":
                 h.editor.tool = "view"
             h.unsetCursor()
+        h.show_hint()
         h.emit_changed()
         h.update()
 

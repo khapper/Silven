@@ -31,6 +31,8 @@ ACTIONS: list[Action] = [
     Action("seek_back_60", "Back 1 minute", "Playback", ("Ctrl+LEFT",), True),
     Action("seek_fwd_60", "Forward 1 minute", "Playback", ("Ctrl+RIGHT",), True),
     Action("go_start", "Go to start", "Playback", ("HOME",)),
+    Action("chapter_prev", "Previous chapter", "Playback", ("Shift+PGUP",)),
+    Action("chapter_next", "Next chapter", "Playback", ("Shift+PGDWN",)),
     Action("frame_back", "Previous frame", "Playback", (",",), True),
     Action("frame_fwd", "Next frame", "Playback", (".",), True),
     Action("speed_down", "Slower playback", "Playback", ("[",), True),
@@ -68,6 +70,7 @@ ACTIONS: list[Action] = [
     Action("exit_fullscreen", "Exit full screen", "Window & files", ("ESC",)),
     Action("on_top", "Always on top", "Window & files", ("t",)),
     Action("screenshot", "Screenshot", "Window & files", ("s",)),
+    Action("copy_frame", "Copy frame to clipboard", "Window & files", ("Ctrl+c",)),
     Action("next_file", "Next file", "Window & files", ("n", "PGDWN")),
     Action("prev_file", "Previous file", "Window & files", ("p", "PGUP")),
     Action("open", "Open files", "Window & files", ("Ctrl+o",)),
@@ -94,6 +97,7 @@ AUDIO_ACTIONS = [
     Action("repeat", "Cycle repeat mode", "Playback", ()),
     Action("shuffle", "Toggle shuffle", "Playback", ()),
     Action("queue", "Show / hide queue", "Window & files", ("l",)),
+    Action("favorite", "Toggle favorite", "Playback", ("f",)),
     Action("edit_tags", "Edit tags & cover", "Window & files", ("e", "Ctrl+e")),
     Action("mini", "Mini player", "Window & files", ()),
     Action("on_top", "Always on top", "Window & files", ("t",)),
@@ -170,6 +174,10 @@ def load(*, audio: bool = False, mode: str | None = None) -> dict[str, list[str]
             out[a.id] = list(a.default)
         else:
             out[a.id] = [k for k in str(value).split("|") if k][:cap]
+    # Не перехватываем F, если пользователь уже назначил её другому действию.
+    if actions is AUDIO_ACTIONS and not q.contains(f"{prefix}/favorite"):
+        if any("f" in keys for name, keys in out.items() if name != "favorite"):
+            out["favorite"] = []
     return out
 
 

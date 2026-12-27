@@ -24,8 +24,9 @@ from PySide6.QtWidgets import (
 
 from .. import theme
 from ..media import VIDEO_ONLY_EXTS
+from ..resume import same_path
 from ..widgets import fmt_time, set_prop
-from .queue_store import VideoQueueStore, _same_path
+from .queue_store import VideoQueueStore
 
 
 class _BranchItemDelegate(QStyledItemDelegate):
@@ -361,7 +362,7 @@ class VideoQueueDialog(QDialog):
         host_cur = getattr(self.host, "current_path", None)
         if not host_cur or not (0 <= row < len(branch["items"])):
             return False
-        return _same_path(branch["items"][row], host_cur)
+        return same_path(branch["items"][row], host_cur)
 
     def _on_branch_selected(self, _row: int) -> None:
         self.item_list.clear()

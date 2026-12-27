@@ -88,12 +88,14 @@ class WindowTitleController(QObject):
         self._native_left_drag = False
         self._resize_frame_pending = False
         self._suppressed = False
+        self._accent = None
 
         self.compact_bar = TitleBarContent(
             window,
             floating=False,
             tooltips=tooltips,
             highlight_active=highlight_active,
+            animations=self._animations,
             marquee_enabled=marquee_enabled,
             on_pin=on_pin,
             on_queue=on_queue,
@@ -159,6 +161,12 @@ class WindowTitleController(QObject):
         self.sync_layout()
         if changed and not self._system_frame:
             refresh_window_frame(self.win, self.frameless_active)
+
+    def set_accent(self, color) -> None:
+        self._accent = color
+        self.compact_bar.set_accent(color)
+        if self._overlay is not None:
+            self._overlay.bar.set_accent(color)
 
     def restyle(self) -> None:
         self.compact_bar.restyle()
@@ -337,7 +345,10 @@ class WindowTitleController(QObject):
             self._overlay = TitleOverlay(self.win, tooltips=self._tooltips, on_pin=self._on_pin,
                                          on_queue=self._on_queue, on_mini=self._on_mini,
                                          on_settings=self._on_settings, highlight_active=self._highlight_active,
+                                         animations=self._animations,
                                          marquee_enabled=self._marquee_enabled)
+            if self._accent is not None:
+                self._overlay.bar.set_accent(self._accent)
             if self._system_frame:
                 self._overlay.bar.use_actions()
             self._overlay.bar.sync_from_target()

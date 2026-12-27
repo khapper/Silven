@@ -29,7 +29,8 @@ from .. import APP_NAME, shortcuts, theme
 from ..export import Exporter
 from ..export.contracts import ExportResult
 from ..keys import key_name
-from ..paths import CONFIG_DIR
+from ..media import find_ffmpeg
+from ..paths import CONFIG_DIR, LIB_DIR
 from ..player import Player
 from ..settings import Settings
 from ..titlebar import (
@@ -45,18 +46,23 @@ from ..widgets import (
     BottomPanel,
     ClickOverlay,
     ControlBar,
+    EditBar,
     Placeholder,
     RoundMenu,
     VideoFrame,
     VideoWidget,
     fmt_percent,
+    fmt_time,
     set_prop,
 )
 from .audio_mixer import AudioMixerController
 from .cropping import CropController
+from .edit_panel import EditPanelLayout
 from .edit_state import EditState
 from .editing import EditController
-from .export_context import ExportContext
+from .export_builder import ExportBuilder, resolve_encoder
+from .export_context import ExportState
+from .export_options import ExportOptionsController
 from .file_actions import QtFileHost
 from .files import FileController
 from .fullscreen import FullscreenController
@@ -115,6 +121,9 @@ class MainWindow(QMainWindow):
         self.queue_store = VideoQueueStore(self.settings)
         self.duration = 0.0
         self.ab = (None, None)
+        self.chapters: list[tuple[float, str]] = []
+        self._current_chapter = -1
+        self._picture_dialog = None
         self.idle = True
         self.fit_pending = False
         self._aspect_sync_pending = False
@@ -132,16 +141,23 @@ class MainWindow(QMainWindow):
         self.video_dec_params: dict = {}
 
         self.edit_state = EditState()
+        self.export_state = ExportState()
 
         self.exporter = Exporter(self)
         self.exporter.progress.connect(self._on_export_progress)  # из фонового потока
         self.exporter.completed.connect(self._on_export_completed)
         self.exporter.encoder_started.connect(self._on_export_encoder_started)
 
+    def as_widget(self) -> QWidget:
+        return self
+
     def _init_controllers(self):
         """Собрать композитные контроллеры окна."""
         self.audio_mixer = AudioMixerController(self)
         self.playback = PlaybackController(self)
+        self.export_builder = ExportBuilder(self)
+        self.export_options = ExportOptionsController(self)
+        self.edit_panel = EditPanelLayout(self)
         self.editing = EditController(self, PreviewPlaybackActions(
             self.playback.invalidate_speed,
             self.playback.clear_zoom_seek,
@@ -214,6 +230,7 @@ class MainWindow(QMainWindow):
             self.cfg.screenshots_path(),
             self.cfg.screenshot_format,
             self,
+            hwdec=self.cfg.video_hwdec,
         )
         self.player.osd_enabled = self.cfg.show_osd
         self.player.prop_changed.connect(self._on_prop)
@@ -547,6 +564,8 @@ class MainWindow(QMainWindow):
             "seek_back_60": lambda: self.playback.seek_relative(-60),
             "seek_fwd_60": lambda: self.playback.seek_relative(60),
             "go_start": lambda: self.player.seek_percent(0),
+            "chapter_prev": lambda: self.chapter_step(-1),
+            "chapter_next": lambda: self.chapter_step(+1),
             "frame_back": lambda: self.frame_step(back=True),
             "frame_fwd": self.frame_step,
             "speed_down": lambda: self.step_speed(-1),
@@ -581,6 +600,7 @@ class MainWindow(QMainWindow):
             "exit_fullscreen": self.exit_fullscreen,
             "on_top": self.toggle_on_top,
             "screenshot": self.screenshot,
+            "copy_frame": self.copy_frame,
             "next_file": lambda: self.switch_file(+1),
             "prev_file": lambda: self.switch_file(-1),
             "open": self.open_dialog,
@@ -700,6 +720,8 @@ class MainWindow(QMainWindow):
         "track-list": lambda self, n, _v: self._on_track_event(n),
         "audio-params": lambda self, _n, _v: self.audio_mixer.apply_sound(),
         "sid": lambda self, n, _v: self._on_track_event(n),
+        "chapter-list": lambda self, _n, v: self._on_chapter_list(v),
+        "chapter": lambda self, _n, v: self._on_chapter_index(v),
     }
 
     def _on_file_loaded(self) -> None:
@@ -723,16 +745,16 @@ class MainWindow(QMainWindow):
         if (self.idle or self._closing or not self.video_params or not self.duration
                 or not self.current_path or "://" in self.current_path or self.saving.swapping):
             return
-        worker = self.editing.ensure_thumbnails()
+        worker = self.editing.ensure_storyboard()
         if worker.ffmpeg:
             # В точке EOF уже нет кадра. Оставляем запас на округление -ss до мс.
             last = max(0.0, self.duration - self._frame() - 0.001)
-            self.bar.preview.load(worker, self.current_path, min(seconds, last))
+            self.bar.preview.load(worker, self.current_path, min(seconds, last), duration=self.duration)
 
     def _on_duration(self, value):
         self.duration = value or 0.0
         self.bar.set_duration(value)
-        self.saving.update_source_size(self.current_path)
+        self.export_state.update_source_size(self.current_path)
         self._update_edit()
         self._restore_pending_piece()
         self.queue_ctrl.apply_pending_resume()
@@ -920,7 +942,6 @@ class MainWindow(QMainWindow):
     def _drop_paths(self, paths: list[str]) -> None: self.files._drop_paths(paths)
 
     # --- Playback ---
-    def _neighbors(self) -> tuple[list, float]: return self.playback._neighbors()
     def _update_file_nav(self) -> None:
         self.playback._update_file_nav()
         self._sync_taskbar_state()
@@ -981,6 +1002,124 @@ class MainWindow(QMainWindow):
     def step_speed(self, direction: int) -> None: self.playback.step_speed(direction)
     def ab_loop(self) -> None: self.playback.ab_loop()
     def screenshot(self) -> None: self.playback.screenshot()
+    def copy_frame(self) -> None: self.playback.copy_frame()
+
+    # --- главы (Chapters) -------------------------------------------------
+    def _on_chapter_list(self, value) -> None:
+        parsed: list[tuple[float, str]] = []
+        if isinstance(value, (list, tuple)):
+            for idx, item in enumerate(value):
+                if not isinstance(item, dict):
+                    continue
+                t = self._num(item.get("time"))
+                if t is None or t < 0:
+                    continue
+                title = str(item.get("title") or "").strip() or f"Chapter {idx + 1}"
+                parsed.append((float(t), title))
+        parsed.sort(key=lambda pair: pair[0])
+        self.chapters = parsed
+        self.bar.set_chapters(self.chapters)
+
+    def _on_chapter_index(self, value) -> None:
+        try:
+            self._current_chapter = int(value) if value is not None else -1
+        except (TypeError, ValueError):
+            self._current_chapter = -1
+
+    def _active_chapter_index(self) -> int:
+        if not self.chapters:
+            return -1
+        if 0 <= self._current_chapter < len(self.chapters):
+            return self._current_chapter
+        now = self.now()
+        idx = 0
+        for i, (t, _title) in enumerate(self.chapters):
+            if t <= now + 0.05:
+                idx = i
+            else:
+                break
+        return idx
+
+    def chapter_step(self, delta: int) -> None:
+        if self.idle or not self.chapters:
+            return
+        cur = self._active_chapter_index()
+        now = self.now()
+        if delta < 0:
+            # Как в классических плеерах: если ушли дальше 3 с от начала главы —
+            # сначала возвращаемся в её начало, иначе к предыдущей.
+            target = cur if now - self.chapters[cur][0] > 3.0 else max(0, cur - 1)
+        else:
+            target = min(len(self.chapters) - 1, cur + 1)
+        self.jump_to_chapter(target)
+
+    def jump_to_chapter(self, idx: int) -> None:
+        if self.idle or not (0 <= idx < len(self.chapters)):
+            return
+        t, title = self.chapters[idx]
+        self._current_chapter = idx
+        self.player.seek_to(t, fast=False)
+        self.player.osd(f"Chapter {idx + 1}/{len(self.chapters)}  ·  {title}")
+
+    # --- быстрые корректировки картинки (только просмотр) -----------------
+    def _picture_state(self) -> tuple[str | int, bool, dict[str, int]]:
+        from .picture_dialog import COLOR_PROPS, norm_aspect_value
+
+        aspect = norm_aspect_value(self.player.get("video-aspect-override", -1))
+        deint = str(self.player.get("deinterlace", "no")).lower() in ("yes", "true", "1", "auto")
+        colors = {prop: int(round(self._num(self.player.get(prop, 0)) or 0)) for _lbl, prop in COLOR_PROPS}
+        return aspect, deint, colors
+
+    def _picture_is_modified(self) -> bool:
+        aspect, deint, colors = self._picture_state()
+        return aspect != -1 or deint or any(v != 0 for v in colors.values())
+
+    def _sync_picture_dialog(self) -> None:
+        dlg = self._picture_dialog
+        if dlg is not None:
+            aspect, deint, colors = self._picture_state()
+            dlg.sync_state(aspect=aspect, deinterlace=deint, colors=colors)
+
+    def set_video_aspect(self, value: str | int) -> None:
+        if self.idle:
+            return
+        self.player.set("video-aspect-override", value)
+        self._sync_picture_dialog()
+        label = "Auto" if value == -1 else str(value)
+        self.player.osd(f"Aspect ratio: {label}")
+
+    def set_deinterlace(self, on: bool) -> None:
+        if self.idle:
+            return
+        self.player.set("deinterlace", "yes" if on else "no")
+        self._sync_picture_dialog()
+        self.player.osd("Deinterlace: On" if on else "Deinterlace: Off")
+
+    def set_picture_color(self, prop: str, value: int) -> None:
+        if self.idle:
+            return
+        self.player.set(prop, int(max(-100, min(100, value))))
+
+    def reset_picture(self) -> None:
+        self.player.reset_picture()
+        self._sync_picture_dialog()
+        if not self.idle:
+            self.player.osd("Picture adjustments reset")
+
+    def open_picture_dialog(self) -> None:
+        if self._picture_dialog is None:
+            from .picture_dialog import PictureDialog
+
+            dlg = PictureDialog(self)
+            dlg.aspect_changed.connect(self.set_video_aspect)
+            dlg.deinterlace_changed.connect(self.set_deinterlace)
+            dlg.color_changed.connect(self.set_picture_color)
+            dlg.reset_requested.connect(self.reset_picture)
+            self._picture_dialog = dlg
+        self._sync_picture_dialog()
+        self._picture_dialog.show()
+        self._picture_dialog.raise_()
+        self._picture_dialog.activateWindow()
     def _speed_pieces(self): return self.playback._speed_pieces()
     def _speed_factor(self, t: float) -> float: return self.playback._speed_factor(t)
     def _apply_speed(self, t: float, force: bool = False) -> None: self.playback._apply_speed(t, force=force)
@@ -992,29 +1131,37 @@ class MainWindow(QMainWindow):
 
     # --- Audio & Subtitles ---
     def audio_tracks(self) -> list[dict[str, Any]]: return self.audio_mixer.audio_tracks()
-    def _audio_tracks(self) -> list[dict[str, Any]]: return self.audio_mixer._audio_tracks()
-    @staticmethod
-    def _audio_label(n: int, t: dict[str, Any]) -> str: return AudioMixerController._audio_label(n, t)
-    def _update_audio_tracks(self) -> None: self.audio_mixer._update_audio_tracks()
-    def _mix_volumes(self) -> list[float]: return self.audio_mixer._mix_volumes()
-    def _push_mix(self) -> None: self.audio_mixer._push_mix()
-    def _set_mix(self, index: int, on: bool, level: float) -> None: self.audio_mixer._set_mix(index, on, level)
-    def _set_solo(self, index: int | None) -> None: self.audio_mixer._set_solo(index)
-    def _set_clean(self, index: int, on: bool) -> None: self.audio_mixer._set_clean(index, on)
-    def _clean_flags(self, count: int) -> list[bool]: return self.audio_mixer._clean_flags(count)
-    def _chosen_aid(self) -> int | None: return self.audio_mixer._chosen_aid()
-    def _audio_graph_preview(self) -> str: return self.audio_mixer._audio_graph_preview()
-    def _apply_audio_preview(self) -> None: self.audio_mixer._apply_audio_preview()
-    def _clear_audio_preview(self) -> None: self.audio_mixer._clear_audio_preview()
+    def _audio_tracks(self) -> list[dict[str, Any]]: return self.audio_mixer.audio_tracks()
+    def _update_audio_tracks(self) -> None:
+        tracks = self.audio_mixer.update_audio_tracks()
+        self.joining.restore_pending_audio(tracks)
+
+    def _mix_volumes(self) -> list[float]: return self.audio_mixer.mix_volumes()
+    def _push_mix(self) -> None: self.audio_mixer.push_mix()
+    def _set_mix(self, index: int, on: bool, level: float) -> None: self.audio_mixer.set_mix(index, on, level)
+    def _set_solo(self, index: int | None) -> None: self.audio_mixer.set_solo(index)
+    def _set_clean(self, index: int, on: bool) -> None: self.audio_mixer.set_clean(index, on)
+    def _clean_flags(self, count: int) -> list[bool]: return self.audio_mixer.clean_flags(count)
+    def _chosen_aid(self) -> int | None: return self.audio_mixer.chosen_aid()
+    def _audio_graph_preview(self) -> str: return self.audio_mixer.audio_graph_preview()
+    def _apply_audio_preview(self) -> None: self.audio_mixer.apply_audio_preview()
+    def _clear_audio_preview(self) -> None: self.audio_mixer.clear_audio_preview()
     def _select_audio_for_preview(self, aid: Any) -> None: self.audio_mixer.select_audio_for_preview(aid)
     def _restore_audio_mix(self, count: int, volumes: list[float], clean: list[bool]) -> None:
         self.audio_mixer.restore_audio_mix(count, volumes, clean)
-    def _reset_file_specific(self) -> None: self.audio_mixer.reset_file_specific()
+    def _reset_file_specific(self) -> None:
+        self.audio_mixer.reset_file_specific()
+        self.player.reset_picture()
+        self._sync_picture_dialog()
+        if self.idle:
+            self.chapters = []
+            self._current_chapter = -1
+            self.bar.set_chapters([])
     def set_audio_track(self, aid: Any) -> None: self.audio_mixer.set_audio_track(aid)
     def cycle_audio(self) -> None: self.audio_mixer.cycle_audio()
     def audio_menu(self, parent): return self.audio_mixer.audio_menu(parent)
-    def _audio_popup(self) -> None: self.audio_mixer._audio_popup()
-    def _sub_tracks(self) -> list[dict[str, Any]]: return self.audio_mixer._sub_tracks()
+    def _audio_popup(self) -> None: self.audio_mixer.audio_popup()
+    def _sub_tracks(self) -> list[dict[str, Any]]: return self.audio_mixer.sub_tracks()
     @staticmethod
     def _sub_label(t: dict[str, Any]) -> str: return AudioMixerController._sub_label(t)
     def cycle_subtitles(self) -> None: self.audio_mixer.cycle_subtitles()
@@ -1023,14 +1170,20 @@ class MainWindow(QMainWindow):
     def add_subtitle(self, path: str) -> None: self.audio_mixer.add_subtitle(path)
     def shift_subtitles(self, delta: float) -> None: self.audio_mixer.shift_subtitles(delta)
     def subtitles_menu(self, parent): return self.audio_mixer.subtitles_menu(parent)
-    def _subtitles_popup(self) -> None: self.audio_mixer._subtitles_popup()
+    def _subtitles_popup(self) -> None: self.audio_mixer.subtitles_popup()
 
     # --- Editing ---
+    @property
+    def existing_edit(self) -> EditBar | None:
+        return self.editing.existing_panel
+
+    def cancel_thumbnails(self) -> None:
+        self.editing.cancel_thumbnails()
+
     @property
     def edit(self): return self.editing.edit
     def _edit_visible(self) -> bool: return self.editing._edit_visible()
     def _edit_wanted(self) -> bool: return self.editing._edit_wanted()
-    def _stop_edit_anim(self) -> None: self.editing.finish_panel_transition()
     def toggle_edit(self) -> None:
         if not self.video_mini_active:
             if not self._edit_wanted() and self.fullscreen._window_hud:
@@ -1076,8 +1229,6 @@ class MainWindow(QMainWindow):
     def _update_summary(self) -> None: self.editing._update_summary()
     def _refresh_crop_thumb(self) -> None: self.editing._refresh_crop_thumb()
     def _frame(self) -> float: return self.editing._frame()
-    def _norm_in(self, t: float | None) -> float | None: return self.editing._norm_in(t)
-    def _norm_out(self, t: float | None) -> float | None: return self.editing._norm_out(t)
     def mark_in(self) -> None: self.editing.mark_in()
     def mark_out(self) -> None: self.editing.mark_out()
     def nudge_point(self, which: str, step: int) -> None: self.editing.nudge_point(which, step)
@@ -1090,11 +1241,8 @@ class MainWindow(QMainWindow):
     def _new_insert(self, t: float, path: str, seconds: float = 0.0, piece=None):
         return self.editing._new_insert(t, path, seconds, piece)
     def _add_insert(self, ins) -> None: self.editing._add_insert(ins)
-    def _set_audio_mode(self, mode: str) -> None: self.editing._set_audio_mode(mode)
-    def _set_format(self, fmt: str) -> None: self.editing._set_format(fmt)
-    def _set_target(self, mb: Any) -> None: self.editing._set_target(mb)
-    def _set_mute(self, on: bool) -> None: self.editing._set_mute(on)
-    def _set_ramp(self, on: bool) -> None: self.editing._set_ramp(on)
+    def _set_audio_mode(self, mode: str) -> None: self.audio_mixer.set_audio_mode(mode)
+    def _set_mute(self, on: bool) -> None: self.export_options.set_mute(on)
     def rotate_video(self) -> None: self.editing.rotate_video()
     def flip_video(self) -> None: self.editing.flip_video()
 
@@ -1139,27 +1287,19 @@ class MainWindow(QMainWindow):
     def save_copy(self) -> None: self.saving.save_copy()
     def replace_original(self, confirmed: bool = False) -> None: self.saving.replace_original(confirmed=confirmed)
     def open_custom_export(self, allow_idle: bool = False) -> None:
-        self.saving.open_custom_export(allow_idle=allow_idle)
+        self.export_options.open_custom_export(allow_idle=allow_idle)
     def apply_custom(self, values: dict, fmt: str, audio_mode: str, mute: bool) -> None:
-        self.saving.apply_custom(values, fmt, audio_mode, mute)
-    def reset_custom(self) -> None: self.saving.reset_custom()
+        self.export_options.apply_custom(values, fmt, audio_mode, mute)
+    def reset_custom(self) -> None: self.export_options.reset_custom()
     def save_custom_defaults(self, values: dict, fmt: str, audio_mode: str, mute: bool) -> None:
-        self.saving.save_custom_defaults(values, fmt, audio_mode, mute)
+        self.export_options.save_custom_defaults(values, fmt, audio_mode, mute)
     def open_ffmpeg_terminal(self) -> None: self.saving.open_ffmpeg_terminal()
-    def make_job(self, src: Path, dst: Path, custom=...): return self.saving._make_job(src, dst, custom)
-    def _make_job(self, src: Path, dst: Path, custom=...): return self.saving._make_job(src, dst, custom)
-    def output_template(self, dst: Path): return self.saving._output_template(dst)
-    def _output_template(self, dst: Path): return self.saving._output_template(dst)
-    def _output_name(self, folder: Path, stem: str, ext: str) -> Path:
-        return self.saving._output_name(folder, stem, ext)
-    def _encoder(self, codec: str) -> str: return self.saving._encoder(codec)
-    @staticmethod
-    def _missing_codec_message(job, where: str) -> str | None:
-        return SaveController._missing_codec_message(job, where)
-    def _audio_index(self) -> int | None: return self.saving._audio_index()
-    def _custom_changed(self) -> None: self.saving._custom_changed()
-    def _apply_custom_preview(self) -> None: self.saving._apply_custom_preview()
-    def _clips_folder(self) -> Path | None: return self.saving._clips_folder()
+    def make_job(self, src: Path, dst: Path, custom=...): return self.export_builder.make_job(src, dst, custom)
+    def _make_job(self, src: Path, dst: Path, custom=...): return self.export_builder.make_job(src, dst, custom)
+    def output_template(self, dst: Path): return self.export_builder.output_template(dst)
+    def _encoder(self, codec: str) -> str: return resolve_encoder(self.ffmpeg_path(), codec)
+    def _audio_index(self) -> int | None: return self.audio_mixer.audio_index()
+    def _apply_custom_preview(self) -> None: self.export_options.apply_custom_preview()
     def _plain_copy(self, job) -> bool: return self.saving._plain_copy(job)
     def _encode_again_if_too_big(self, ctx: dict[str, Any]) -> bool:
         return self.saving._encode_again_if_too_big(ctx)
@@ -1179,29 +1319,30 @@ class MainWindow(QMainWindow):
 
     def _finish_replace(self, ctx) -> None: self.saving._finish_replace(ctx)
     def _replace_risk_ok(self, src: Path, job) -> bool: return self.saving._replace_risk_ok(src, job)
-    def _record_saved(self, path: Path, title: str, update_nav: bool = False) -> None:
-        self.saving._record_saved(path, title, update_nav=update_nav)
 
     # --- Joining ---
-    def ffmpeg_path(self) -> str | None: return self.joining._ffmpeg_path()
-    def _ffmpeg_path(self) -> str | None: return self.joining._ffmpeg_path()
-    def reveal_last_saved(self) -> None: self.joining.reveal_last_saved()
+    def ffmpeg_path(self) -> str | None: return find_ffmpeg(LIB_DIR)
+    def _ffmpeg_path(self) -> str | None: return self.ffmpeg_path()
+    def reveal_last_saved(self) -> None:
+        from ..winintegration import reveal_in_explorer
+
+        if self.export_state.last_saved:
+            reveal_in_explorer(self.export_state.last_saved)
+
+    def update_join_summary(self) -> None:
+        self.joining.update_summary_if_open()
+
     def join_window(self): return self.joining.join_window()
     def open_join(self) -> None: self.joining.open_join()
     def add_to_join(self) -> None: self.joining.add_to_join()
     def edit_join_piece(self, pid: str) -> None: self.joining.edit_join_piece(pid)
     def update_join_piece(self) -> None: self.joining.update_join_piece()
-    def save_joined(self) -> None: self.joining.save_joined()
+    def save_joined(self) -> None: self.saving.save_joined(self.join_window())
     def _join_pieces(self) -> list: return self.joining._join_pieces()
     def _update_join_link(self) -> None: self.joining._update_join_link()
     def _editing_piece(self): return self.joining._editing_piece()
-    def _insert_options(self): return self.joining._insert_options()
     def _restore_pending_piece(self) -> None: self.joining._restore_pending_piece()
-    def _restore_pending_audio(self, tracks: list[dict[str, Any]]) -> None:
-        self.joining._restore_pending_audio(tracks)
     def _join_path_changed(self, path: str) -> None: self.joining._join_path_changed(path)
-    def _join_finished(self, ctx: ExportContext, result: ExportResult) -> None:
-        self.joining.on_export_completed(ctx, result)
 
     # ======================================================================
     # Меню, настройки, справка и закрытие
@@ -1240,6 +1381,7 @@ class MainWindow(QMainWindow):
             self.editing.existing_panel.set_slow_speed(self.cfg.slow_speed)
         self._reload_bindings()
         self.player.osd_enabled = self.cfg.show_osd
+        self.player.set_hwdec_pref(self.cfg.video_hwdec)
         self.player.set_screenshots(self.cfg.screenshots_path(), self.cfg.screenshot_format)
         self.placeholder.set_background(self.cfg.background_path())
         self.placeholder.sync_animations()
@@ -1345,8 +1487,44 @@ class MainWindow(QMainWindow):
             ("Previous Frame", "frame_back", lambda: self.frame_step(back=True)),
             ("A–B Loop", "ab_loop", self.ab_loop),
             ("Screenshot", "screenshot", self.screenshot),
+            ("Copy Frame", "copy_frame", self.copy_frame),
         ):
             m.addAction(self._action_label(label, action_id), fn).setEnabled(playing)
+        if self.chapters:
+            ch_menu = self._video_menu("Chapters", parent=m, qss=qss)
+            ch_menu.addAction(self._action_label("Previous Chapter", "chapter_prev"), lambda: self.chapter_step(-1))
+            ch_menu.addAction(self._action_label("Next Chapter", "chapter_next"), lambda: self.chapter_step(+1))
+            ch_menu.addSeparator()
+            cur_ch = self._active_chapter_index()
+            for idx, (t, title) in enumerate(self.chapters[:40]):
+                safe_title = title.replace("&", "&&")
+                a = ch_menu.addAction(f"{fmt_time(t)}  ·  {safe_title}", lambda i=idx: self.jump_to_chapter(i))
+                a.setCheckable(True)
+                a.setChecked(idx == cur_ch)
+            m.addMenu(ch_menu)
+        from .picture_dialog import ASPECT_CHOICES
+
+        cur_aspect, cur_deint, cur_colors = self._picture_state()
+        colors_mod = any(v != 0 for v in cur_colors.values())
+        pic_mod = cur_aspect != -1 or cur_deint or colors_mod
+        pic_menu = self._video_menu("Picture  •" if pic_mod else "Picture", parent=m, qss=qss)
+        pic_menu.setEnabled(playing)
+        ar_title = f"Aspect Ratio  ({cur_aspect})" if cur_aspect != -1 else "Aspect Ratio"
+        ar_menu = self._video_menu(ar_title, parent=pic_menu, qss=qss)
+        for label, val in ASPECT_CHOICES:
+            a = ar_menu.addAction(label, lambda v=val: self.set_video_aspect(v))
+            a.setCheckable(True)
+            a.setChecked(cur_aspect == val)
+        pic_menu.addMenu(ar_menu)
+        deint_act = pic_menu.addAction("Deinterlace", lambda: self.set_deinterlace(not cur_deint))
+        deint_act.setCheckable(True)
+        deint_act.setChecked(cur_deint)
+        adj_label = "Picture Adjustments…  •" if colors_mod else "Picture Adjustments…"
+        pic_menu.addAction(adj_label, self.open_picture_dialog)
+        pic_menu.addSeparator()
+        pic_reset = pic_menu.addAction("Reset Picture", self.reset_picture)
+        pic_reset.setEnabled(pic_mod)
+        m.addMenu(pic_menu)
         m.addSeparator()
         edit = self._video_menu("Edit", parent=m, qss=qss)
         edit.setEnabled(playing)
@@ -1430,8 +1608,12 @@ class MainWindow(QMainWindow):
         self.settings.setValue("volume", vol)
         if self.crop_ctrl.crop_overlay is not None:
             self.crop_ctrl.crop_overlay.close()
+        if self._picture_dialog is not None:
+            self._picture_dialog.close()
         if self.editing.thumbs is not None:
             self.editing.thumbs.shutdown()
+        if self.editing.storyboard is not None:
+            self.editing.storyboard.shutdown()
         self.joining.shutdown_thumbnails()
         self.persist_playback_position()
         self.player.cmd("stop")

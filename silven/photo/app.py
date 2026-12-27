@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QPoint, QRect, QSettings, QTimer
 from PySide6.QtWidgets import QApplication, QFileDialog, QWidget
 
+from .. import shortcuts
 from ..media import PHOTO_EXTS, is_photo
 from ..settings import Settings
 from ..widgets.common import restore_minimized
@@ -23,6 +24,14 @@ class PhotoApp(QObject):
         self.windows: list[PhotoWindow] = []
         self.settings = QSettings()
         self.cfg = Settings()
+
+    def sync_photo_settings(self, source: PhotoWindow) -> None:
+        """Порядок файлов и горячие клавиши общие для всех открытых фото."""
+        bindings = shortcuts.load(mode="photo")
+        source.sync_folder_and_shortcuts(bindings, source.cfg.photo_sort)
+        for window in tuple(self.windows):
+            if window is not source:
+                window.sync_folder_and_shortcuts(bindings, source.cfg.photo_sort)
 
     def open(self, paths: list, target: PhotoWindow | None = None):
         """Открыть фото: в окне target (Ctrl+O / перетаскивание в нём) или в новом.

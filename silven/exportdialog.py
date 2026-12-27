@@ -100,7 +100,7 @@ class ExportDialog(QDialog):
         self.setWindowTitle("Custom export")
         self.resize(600, 760)
         cfg = win.cfg
-        c = dict(win.saving.custom or {})
+        c = dict(win.export_state.custom or {})
         ff = find_ffmpeg(LIB_DIR)
         self.filters = ffmpeg_graph.available_filters(ff) if ff else frozenset()
         self.tracks = len(win.audio_tracks())
@@ -315,7 +315,7 @@ class ExportDialog(QDialog):
 
     def job(self):
         fmt, mode, mute = self.shared()
-        return self.win.saving._make_job(
+        return self.win.export_builder.make_job(
             Path(self.win.current_path or "x.mp4"),
             Path("out.mp4"),
             custom=dict(self.values(), fmt=fmt, audio_mode=mode, mute=mute),
@@ -408,7 +408,7 @@ class ExportDialog(QDialog):
                                 f"{fmt_mb(job.target_mb)}: the picture will break into blocks. "
                                 "Set Resolution / Frame rate to Auto or pick a bigger size.")
             else:
-                size, capped = estimate_bytes(job, win.saving.source_size, win.duration)
+                size, capped = estimate_bytes(job, win.export_state.source_size, win.duration)
                 if size:
                     parts.append(f"{'≤' if capped else '≈'} {fmt_bytes(size)}")
             parts.append(f"≈ {fmt_duration(estimate_seconds(job))} to save")

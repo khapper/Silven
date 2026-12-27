@@ -38,6 +38,7 @@ from ..join import Insert
 from ..media import PHOTO_EXTS, VIDEO_AND_AUDIO_EXTS, find_ffmpeg, is_photo
 from ..paths import LIB_DIR
 from ..settings import SEGMENT_SPEEDS
+from ..preview import SeekStoryboard
 from ..thumbs import Thumbnailer
 from ..widgets import (
     EditBar,
@@ -45,7 +46,6 @@ from ..widgets import (
     fmt_percent,
     fmt_time,
 )
-from ..winintegration import reveal_in_explorer
 from .common import pick_open_file, timer_ctx_of
 from .edit_state import merge_cuts
 
@@ -65,6 +65,7 @@ class EditController:
         self._edit_target: bool = False
         self._thumb_keys: dict[str, tuple] = {}
         self.thumbs: Thumbnailer | None = None
+        self.storyboard: SeekStoryboard | None = None
         ctx = host if isinstance(host, QObject) else None
         self._thumb_timer = QTimer(ctx, singleShot=True, interval=120)
         self._thumb_timer.timeout.connect(self._request_thumbs)
@@ -98,14 +99,28 @@ class EditController:
             self._edit_target = False
             self.finish_panel_transition()
             self._edit.hide()
-            self.host._fit_min_height()
+            self.host.edit_panel.fit_height()
+
+    def cancel_thumbnails(self) -> None:
+        self._thumb_timer.stop()
+        if self.thumbs is not None:
+            self.thumbs.cancel_running()
+        if self.storyboard is not None:
+            self.storyboard.cancel_running()
 
     def ensure_thumbnails(self) -> Thumbnailer:
-        """Общий кэш для полосы перемотки и карточек, даже до открытия монтажа."""
+        """Кэш точных кадров для монтажных карточек."""
         if self.thumbs is None:
             self.thumbs = Thumbnailer(timer_ctx_of(self.host))
             self.thumbs.ffmpeg = find_ffmpeg(LIB_DIR)
         return self.thumbs
+
+    def ensure_storyboard(self) -> SeekStoryboard:
+        """Ленивая лента превью в ОЗУ + быстрый on-demand для полосы перемотки."""
+        if self.storyboard is None:
+            self.storyboard = SeekStoryboard(timer_ctx_of(self.host))
+            self.storyboard.ffmpeg = find_ffmpeg(LIB_DIR)
+        return self.storyboard
 
     def _build_edit(self) -> None:
         h = self.host
@@ -116,51 +131,29 @@ class EditController:
         e.set_export(fmt=h.cfg.export_format, target=h.cfg.target_mb or None,
                      mute=st.mute_export, ramp=h.cfg.ramp)
         self.ensure_thumbnails().ready.connect(e.set_thumb)
-        h._bottom_layout.insertWidget(0, e)
         self._edit = e
-        e.set_in.connect(h.mark_in)
-        e.zoom.connect(h.toggle_zoom)
-        e.set_out.connect(h.mark_out)
+        e.set_in.connect(self.mark_in)
+        e.zoom.connect(self.toggle_zoom)
+        e.set_out.connect(self.mark_out)
         e.nudge.connect(self.nudge_point)
         e.jump_to.connect(self._jump_to)
-        e.cut_mark.connect(h.mark_cut)
+        e.cut_mark.connect(self.mark_cut)
         e.cut_remove.connect(self._cut_remove)
         e.clear_cuts.connect(self._clear_cuts)
         e.ramp_changed.connect(self._set_ramp)
-        e.rotate.connect(h.rotate_video)
-        e.flip.connect(h.flip_video)
-        e.format_changed.connect(self._set_format)
-        e.target_changed.connect(self._set_target)
-        e.mute_changed.connect(self._set_mute)
-        e.audio_mode_changed.connect(self._set_audio_mode)
-        e.mix_changed.connect(h._set_mix)
-        e.solo_changed.connect(h._set_solo)
-        e.clean_changed.connect(h._set_clean)
-        e.custom_requested.connect(h.open_custom_export)
-        e.custom_reset.connect(h.reset_custom)
-        e.join_add.connect(h.add_to_join)
-        e.join_open.connect(h.open_join)
-        e.insert_media.connect(h.insert_media)
+        e.rotate.connect(self.rotate_video)
+        e.flip.connect(self.flip_video)
+        e.insert_media.connect(self.insert_media)
         e.insert_remove.connect(self._insert_remove)
         e.insert_look.connect(self._insert_look)
         e.clear_inserts.connect(self._clear_inserts)
-        e.ffmpeg_terminal.connect(h.open_ffmpeg_terminal)
-        e.set_audio(count=len(h._audio_tracks()), mode=h.cfg.export_audio,
-                    fmt=h.cfg.export_format, mute=st.mute_export)
-        h._push_mix()
-        e.slow_mark.connect(h.mark_slow)
+        e.slow_mark.connect(self.mark_slow)
         e.segment_speed.connect(self._segment_speed)
         e.segment_remove.connect(self._segment_remove)
         e.clear_slows.connect(self._clear_slows)
-        e.crop_toggle.connect(h.toggle_crop)
-        e.crop_ratio.connect(h.set_crop_ratio)
-        e.crop_reset.connect(h.reset_crop)
-        e.undo.connect(h.undo)
-        e.revert_all.connect(h.revert_all)
-        e.save_copy.connect(h.save_copy)
-        e.replace_original.connect(h.replace_original)
-        e.cancel_export.connect(h.exporter.cancel)
-        e.reveal_last.connect(lambda: h.saving.last_saved and reveal_in_explorer(h.saving.last_saved))
+        h.edit_panel.attach(e)
+        e.undo.connect(self.undo)
+        e.revert_all.connect(self.revert_all)
         self._update_edit()
 
     # ======================================================================
@@ -171,31 +164,17 @@ class EditController:
 
     def toggle_edit(self) -> None:
         h = self.host
-        show = not h._edit_wanted()
+        show = not self._edit_wanted()
         if h.idle and show:
             return
         h.bar.edit.setChecked(show)
-        h._preview_changed()
-        hud_hidden = h.isFullScreen() and not h._hud_shown()
-        if h.cfg.animations and not hud_hidden and h.isVisible():
+        self._preview_changed()
+        if h.cfg.animations and h.edit_panel.can_animate():
             self._animate_edit(show)
         else:
-            h._stop_edit_anim()
+            self.finish_panel_transition()
             self.edit.setVisible(show)
-            def _after_non_anim():
-                h._fit_min_height()
-                h._sync_locked_aspect()
-
-            ctx = timer_ctx_of(self.host)
-            if ctx is not None:
-                QTimer.singleShot(0, ctx, _after_non_anim)
-            else:
-                QTimer.singleShot(0, _after_non_anim)
-            if h.isFullScreen():
-                if h._hud_shown():
-                    h._show_bar_temporarily()
-            else:
-                h._sync_edit_hud(finished=True)
+            h.edit_panel.sync_visibility()
 
     def _preview_on(self) -> bool:
         h = self.host
@@ -218,19 +197,8 @@ class EditController:
             anim.stop()
             self._finish_edit_anim()
 
-    def _layout_edit(self) -> None:
-        h = self.host
-        h._bottom_layout.invalidate()
-        h.bottom.updateGeometry()
-        h._sync_edit_hud(finished=True)
-        if h.bottom.parentWidget() is h.central:
-            h._fit_min_height()
-            h.layout_.invalidate()
-            h.layout_.activate()
-        h._bottom_layout.activate()
-
     def _animate_edit(self, show: bool) -> None:
-        # Commit geometry once. Only opacity changes between paint events.
+        # Геометрию меняем один раз, анимируем только прозрачность.
         e = self.edit
         if self._edit_anim is None:
             self._edit_anim = QVariantAnimation(timer_ctx_of(self.host))
@@ -245,7 +213,7 @@ class EditController:
             e.setGraphicsEffect(self._edit_effect)
         if show:
             e.show()
-            self._layout_edit()
+            self.host.edit_panel.relayout()
         anim.setStartValue(self._edit_effect.opacity())
         anim.setEndValue(1.0 if show else 0.0)
         anim.setDuration(155 if show else 110)
@@ -263,9 +231,7 @@ class EditController:
             self._edit.hide()
         self._edit.setGraphicsEffect(None)
         self._edit_effect = None
-        self._layout_edit()
-        self.host._sync_locked_aspect()
-        self.host._overlay_timer.start()
+        self.host.edit_panel.finish_animation()
 
     def _show_edit(self) -> None:
         if not self._edit_visible():
@@ -322,7 +288,7 @@ class EditController:
         h = self.host
         if show_panel:
             h._show_edit()
-        h._update_edit()
+        self._update_edit()
 
     def _commit_frame_change(self, *, refresh_thumb: bool = True, show_panel: bool = False) -> None:
         """Синхронизировать предпросмотр кадра в плеере, карточку Frame и миниатюру."""
@@ -362,7 +328,7 @@ class EditController:
     def revert_all(self) -> None:
         h = self.host
         st = h.edit_state
-        if not h._has_edits() and not h.crop_ctrl.cropping:
+        if not st.has_edits() and not h.crop_ctrl.cropping:
             if st.pending_slow is not None or st.pending_cut is not None:
                 st.pending_slow = st.pending_cut = None
                 self._commit_edit()
@@ -384,9 +350,11 @@ class EditController:
         if had_zoom:
             h.bar.set_view(None)
         self._thumb_keys = {}
+        self.cancel_thumbnails()
         if self.thumbs is not None:
-            self.thumbs.cancel_running()
             self.thumbs.clear()
+        if self.storyboard is not None:
+            self.storyboard.clear()
         if self._edit is not None:
             for slot in ("in", "out", "crop"):
                 self._edit.set_thumb(slot, None)
@@ -438,7 +406,7 @@ class EditController:
         self._update_crop_card()
         pending = st.pending_slow is not None or st.pending_cut is not None
         hist = st.history
-        e.set_history(bool(hist) or pending, h._has_edits() or pending)
+        e.set_history(bool(hist) or pending, st.has_edits() or pending)
         h._update_join_link()
         self._update_summary()
         if e.isVisible():
@@ -464,11 +432,11 @@ class EditController:
         st = h.edit_state
         from ..exportdialog import custom_label
 
-        self.edit.set_custom(custom_label(h.saving.custom, h.cfg.export_format))
+        self.edit.set_custom(custom_label(h.export_state.custom, h.cfg.export_format))
         if h.idle or not h.duration:
             self.edit.set_summary("")
             return
-        job = h._make_job(Path(h.current_path or "x"), Path("x"))
+        job = h.export_builder.make_job(Path(h.current_path or "x"), Path("x"))
         out_len = output_duration(job)
         parts = []
         length = fmt_time(out_len)
@@ -493,7 +461,7 @@ class EditController:
             ten = " 10-bit" if pix_fmt(job) != "yuv420p" else ""
             fmt += f" ({CODEC_NAMES.get(job.codec, job.codec)}{ten})"
         parts.append(fmt)
-        if (h._has_edits() or job.target_mb or st.mute_export) and job.fmt == "mp4" and not st.inserts:
+        if (st.has_edits() or job.target_mb or st.mute_export) and job.fmt == "mp4" and not st.inserts:
             parts.append(encoder_selection_label(job))
         if has_enhancements(job):
             parts.append("enhanced")
@@ -511,10 +479,10 @@ class EditController:
             except ValueError as exc:
                 self.edit.set_summary(f"⚠  {exc}")
                 return
-        size, capped = estimate_bytes(job, h.saving.source_size, h.duration)
+        size, capped = estimate_bytes(job, h.export_state.source_size, h.duration)
         if size:
             parts.append(("≤ " if capped else "≈ ") + fmt_bytes(size))
-        lead = "Output:" if (h._has_edits() or job.fmt != "mp4" or job.target_mb
+        lead = "Output:" if (st.has_edits() or job.fmt != "mp4" or job.target_mb
                               or st.mute_export) else "Source:"
         self.edit.set_summary(f"{lead}  " + "   ·   ".join(parts))
 
@@ -546,13 +514,6 @@ class EditController:
         h = self.host
         return 1.0 / (h._num(h.player.get("container-fps")) or 30.0)
 
-    def _norm_in(self, t: float | None) -> float | None:
-        return None if t is None or t <= 1e-3 else t
-
-    def _norm_out(self, t: float | None) -> float | None:
-        h = self.host
-        return None if t is None or t >= h.duration - 1e-3 else t
-
     def mark_in(self) -> None:
         h = self.host
         st = h.edit_state
@@ -569,7 +530,7 @@ class EditController:
         if new_out is not None and t > new_out - frame / 2:
             new_out = None
             note = "   ·   Out removed (it was before In)"
-        new_in = self._norm_in(t)
+        new_in = st.norm_in(t)
         if (new_in, new_out) != (st.trim_in, st.trim_out):
             self._begin_edit()
             st.trim_in, st.trim_out = new_in, new_out
@@ -592,7 +553,7 @@ class EditController:
         if new_in is not None and t < new_in + frame / 2:
             new_in = None
             note = "   ·   In removed (it was after Out)"
-        new_out = self._norm_out(t)
+        new_out = st.norm_out(t, h.duration)
         if (new_in, new_out) != (st.trim_in, st.trim_out):
             self._begin_edit()
             st.trim_in, st.trim_out = new_in, new_out
@@ -676,7 +637,7 @@ class EditController:
 
     def _new_insert(self, t: float, path: str, seconds: float = 0.0, piece=None) -> Insert:
         h = self.host
-        o = h._insert_options()
+        o = h.export_builder.insert_options()
         return Insert(t, path, seconds, piece, transition=o.transition, trans_dur=o.trans_dur,
                       fill=o.fill)
 
@@ -691,7 +652,7 @@ class EditController:
     def insert_settings(self) -> None:
         """Оформление НОВЫХ вставок и звук клипа со вставками."""
         h = self.host
-        o = h._insert_options()
+        o = h.export_builder.insert_options()
         from .insert_dialog import open_insert_look_dialog
 
         res = open_insert_look_dialog(
@@ -817,48 +778,12 @@ class EditController:
         h.player.osd("Flipped" if st.hflip else "Not flipped")
 
     # --- параметры сохранения (не правки — в историю не попадают) ---------------
-    def _set_format(self, fmt: str) -> None:
-        h = self.host
-        h.cfg.set("export_format", fmt)
-        if self._edit is not None:
-            self._edit.set_export(fmt=fmt)
-            self._edit.set_audio(fmt=fmt)
-        h._update_summary()
-        h.joining.update_summary_if_open()
-
-    def _set_audio_mode(self, mode: str) -> None:
-        h = self.host
-        h.cfg.set("export_audio", mode)
-        if mode != "mix":
-            h.audio_mixer.clear_solo()
-        if self._edit is not None:
-            self._edit.set_audio(mode=mode)
-        h._apply_audio_preview()
-        h._update_summary()
-
-    def _set_target(self, mb: Any) -> None:
-        h = self.host
-        h.saving.clear_custom()
-        h.cfg.set("target_mb", float(mb or 0))
-        if self._edit is not None:
-            self._edit.set_export(target=mb)
-        h._update_summary()
-        h.joining.update_summary_if_open()
-
-    def _set_mute(self, on: bool) -> None:
-        h = self.host
-        st = h.edit_state
-        st.mute_export = on
-        if self._edit is not None:
-            self._edit.set_audio(mute=on)
-        h._update_summary()
-
     def _set_ramp(self, on: bool) -> None:
         h = self.host
         h.cfg.set("ramp", on)
         self._playback.invalidate_speed()
         h._apply_speed(h.now())
-        h._update_summary()
+        self._update_summary()
 
     def mark_slow(self) -> None:
         h = self.host

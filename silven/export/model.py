@@ -295,6 +295,10 @@ def output_duration(job: Job) -> float:
     return sum(p.out for p in timeline(job))
 
 
+MIN_SOURCE_LIMIT_DURATION = 1.0
+MIN_SOURCE_LIMIT_BYTES = 256 * 1024
+
+
 def limit_trim_to_source(job: Job, source_bytes: int, source_duration: float) -> None:
     """Бюджет обрезки по средней скорости потока исходного файла."""
     if job.fmt != "mp4" or job.target_mb or source_bytes <= 0 or source_duration <= 0:
@@ -302,8 +306,13 @@ def limit_trim_to_source(job: Job, source_bytes: int, source_duration: float) ->
     if job.copy and not needs_reencode(job):
         return
     duration = output_duration(job)
-    if 0 < duration < source_duration - 0.001:
-        job.source_limit_bytes = max(1, int(source_bytes * duration / source_duration))
+    if duration < MIN_SOURCE_LIMIT_DURATION or duration >= source_duration - 0.001:
+        return
+    budget = int(source_bytes * duration / source_duration)
+    # На сверхкоротких/микро-клипах вес одного I-кадра и заголовка MP4 больше пропорциональной доли.
+    if budget < MIN_SOURCE_LIMIT_BYTES:
+        return
+    job.source_limit_bytes = budget
 
 
 def source_budget_rates(job: Job, duration: float) -> tuple[int, int]:

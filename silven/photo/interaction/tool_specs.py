@@ -100,22 +100,23 @@ TOOL_SPECS: dict[str, ToolSpec] = {
     ),
     "magic_erase": ToolSpec(
         cursor=Qt.CrossCursor,
-        hint="Click a color · adjust tolerance · Enter to apply",
+        hint="Click a color · adjust tolerance (0–255), AA & opacity · Enter to apply",
         last_group="eraser",
     ),
     "fill": ToolSpec(
         cursor=Qt.CrossCursor,
-        hint="Fill: click an area to fill · adjust tolerance & Local/All · Alt — eyedropper",
+        hint="Fill: click an area · adjust color, tolerance (0–255) & AA · Enter or click next to apply",
         last_group="fill",
     ),
     "magic_recolor": ToolSpec(
         cursor=Qt.CrossCursor,
-        hint="Magic Recolor: click a color · adjust tolerance & target color · Enter to apply",
+        hint="Magic Recolor: click a color · adjust tolerance (0–255), AA & color · Enter to apply",
         last_group="fill",
     ),
     "heal": ToolSpec(
-        cursor=Qt.CrossCursor,
-        hint="Paint over the area to remove · release to fill",
+        cursor=Qt.BlankCursor,
+        paint_cursor=True,
+        hint="Paint over the area to remove · release to fill · [ ] — size",
         last_group="eraser",
     ),
     "rectangle": ToolSpec(
@@ -145,7 +146,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
     ),
 }
 
-PAINT_CURSOR_TOOLS = frozenset(("eraser", "restore", *DRAW_TOOLS))
+PAINT_CURSOR_TOOLS = frozenset(name for name, spec in TOOL_SPECS.items() if spec.paint_cursor)
 EDITOR_ACTION_TOOLS = frozenset(
     ("eraser", "restore", "eyedropper", "move", "text", *DRAW_TOOLS, *SHAPE_TOOLS, *REGION_TOOLS)
 )

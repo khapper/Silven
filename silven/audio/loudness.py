@@ -1,7 +1,7 @@
 """Фоновый анализ R128 и применение поправки только к выбранному треку."""
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 import logging
 import math
 import os
@@ -15,8 +15,9 @@ import tempfile
 import threading
 import time
 
-from PySide6.QtCore import QObject, QStandardPaths, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
+from ..cache import media_cache
 from ..media import find_ffmpeg
 
 log = logging.getLogger("silven.audio")
@@ -230,7 +231,11 @@ def _should_persist(path: Path, cache: Path, duration_s: float | None) -> bool:
 def _open_db(cache: Path) -> sqlite3.Connection:
     cache.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(cache, timeout=2.0)
-    db.execute("PRAGMA journal_mode=WAL")
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.Error:
+        db.close()
+        raise
     db.execute("PRAGMA synchronous=NORMAL")
     db.execute(
         "CREATE TABLE IF NOT EXISTS gain("
@@ -284,8 +289,11 @@ def _prune_db(db: sqlite3.Connection, now: int, *, max_entries: int = MAX_CACHE_
 def cached_measure(path, ffmpeg, cache, cancel, *, key=None, preview=None):
     key = key if key is not None else _file_key(path)
     now = int(time.time())
+    manager = media_cache()
+    managed = cache == manager.gain
+    generation = manager.generation("gain")
     try:
-        with closing(_open_db(cache)) as db:
+        with (manager.guard("gain") if managed else nullcontext()), closing(_open_db(cache)) as db:
             row = db.execute(
                 "SELECT db, last_used FROM gain WHERE path=? AND bytes=? AND mtime=?",
                 key,
@@ -308,13 +316,17 @@ def cached_measure(path, ffmpeg, cache, cancel, *, key=None, preview=None):
         return None
     if _should_persist(Path(path), Path(cache), duration_s):
         try:
-            with closing(_open_db(cache)) as db:
+            with (manager.guard("gain") if managed else nullcontext()), closing(_open_db(cache)) as db:
+                if managed and generation != manager.generation("gain"):
+                    return value
                 db.execute(
                     "INSERT OR REPLACE INTO gain(path, bytes, mtime, db, last_used) VALUES(?,?,?,?,?)",
                     (*key, value, now),
                 )
                 _prune_db(db, now)
                 db.commit()
+            if managed:
+                manager.maintain()
         except (OSError, sqlite3.Error):
             log.debug("Could not cache loudness", exc_info=True)
     return value
@@ -335,7 +347,8 @@ class ReplayGain(QObject):
         self.gain = 0.0
         self.initial_gain = 0.0
         self._transition = None
-        self.cache = Path(QStandardPaths.writableLocation(QStandardPaths.CacheLocation)) / "r128-v2.sqlite"
+        self.cache = media_cache().gain
+        self._generation = 0
         self._cache_path = None
         self._known = {}
         self._resolved_keys: dict[str, str] = {}
@@ -344,8 +357,10 @@ class ReplayGain(QObject):
         self._result.connect(self._received)
 
     def _load_cache(self):
-        if self._cache_path == self.cache:
+        generation = media_cache().generation("gain")
+        if self._cache_path == self.cache and self._generation == generation:
             return
+        self._generation = generation
         self._known.clear()
         if not self.cache.is_file():
             self._cache_path = self.cache
