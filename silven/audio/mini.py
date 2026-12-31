@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import (
-    QEasingCurve, QRectF, QSignalBlocker, Qt, QTimer, QVariantAnimation, Signal,
+    QAbstractAnimation, QEasingCurve, QPointF, QRectF, QSignalBlocker, Qt, QVariantAnimation, Signal,
 )
 from PySide6.QtGui import QColor, QCursor, QFont, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
@@ -12,24 +12,26 @@ from PySide6.QtWidgets import (
 from .. import theme
 from ..widgets.common import PinButton, PlaybackButton, fmt_time, paint_expand_player_icon
 from ..widgets.sliders import AppleSlider
-from .common import AudioVectorButton, MarqueeLabel, alpha_color, paint_repeat_icon
+from .common import AudioVectorButton, MarqueeLabel, draw_heart, heart_animation
 
 
 class _MiniCoverThumb(QToolButton):
-    """На всей площади обложки переключается повтор."""
+    """На всей площади обложки переключается избранное (как на миниатюрах в очереди)."""
 
     def __init__(self, size: int, parent, *, single_row: bool):
         super().__init__(parent)
         self.single_row = single_row
         self.setFixedSize(size, size)
         self.setFocusPolicy(Qt.NoFocus)
+        self.setEnabled(False)
         self._pixmap = QPixmap()
         self._scaled: tuple[float, QPixmap] | None = None
         self._accent = QColor(theme.ACCENT_HI)
-        self._repeat_mode = "all"
-        self._repeat_hint = ""
-        self._hint_timer = QTimer(self, singleShot=True, interval=950)
-        self._hint_timer.timeout.connect(self._clear_repeat_hint)
+        self._liked = False
+        self._has_track = False
+        self._hovered = False
+        self._beat = heart_animation(self)
+        self._beat.valueChanged.connect(lambda *_: self.update())
 
     def set_accent(self, color: QColor) -> None:
         self._accent = QColor(color)
@@ -40,19 +42,36 @@ class _MiniCoverThumb(QToolButton):
         self._scaled = None
         self.update()
 
-    def set_repeat_mode(self, mode: str, *, flash: bool = False):
-        self._repeat_mode = mode if mode in ("all", "one", "off") else "all"
-        self.setAccessibleName(f"Repeat: {self._repeat_mode.title()}")
-        self._repeat_hint = self._repeat_mode if flash else ""
-        if flash:
-            self._hint_timer.start()
-        else:
-            self._hint_timer.stop()
+    def set_favorite(self, liked: bool, *, has_track: bool = True, animate: bool = False) -> None:
+        self._has_track = bool(has_track)
+        self._liked = bool(liked) and self._has_track
+        self.setEnabled(self._has_track)
+        if not self._has_track:
+            self._hovered = False
+        self.setAccessibleName(
+            "Remove from Favorites" if self._liked else "Add to Favorites"
+        )
+        self._beat.stop()
+        self._beat.setCurrentTime(0)
+        if self._liked and animate:
+            self._beat.start()
         self.update()
 
-    def _clear_repeat_hint(self):
-        self._repeat_hint = ""
-        self.update()
+    def enterEvent(self, e):
+        if self._has_track:
+            self._hovered = True
+            self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        if self._hovered:
+            self._hovered = False
+            self.update()
+        super().leaveEvent(e)
+
+    def hideEvent(self, e):
+        self._hovered = False
+        super().hideEvent(e)
 
     def paintEvent(self, e):
         p = QPainter(self)
@@ -80,35 +99,26 @@ class _MiniCoverThumb(QToolButton):
             p.setFont(QFont(theme.UI_FAMILY, 16))
             p.setPen(QColor(255, 255, 255, 78))
             p.drawText(box, Qt.AlignCenter, "\u266b")
-        p.restore()
 
-        if self._repeat_hint:
-            pill = QRectF(box.center().x() - 14.0, box.center().y() - 13.0, 28.0, 26.0)
-            p.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
-            p.setBrush(QColor(12, 12, 16, 198))
-            p.drawRoundedRect(pill, 8.0, 8.0)
-            icon_col = (
-                QColor(self._accent)
-                if self._repeat_hint in ("all", "one")
-                else QColor(255, 255, 255, 118)
-            )
-            paint_repeat_icon(p, pill.center().x(), pill.center().y() - 0.8, icon_col, self._repeat_hint)
-        elif not self.single_row and self._repeat_mode == "one":
-            # Компактный бейдж Repeat One в правом нижнем углу обложки
-            badge = QRectF(box.right() - 18.0, box.bottom() - 18.0, 14.0, 14.0)
-            p.setPen(QPen(alpha_color(self._accent, 210), 1.0))
-            p.setBrush(QColor(12, 12, 16, 208))
-            p.drawRoundedRect(badge, 4.5, 4.5)
-            f_one = QFont(theme.UI_FAMILY)
-            f_one.setPixelSize(9)
-            f_one.setWeight(theme.SEMIBOLD)
-            p.setFont(f_one)
-            p.setPen(QColor(self._accent))
-            p.drawText(badge, Qt.AlignCenter, "1")
+        show_heart_hover = self._hovered and self._has_track
+        if show_heart_hover:
+            p.fillRect(box, QColor(0, 0, 0, 140))
+            pulse = self._beat.currentValue() if (self._liked and self._beat.state() == QAbstractAnimation.Running) else 1.0
+            heart_size = 20.0 if self.single_row else 24.0
+            draw_heart(p, box.center(), heart_size * pulse, self._liked)
+        p.restore()
 
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
         p.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+
+        if self._liked and self._has_track and not show_heart_hover:
+            # Тот же компактный бейдж избранного, что и на миниатюре в очереди.
+            center = box.bottomRight() - QPointF(8.0, 8.0)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#18131c"))
+            p.drawEllipse(center, 7.5, 7.5)
+            draw_heart(p, center, 10.0, True)
         p.end()
 
 
@@ -184,6 +194,7 @@ class MiniPlayerBar(QWidget):
     prev_clicked = Signal()
     play_clicked = Signal()
     next_clicked = Signal()
+    favorite_clicked = Signal()
     repeat_clicked = Signal()
     seek_fraction_requested = Signal(float)
     scrub_started = Signal()
@@ -199,7 +210,7 @@ class MiniPlayerBar(QWidget):
         self._animations = True
         self._hovered = False
         self.cover = _MiniCoverThumb(42 if single_row else 54, self, single_row=single_row)
-        self.cover.clicked.connect(self.repeat_clicked)
+        self.cover.clicked.connect(self.favorite_clicked)
         self.title_lbl = MarqueeLabel(
             "No audio loaded", align=Qt.AlignLeft, font_px=14, weight=theme.SEMIBOLD,
             color=theme.TEXT, hint_max_w=132, parent=self,
@@ -210,8 +221,10 @@ class MiniPlayerBar(QWidget):
         )
         self.pin_btn = PinButton(self, compact_pill=True)
         self.pin_btn.setFixedSize(24, 22)
-        self.favorite_btn = AudioVectorButton("favorite", fixed=(24, 24), parent=self)
-        self.favorite_btn.setEnabled(False)
+        self.repeat_btn = AudioVectorButton("repeat", fixed=(24, 24), parent=self)
+        self.repeat_btn.set_state("all")
+        self.repeat_btn.setAccessibleName("Repeat: All")
+        self.repeat_btn.clicked.connect(self.repeat_clicked)
         self.prev_btn = self._icon_btn("prev_file", 11.5, 26 if single_row else 24)
         self.prev_btn.setAccessibleName("Previous track")
         self.prev_btn.clicked.connect(self.prev_clicked)
@@ -238,7 +251,7 @@ class MiniPlayerBar(QWidget):
         self.mute_btn.clicked.connect(self.mute_clicked)
         self.vol = AppleSlider(track=3, fill="#ffffff", parent=self)
         self.vol.pad = 5
-        self.vol.setFixedWidth(76 if single_row else 83)
+        self.vol.setFixedWidth(66 if single_row else 83)
         self.vol.setRange(0, 100)
         self.vol.valueChanged.connect(self.volume_changed)
 
@@ -257,7 +270,7 @@ class MiniPlayerBar(QWidget):
         self.set_progress(0, 0)
 
     def _build_single_row(self):
-        for widget in (self.title_lbl, self.artist_lbl, self.favorite_btn, self.min_btn, self.close_btn):
+        for widget in (self.title_lbl, self.artist_lbl, self.min_btn, self.close_btn):
             widget.hide()
         self.separator = QFrame(self)
         self.separator.setObjectName("MiniSep")
@@ -270,7 +283,7 @@ class MiniPlayerBar(QWidget):
         row.setSpacing(4)
         row.addWidget(self.cover)
         row.addStretch()
-        for widget in (self.prev_btn, self.play_btn, self.next_btn):
+        for widget in (self.prev_btn, self.play_btn, self.next_btn, self.repeat_btn):
             row.addWidget(widget)
         row.addStretch()
         for widget in (self.separator, self.mute_btn, self.vol, self.pin_btn, self.restore_btn):
@@ -292,7 +305,7 @@ class MiniPlayerBar(QWidget):
         self.prev_btn.move(73, 38)
         self.play_btn.move(107, 38)
         self.next_btn.move(141, 38)
-        self.favorite_btn.move(178, 38)
+        self.repeat_btn.move(178, 38)
         self.mute_btn.move(212, 38)
         self.vol.move(236, 39)
         self.progress.setGeometry(3, 62, 320, 16)
@@ -424,6 +437,7 @@ class MiniPlayerBar(QWidget):
 
     def set_accent(self, accent: QColor, accent_hi: QColor) -> None:
         self.cover.set_accent(accent_hi)
+        self.repeat_btn.set_accent(accent, accent_hi)
         self.progress.set_fill_color(accent_hi)
         self.pin_btn.accent = QColor(accent_hi)
         self.pin_btn.update()
@@ -500,5 +514,12 @@ class MiniPlayerBar(QWidget):
             self.progress.setValue(round(self.progress.maximum() * fraction))
         self._update_time()
 
-    def set_repeat_mode(self, mode: str, *, flash: bool = False):
-        self.cover.set_repeat_mode(mode, flash=flash)
+    def set_favorite(self, liked: bool, *, has_track: bool = True, animate: bool = False) -> None:
+        self.cover.set_favorite(liked, has_track=has_track, animate=animate)
+
+    def set_repeat_mode(self, mode: str) -> None:
+        norm = mode if mode in ("all", "one", "off") else "all"
+        self.repeat_btn.set_state(norm)
+        self.repeat_btn.setAccessibleName(
+            {"all": "Repeat: All", "one": "Repeat: Track", "off": "Repeat: Off"}[norm]
+        )

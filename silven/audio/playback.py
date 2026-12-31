@@ -698,7 +698,7 @@ class AudioPlaybackController(QObject):
             {"all": "Repeat: All", "one": "Repeat: Track", "off": "Repeat: Off"}[self.repeat_mode]
         )
         if hasattr(self.host, "mini_pane"):
-            self.host.mini_pane.set_repeat_mode(self.repeat_mode, flash=self.host.is_mini_mode())
+            self.host.mini_pane.set_repeat_mode(self.repeat_mode)
 
     def save_resume_position_on_close(self) -> None:
         path = self.host.current_path

@@ -150,7 +150,7 @@ class MiniModeController:
             len(self.host.queue) > 1,
             has_track=self.host.current_path is not None,
         )
-        self.host.mini_pane.set_repeat_mode(self.host.repeat_mode, flash=False)
+        self.host.mini_pane.set_repeat_mode(self.host.repeat_mode)
         vol = self.host.volume_ui.read_volume(self.host.volume_ui.vol.value())
         muted = bool(self.host.engine.get("mute", False))
         self.host.mini_pane.set_volume_state(vol, muted)

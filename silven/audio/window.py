@@ -568,9 +568,9 @@ class AudioWindow(QWidget):
         path = self.current_path
         animate = bool(added_key and path and added_key == _norm_key(path) and self.cfg.animations)
         liked = self.favorites.contains(path)
-        for button in (self.favorite_btn, self.mini_pane.favorite_btn):
-            button.setEnabled(path is not None)
-            button.set_favorite(liked, animate=animate and button.isVisible())
+        self.favorite_btn.setEnabled(path is not None)
+        self.favorite_btn.set_favorite(liked, animate=animate and self.favorite_btn.isVisible())
+        self.mini_pane.set_favorite(liked, has_track=path is not None, animate=animate and self.mini_pane.isVisible())
         self._sync_title_hits()
 
     def _sync_title_hits(self):
@@ -783,7 +783,7 @@ class AudioWindow(QWidget):
         self.mini_pane = MiniPlayerBar(self, single_row=self._system_frame)
         self.mini_pane.hide()
         self.mini_pane.pin_btn.clicked.connect(self.toggle_on_top)
-        self.mini_pane.favorite_btn.clicked.connect(self.toggle_favorite)
+        self.mini_pane.favorite_clicked.connect(self.toggle_favorite)
         self.mini_pane.minimize_clicked.connect(self.minimize_from_mini)
         self.mini_pane.restore_clicked.connect(self.exit_mini_mode)
         self.mini_pane.close_clicked.connect(self.close)
