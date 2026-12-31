@@ -49,7 +49,7 @@ class TrackMetaController:
 
     def subtitle_text(self, tags: AudioTags, path: Path) -> str:
         parts = [tags.artist, tags.album] if self.host.cfg.audio_show_album else [tags.artist]
-        return "  ·  ".join(x for x in parts if x) or path.name
+        return "  ·  ".join(x for x in parts if x) or "Unknown artist"
 
     def refresh_track_labels(self) -> None:
         title_w, artist_w = self.meta_max_widths()
