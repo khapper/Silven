@@ -88,16 +88,19 @@ def _restore_on_qimage(
         with QPainter(scratch) as sp:
             sp.setCompositionMode(QPainter.CompositionMode_DestinationIn)
             sp.drawImage(0, 0, alpha)
-        import numpy as np
+        from ...photo_algorithms._native import img_lib, qimage_const_ptr, qimage_mut_ptr
 
         dst_patch = dst.copy(box).convertToFormat(QImage.Format_ARGB32_Premultiplied)
         src_patch = src.copy(box).convertToFormat(QImage.Format_ARGB32_Premultiplied)
-        h, w_b = box.height(), box.width()
-        d_arr = np.frombuffer(dst_patch.bits(), np.uint8).reshape(h, dst_patch.bytesPerLine() // 4, 4)[:, :w_b]
-        s_arr = np.frombuffer(src_patch.constBits(), np.uint8).reshape(h, src_patch.bytesPerLine() // 4, 4)[:, :w_b]
-        k = np.frombuffer(scratch.constBits(), np.uint8).reshape(h, scratch.bytesPerLine() // 4, 4)[:, :w_b, 3:4].astype(np.uint16)
-        inv_k = 255 - k
-        d_arr[:] = ((d_arr.astype(np.uint16) * inv_k + s_arr.astype(np.uint16) * k + 127) // 255).astype(np.uint8)
+        d_ptr, d_stride = qimage_mut_ptr(dst_patch)
+        s_ptr, s_stride = qimage_const_ptr(src_patch)
+        m_ptr, m_stride = qimage_const_ptr(scratch)
+        img_lib().silven_restore_blend_clip(
+            box.width(), box.height(),
+            d_ptr, d_stride,
+            s_ptr, s_stride,
+            m_ptr, m_stride,
+        )
         with QPainter(dst) as p:
             p.setCompositionMode(QPainter.CompositionMode_Source)
             p.drawImage(box.topLeft(), dst_patch)
@@ -214,17 +217,19 @@ def has_transparent_pixels(img: QImage) -> bool:
     """Быстрая проверка, есть ли в изображении хотя бы один полупрозрачный/прозрачный пиксель."""
     if img.isNull() or not img.hasAlphaChannel():
         return False
-    # Qt extracts the alpha channel in native code. Exclude row padding.
-    alpha = img.convertToFormat(QImage.Format_Alpha8)
-    if alpha.isNull():
-        return True
-    pixels = alpha.constBits()
-    width = alpha.width()
-    stride = alpha.bytesPerLine()
-    if width == stride:
-        return pixels.tobytes().count(255) != width * alpha.height()
-    return any(pixels[y:y + width].tobytes().count(255) != width
-               for y in range(0, alpha.sizeInBytes(), stride))
+    from ...photo_algorithms._native import img_lib, qimage_const_ptr
+
+    fmt = img.format()
+    if fmt in (QImage.Format_ARGB32, QImage.Format_ARGB32_Premultiplied, QImage.Format_RGBA8888, QImage.Format_RGBA8888_Premultiplied):
+        src = img
+        bpp, alpha_off = 4, 3
+    else:
+        src = img.convertToFormat(QImage.Format_Alpha8)
+        if src.isNull():
+            return True
+        bpp, alpha_off = 1, 0
+    ptr, stride = qimage_const_ptr(src)
+    return bool(img_lib().silven_has_transparent(src.width(), src.height(), ptr, stride, bpp, alpha_off))
 
 
 

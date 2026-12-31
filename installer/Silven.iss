@@ -3,7 +3,7 @@
 
 #define MyAppName "Silven"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.3.2"
+  #define MyAppVersion "1.3.3"
 #endif
 #define MyAppPublisher "khapper"
 #define MyAppURL "https://github.com/khapper/Silven"

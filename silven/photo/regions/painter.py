@@ -41,7 +41,7 @@ class RegionOverlayPainter:
             try:
                 outline = selection_outline(path, transform, width, height)
             except (ImportError, OSError):
-                # Freehand selections also work in builds without OpenCV.
+                # Freehand selections fall back to simple vector stroke if native lib fails.
                 outline = QImage()
             if outline.isNull():
                 painter.save()

@@ -14,12 +14,10 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['tkinter', 'PIL'],
+    excludes=['tkinter', 'PIL', 'numpy', 'cv2'],
     noarchive=False,
     optimize=0,
 )
-# Фоторедактору нужны только операции с матрицами, без видеоплагина OpenCV.
-a.binaries = [entry for entry in a.binaries if 'opencv_videoio_ffmpeg' not in entry[0].lower()]
 pyz = PYZ(a.pure)
 
 exe = EXE(

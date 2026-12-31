@@ -355,12 +355,19 @@ def on_look_scope_changed(dlg: SettingsDialog) -> None:
 
 
 def current_look(dlg: SettingsDialog) -> dict:
+    active_mode = "video" if dlg._initial_mode == "general" else dlg._initial_mode
+    if dlg._look_scope_val in ("all", active_mode):
+        tint_alpha = dlg.tint_alpha.value()
+        panel_alpha = dlg.panel_alpha.value()
+    else:
+        tint_alpha = dlg._look_edits[active_mode]["tint_alpha"]
+        panel_alpha = dlg._look_edits[active_mode]["panel_alpha"]
     return {
         "accent": dlg.accent.color,
         "tint": dlg.tint.color,
-        "tint_alpha": dlg.tint_alpha.value(),
+        "tint_alpha": tint_alpha,
         "panel": dlg.panel.color,
-        "panel_alpha": dlg.panel_alpha.value(),
+        "panel_alpha": panel_alpha,
     }
 
 
@@ -391,11 +398,11 @@ def update_alpha_rows(dlg: SettingsDialog) -> None:
     for row in [dlg._glass_row, *dlg._alpha_rows]:
         enabled = not system and (row is dlg._glass_row or (wi.IS_WIN and dlg.glass.isChecked()))
         row.setEnabled(enabled)
-        if system and row.graphicsEffect() is None:
+        if not enabled and row.graphicsEffect() is None:
             dim = QGraphicsOpacityEffect(row)
             dim.setOpacity(0.48)
             row.setGraphicsEffect(dim)
-        elif not system and row.graphicsEffect() is not None:
+        elif enabled and row.graphicsEffect() is not None:
             row.setGraphicsEffect(None)
 
 

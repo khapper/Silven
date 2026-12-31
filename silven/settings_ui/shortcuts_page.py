@@ -129,6 +129,25 @@ class KeyChip(QPushButton):
             self.removed.emit()
 
 
+_COEXIST_GROUPS = (
+    frozenset({"quick_eyedropper", "magnetic_lasso_straight"}),
+)
+
+_AUDIO_RESERVED_KEYS = frozenset({"DEL", "BS", "Ctrl+z", "Ctrl+a"})
+
+
+def _reserved_reason(mode: str, key: str) -> str | None:
+    if mode == "video" and len(key) == 1 and key.isdigit():
+        return "Keys 0–9 are fixed for seeking (0–90%) in Video mode."
+    if mode == "audio" and key in _AUDIO_RESERVED_KEYS:
+        return "Delete, Backspace, Ctrl+Z and Ctrl+A are reserved for queue and playlist actions in Audio mode."
+    return None
+
+
+def _actions_can_share(a: str, b: str) -> bool:
+    return any(a in group and b in group for group in _COEXIST_GROUPS)
+
+
 class ShortcutsPage(QWidget):
     def __init__(self, parent=None, *, audio=False, mode: str | None = None):
         super().__init__(parent)
@@ -161,9 +180,9 @@ class ShortcutsPage(QWidget):
         self.scroll = scroll
 
         if self.mode == "audio":
-            mode_hint = "Use the mouse wheel to change volume."
+            mode_hint = "Use the mouse wheel to change volume. Delete, Backspace, Ctrl+Z and Ctrl+A are reserved for queue actions."
         elif self.mode == "photo":
-            mode_hint = "You can also bind Mouse Wheel (e.g. for next/previous photo) or Esc (close)."
+            mode_hint = "You can also bind Mouse Wheel (e.g. for next/previous photo)."
         else:
             mode_hint = "Mouse controls and keys 0–9 (jump to 0–90%) are fixed."
         hint = QLabel(
@@ -180,6 +199,7 @@ class ShortcutsPage(QWidget):
         lay.addWidget(hint)
         lay.addWidget(scroll, 1)
         self._rows: list[tuple[QWidget, str]] = []
+        self._groups: list[tuple[QWidget, QWidget, list[tuple[QWidget, str]]]] = []
         self._built = False
 
     def ensure_built(self):
@@ -199,6 +219,7 @@ class ShortcutsPage(QWidget):
             if item.widget():
                 item.widget().deleteLater()
         self._rows = []
+        self._groups = []
         allow_wheel = self.mode == "photo"
         for group in dict.fromkeys(a.group for a in self.actions):
             title = QLabel(group.upper(), objectName="SectionTitle")
@@ -206,6 +227,7 @@ class ShortcutsPage(QWidget):
             self.col.addSpacing(10)
             self.col.addWidget(title)
             self.col.addWidget(card)
+            group_rows: list[tuple[QWidget, str]] = []
             for a in self.actions:
                 if a.group != group:
                     continue
@@ -225,12 +247,16 @@ class ShortcutsPage(QWidget):
                     add.captured.connect(lambda k, aid=a.id: self._assign(aid, None, k))
                     kh.addWidget(add)
                 row = card.add_row(a.title, keys)
-                self._rows.append(
-                    (
-                        row,
-                        f"{a.title} {a.group} " + " ".join(shortcuts.display(k) for k in current),
-                    )
+                entry = (
+                    row,
+                    f"{a.title} {a.group} "
+                    + " ".join(shortcuts.display(k) for k in current)
+                    + " "
+                    + " ".join(current),
                 )
+                self._rows.append(entry)
+                group_rows.append(entry)
+            self._groups.append((title, card, group_rows))
         self.col.addStretch(1)
         self._filter(self.search.text())
 
@@ -240,11 +266,25 @@ class ShortcutsPage(QWidget):
             if not text:
                 return
             self.ensure_built()
-        for row, haystack in self._rows:
-            row.setVisible(not text or text in haystack.lower())
+        for title, card, group_rows in self._groups:
+            any_visible = False
+            for row, haystack in group_rows:
+                visible = not text or text in haystack.lower()
+                row.setVisible(visible)
+                if visible:
+                    any_visible = True
+            title.setVisible(any_visible)
+            card.setVisible(any_visible)
 
-    def _owner(self, key: str) -> str | None:
-        return next((aid for aid, keys in self.bindings.items() if key in keys), None)
+    def _owner(self, key: str, aid: str | None = None) -> str | None:
+        return next(
+            (
+                other
+                for other, keys in self.bindings.items()
+                if key in keys and (aid is None or other == aid or not _actions_can_share(aid, other))
+            ),
+            None,
+        )
 
     def _rebuild_preserving_scroll(self):
         val = self.scroll.verticalScrollBar().value()
@@ -254,7 +294,17 @@ class ShortcutsPage(QWidget):
     def _assign(self, aid: str, index: int | None, key: str):
         from .. import shortcuts
 
-        owner = self._owner(key)
+        reason = _reserved_reason(self.mode, key)
+        if reason is not None:
+            QMessageBox.information(self, "Reserved shortcut", reason)
+            return
+
+        current = list(self.bindings.get(aid, []))
+        # Не теряем соседний бинд и не переставляем клавиши молча при вводе дубля.
+        if key in current:
+            return
+
+        owner = self._owner(key, aid)
         if owner and owner != aid:
             other = self.by_id[owner].title
             r = QMessageBox.question(
@@ -266,12 +316,11 @@ class ShortcutsPage(QWidget):
             if r != QMessageBox.Yes:
                 return
             self.bindings[owner] = [k for k in self.bindings[owner] if k != key]
-        keys = [k for k in self.bindings.get(aid, []) if k != key]
-        if index is None or index >= len(keys):
-            keys.append(key)
+        if index is None or index >= len(current):
+            current.append(key)
         else:
-            keys[index] = key
-        self.bindings[aid] = keys[:self.max_keys]
+            current[index] = key
+        self.bindings[aid] = current[:self.max_keys]
         QTimer.singleShot(0, self._rebuild_preserving_scroll)
 
     def _remove(self, aid: str, index: int):

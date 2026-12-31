@@ -1,13 +1,15 @@
-"""Пиксельные операции инструментов областей: маскирование, heal (DLL/OpenCV), вырезка и привязка к краям."""
+"""Пиксельные операции инструментов областей: маскирование, heal (Rust DLL), вырезка и привязка к краям."""
 from __future__ import annotations
 
-import math
+import ctypes as ct
 import sys
 from functools import lru_cache
 from threading import Event
 
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QImage, QPainter, QPainterPath
+
+from ...photo_algorithms._native import img_lib, qimage_const_ptr
 
 
 def _mask(path: QPainterPath, bounds) -> QImage:
@@ -24,29 +26,27 @@ def _mask(path: QPainterPath, bounds) -> QImage:
 
 
 @lru_cache(maxsize=1)
-def _heal_engine():
-    import ctypes as ct
-
+def _heal_engines():
     from ...paths import ASSETS_DIR
 
     if sys.platform != "win32":
-        return None
-    try:
-        fn = ct.CDLL(str(ASSETS_DIR / "silven_heal.dll")).silven_heal
-    except (OSError, AttributeError):
-        import logging
+        raise OSError("silven_heal.dll is supported only on Windows x64")
+    lib = ct.CDLL(str(ASSETS_DIR / "silven_heal.dll"))
+    sig = [ct.c_size_t, ct.c_size_t, ct.c_void_p, ct.c_void_p, ct.CFUNCTYPE(ct.c_int)]
+    lib.silven_heal.argtypes = sig
+    lib.silven_heal.restype = ct.c_int
+    lib.silven_heal_membrane.argtypes = sig
+    lib.silven_heal_membrane.restype = ct.c_int
+    return lib.silven_heal, lib.silven_heal_membrane
 
-        logging.getLogger(__name__).warning("Native Heal unavailable, using OpenCV", exc_info=True)
-        return None
-    fn.argtypes = [ct.c_size_t, ct.c_size_t, ct.c_void_p, ct.c_void_p, ct.CFUNCTYPE(ct.c_int)]
-    fn.restype = ct.c_int
-    return fn
+
+def _heal_engine():
+    """Совместимый хелпер, возвращающий основной движок silven_heal."""
+    return _heal_engines()[0]
 
 
 def heal_region(image: QImage, path: QPainterPath, *, cancel: Event | None = None) -> QImage:
-    """PhotoCraft Remove, restricted to a sampling window around the stroke."""
-    import ctypes as ct
-
+    """PhotoCraft 0.25.0 Remove, restricted to a sampling window around the stroke."""
     stop = cancel or Event()
     area = path.boundingRect().toAlignedRect().intersected(image.rect())
     if stop.is_set() or area.isEmpty():
@@ -58,31 +58,17 @@ def heal_region(image: QImage, path: QPainterPath, *, cancel: Event | None = Non
     if mask.isNull() or patch.isNull() or stop.is_set():
         return QImage()
     w, h = patch.width(), patch.height()
-    engine = _heal_engine()
-    if engine is not None and w * h <= 4194304:
-        # Alpha8 scanlines can contain padding. Rust expects tightly packed rows.
-        rows = mask.bits()
-        stride = mask.bytesPerLine()
-        packed = rows if stride == w else bytearray().join(rows[y * stride : y * stride + w] for y in range(h))
-        pixels = (ct.c_ubyte * (w * h * 4)).from_buffer(patch.bits())
-        weights = (ct.c_ubyte * (w * h)).from_buffer(packed)
-        if not engine(w, h, pixels, weights, ct.CFUNCTYPE(ct.c_int)(stop.is_set)):
-            return QImage()
-    else:
-        # Bound peak memory for oversized strokes or platforms without the DLL.
-        from ...photo_algorithms.edges import _libraries, _pixels
-
-        np, cv2 = _libraries()
-        rgba = _pixels(patch, np)
-        hole = np.frombuffer(mask.constBits(), np.uint8).reshape(h, -1)[:, :w] >= 128
-        if stop.is_set() or not np.any((~hole) & (rgba[:, :, 3] != 0)):
-            return QImage()
-        missing = hole.astype(np.uint8)
-        rgba[:, :, :3] = cv2.inpaint(rgba[:, :, :3], missing, 3, cv2.INPAINT_NS)
-        if stop.is_set():
-            return QImage()
-        if not np.all(rgba[:, :, 3] == 255):
-            rgba[:, :, 3] = cv2.inpaint(rgba[:, :, 3], missing, 3, cv2.INPAINT_NS)
+    heal_fn, membrane_fn = _heal_engines()
+    # Alpha8 scanlines can contain padding. Rust expects tightly packed rows.
+    rows = mask.bits()
+    stride = mask.bytesPerLine()
+    packed = rows if stride == w else bytearray().join(rows[y * stride : y * stride + w] for y in range(h))
+    pixels = (ct.c_ubyte * (w * h * 4)).from_buffer(patch.bits())
+    weights = (ct.c_ubyte * (w * h)).from_buffer(packed)
+    engine = heal_fn if w * h <= 4_194_304 else membrane_fn
+    if not engine(w, h, pixels, weights, ct.CFUNCTYPE(ct.c_int)(stop.is_set)):
+        return QImage()
+    del pixels, weights
     if stop.is_set():
         return QImage()
     result = image.convertToFormat(QImage.Format_ARGB32_Premultiplied).copy()
@@ -124,30 +110,21 @@ def cut_selection(image: QImage, path: QPainterPath, *, mask=None) -> tuple[QIma
 
 def snap_to_edge(image: QImage, point: QPointF, radius: int) -> QPointF:
     """Attract a lasso sample to a nearby contrast edge."""
-    x, y = math.floor(point.x()), math.floor(point.y())
-    step = max(1, radius // 7)
-
-    def search(cx, cy, span, hop):
-        best, threshold = None, 22.0
-        for ny in range(max(hop, cy - span), min(image.height() - hop, cy + span + 1), hop):
-            for nx in range(max(hop, cx - span), min(image.width() - hop, cx + span + 1), hop):
-                distance = math.hypot(nx - x, ny - y)
-                if distance > radius:
-                    continue
-                left, right = image.pixel(nx - hop, ny), image.pixel(nx + hop, ny)
-                top, bottom = image.pixel(nx, ny - hop), image.pixel(nx, ny + hop)
-                contrast = max(
-                    abs((first >> shift & 255) - (second >> shift & 255))
-                    for first, second in ((left, right), (top, bottom))
-                    for shift in (0, 8, 16, 24)
-                )
-                score = contrast / (1 + 2.0 * distance / radius)
-                if score > threshold:
-                    best, threshold = (nx, ny), score
-        return best
-
-    coarse = search(x, y, radius, step)
-    if coarse is None:
+    if image.isNull():
         return point
-    edge = search(*coarse, step * 2, 1) if step > 1 else coarse
-    return QPointF(edge[0] + 0.5, edge[1] + 0.5) if edge is not None else point
+    src = (
+        image
+        if image.format() in (QImage.Format_RGB32, QImage.Format_ARGB32, QImage.Format_ARGB32_Premultiplied, QImage.Format_RGBA8888)
+        else image.convertToFormat(QImage.Format_RGBA8888)
+    )
+    if src.isNull():
+        return point
+    src_ptr, src_stride = qimage_const_ptr(src)
+    out_x = ct.c_double(point.x())
+    out_y = ct.c_double(point.y())
+    ok = img_lib().silven_snap_to_edge(
+        src.width(), src.height(), src_ptr, src_stride,
+        float(point.x()), float(point.y()), int(radius),
+        ct.byref(out_x), ct.byref(out_y),
+    )
+    return QPointF(out_x.value, out_y.value) if ok else point

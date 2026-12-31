@@ -15,8 +15,9 @@ MAGIC_IMPORTS = {
     "PySide6.QtCore": {"QPoint"},
     "PySide6.QtGui": {"QImage"},
     "threading": {"Event"},
+    "pathlib": {"Path"},
 }
-MAGIC_STDLIB = {"collections", "functools", "itertools", "math", "typing"}
+MAGIC_STDLIB = {"collections", "ctypes", "functools", "itertools", "math", "typing"}
 
 
 def check_magic_erase(path: Path) -> None:

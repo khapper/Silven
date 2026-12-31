@@ -727,7 +727,7 @@ def _draw_foreground_motif(
             fig.dots.append((pt, max(1.1, w * 2.1)))
 
     elif motif == 5:
-        # 6. Преломляющая стеклянная сфера (линза уже преломила поле в NumPy) + тонкий меридиан
+        # 6. Преломляющая стеклянная сфера (линза уже преломила поле в Rust) + тонкий меридиан
         ox = side * meta.get("ox", 0.5)
         oy = side * meta.get("oy", 0.5)
         sr = side * meta.get("sr", 0.26)
@@ -818,170 +818,98 @@ def _draw_foreground_motif(
 
 
 # --------------------------------------------------------------------------
-# Основной рендер светового поля (NumPy linear RGB) + векторного слоя
+# Основной рендер светового поля (Rust linear RGB) + векторного слоя
 # --------------------------------------------------------------------------
 def _render(seed: int, side: int) -> QImage:
-    # NumPy загружаем лениво только при первом треке без обложки в фоновом потоке.
-    import numpy as np
+    import ctypes as ct
+
+    from ..photo_algorithms._native import CAuroraParams, img_lib
 
     u32 = int(seed) & 0xFFFFFFFF
     py_rng = random.Random(u32)
-    rng = np.random.default_rng(u32)
+    rng = random.Random(u32 ^ 0xA5A5_5A5A)
 
     bg_t, c1_t, c2_t, c3_t, hi_t = _build_palette(py_rng)
-    bg = np.array(bg_t, dtype=np.float32)
-    c1 = np.array(c1_t, dtype=np.float32)
-    c2 = np.array(c2_t, dtype=np.float32)
-    c3 = np.array(c3_t, dtype=np.float32)
-    hi = np.array(hi_t, dtype=np.float32)
-
-    def bell(z):
-        return np.exp(-z * z)
-
-    def mix(ca, cb, t):
-        return ca + np.clip(t, 0.0, 1.0)[..., None] * (cb - ca)
-
-    motif = int(rng.integers(0, 8))
-    field_kind = int(rng.integers(0, 4))
-
-    # Гладкое световое поле без высокочастотного муара считаем на сетке до 192×192.
+    motif = rng.randrange(8)
+    field_kind = rng.randrange(4)
     n = min(side, 192)
-    axis = (np.arange(n, dtype=np.float32) + 0.5) / n
-    x, y = axis[None, :], axis[:, None]
-
-    flip_x = bool(rng.integers(0, 2))
-    flip_y = bool(rng.integers(0, 2))
-    u = (1.0 - x) if flip_x else x
-    v = (1.0 - y) if flip_y else y
-    phase = float(rng.uniform(-math.pi, math.pi))
+    flip_x = bool(rng.randrange(2))
+    flip_y = bool(rng.randrange(2))
+    phase = rng.uniform(-math.pi, math.pi)
 
     meta: dict[str, float] = {}
-    if motif == 5:
-        # Оптическое преломление координат внутри стеклянной сферы-линзы
-        ox = float(rng.uniform(0.38, 0.62))
-        oy = float(rng.uniform(0.38, 0.62))
-        sr = float(rng.uniform(0.24, 0.285))
-        meta["ox"], meta["oy"], meta["sr"] = ox, oy, sr
-        dx = x - ox
-        dy = y - oy
-        dist = np.sqrt(dx * dx + dy * dy + 1e-7)
-        inside = dist < sr
-        rn = np.minimum(dist / sr, 1.0)
-        # Эффект выпуклой линзы с мягким закручиванием у края
-        lens_k = 0.52 + 0.42 * (rn * rn)
-        twist = 0.55 * (1.0 - rn * rn) * (1.0 if flip_x else -1.0)
-        ct, st = np.cos(twist), np.sin(twist)
-        ldx = (dx * ct - dy * st) * lens_k
-        ldy = (dx * st + dy * ct) * lens_k
-        u_src = np.where(inside, ox + ldx, x)
-        v_src = np.where(inside, oy + ldy, y)
-        u = (1.0 - u_src) if flip_x else u_src
-        v = (1.0 - v_src) if flip_y else v_src
+    ox = oy = sr = light_ang = tilt = folds = ang = freq = twist = 0.0
+    bands = 2
+    arms = 2
+    blobs = ((ct.c_float * 4) * 4)()
 
-    cx0 = float(rng.uniform(0.30, 0.70))
-    cy0 = float(rng.uniform(0.30, 0.70))
-    sky = bg + c1 * (0.28 * bell((u - cx0) / 0.62) * bell((v - cy0) / 0.62))[..., None]
+    if motif == 5:
+        ox = rng.uniform(0.38, 0.62)
+        oy = rng.uniform(0.38, 0.62)
+        sr = rng.uniform(0.24, 0.285)
+        meta["ox"], meta["oy"], meta["sr"] = ox, oy, sr
+
+    cx0 = rng.uniform(0.30, 0.70)
+    cy0 = rng.uniform(0.30, 0.70)
 
     if motif == 2:
-        # Корона затмения строго вокруг центра планеты
-        ox = float(rng.uniform(0.38, 0.62))
-        oy = float(rng.uniform(0.38, 0.62))
-        light_ang = float(rng.uniform(0.0, TAU))
+        ox = rng.uniform(0.38, 0.62)
+        oy = rng.uniform(0.38, 0.62)
+        light_ang = rng.uniform(0.0, TAU)
         meta["ox"], meta["oy"], meta["light_ang"] = ox, oy, light_ang
-        dx = x - ox
-        dy = y - oy
-        r = np.sqrt(dx * dx + dy * dy + 1e-6)
-        theta = np.arctan2(dx, -dy)
-        corona = 0.95 * bell((r - 0.23) / 0.095) + 0.48 * bell((r - 0.28) / 0.24)
-        asym = 0.36 + 0.64 * (0.5 + 0.5 * np.cos(theta - light_ang))
-        ink = mix(c2, hi, 0.5 + 0.5 * np.cos(theta - light_ang))
-        sky += c1 * (0.45 * bell((r - 0.30) / 0.34))[..., None]
-        sky += ink * (corona * asym)[..., None]
     elif motif == 3:
-        # Небо над горными хребтами: сияние в верхней половине и подсветка горизонта
-        tilt = float(rng.uniform(-0.28, 0.28))
-        px = u + tilt * (v - 0.4)
-        folds = float(rng.uniform(4.5, 7.5))
-        curtain_y = 0.28 + 0.13 * np.sin(px * folds + phase) + 0.05 * np.cos(px * folds * 1.7 - phase)
-        dy = y - curtain_y
-        drape = bell(dy / np.where(dy > 0, 0.11, 0.32))
-        pleats = 0.55 + 0.45 * np.sin(px * (folds * 2.1) + 1.1 * np.sin(y * 3.4 + phase))
-        sky += mix(c1, c2, 0.5 + 0.5 * np.sin(px * 3.8 + phase)) * (0.85 * drape * pleats)[..., None]
-        sky += mix(c2, c3, bell((x - 0.5) / 0.52)) * (0.55 * bell((y - 0.56) / 0.16))[..., None]
+        tilt = rng.uniform(-0.28, 0.28)
+        folds = rng.uniform(4.5, 7.5)
     elif field_kind == 0:
-        # Гладкие полярные ленты под углом (строго без ВЧ-муара)
-        ang = float(rng.uniform(-0.85, 0.85))
-        ca, sa = math.cos(ang), math.sin(ang)
-        rx = (u - 0.5) * ca - (v - 0.5) * sa + 0.5
-        ry = (u - 0.5) * sa + (v - 0.5) * ca + 0.5
-        freq = float(rng.uniform(3.8, 5.8))
-        bands = int(rng.integers(2, 4))
-        for j in range(bands):
-            t = rx + 0.08 * np.sin(ry * 4.2 + rx * 3.8 + phase)
-            h_line = 0.48 + 0.14 * np.sin(freq * t + phase + j * 0.95) + (j - (bands - 1) * 0.5) * 0.17
-            delta = ry - h_line
-            width = 0.12 + 0.05 * np.sin(4.4 * t + 1.9 * j + phase)
-            rib = 0.62 * bell(delta / (width * 0.80)) + 0.38 * bell(delta / np.where(delta > 0, width * 0.38, width * 2.1))
-            ink = mix(c1 if j == 0 else c2, c3 if j % 2 == 0 else hi, 0.5 + 0.5 * np.cos(t * 3.6 + phase + j))
-            sky += ink * (rib * (0.72 + 0.28 * np.cos(t * 4.6 - j * 1.8)))[..., None]
+        ang = rng.uniform(-0.85, 0.85)
+        freq = rng.uniform(3.8, 5.8)
+        bands = rng.randrange(2, 4)
     elif field_kind == 1:
-        # Бархатная туманность (Domain-Warped Mesh)
-        wx = u + 0.15 * np.sin(v * 4.2 + phase) + 0.07 * np.cos(u * 5.2 - v * 3.1)
-        wy = v + 0.15 * np.cos(u * 4.2 - phase) + 0.07 * np.sin(v * 5.2 + u * 3.0)
-        for col, gain, spread in ((c1, 0.68, 0.36), (c2, 0.62, 0.30), (c3, 0.52, 0.26), (hi, 0.28, 0.20)):
-            bx = float(rng.uniform(0.16, 0.84))
-            by = float(rng.uniform(0.16, 0.84))
-            sx = spread * float(rng.uniform(0.85, 1.30))
-            sy = spread * float(rng.uniform(0.85, 1.30))
-            sky += col * (gain * bell((wx - bx) / sx) * bell((wy - by) / sy))[..., None]
-        diag = (wx - 0.5) * math.cos(phase) + (wy - 0.5) * math.sin(phase)
-        sky = mix(sky, bg * 0.55, 0.48 * bell((diag + 0.18) / 0.22))
+        for i, spread in enumerate((0.36, 0.30, 0.26, 0.20)):
+            blobs[i][0] = rng.uniform(0.16, 0.84)
+            blobs[i][1] = rng.uniform(0.16, 0.84)
+            blobs[i][2] = spread * rng.uniform(0.85, 1.30)
+            blobs[i][3] = spread * rng.uniform(0.85, 1.30)
     elif field_kind == 2:
-        # Шёлковые вертикальные шторы северного сияния (без высокочастотной ряби)
-        tilt = float(rng.uniform(-0.35, 0.35))
-        px = u + tilt * (v - 0.5)
-        folds = float(rng.uniform(4.8, 7.8))
-        curtain_y = 0.36 + 0.16 * np.sin(px * folds + phase) + 0.06 * np.cos(px * folds * 1.8 - phase)
-        dy = v - curtain_y
-        drape = bell(dy / np.where(dy > 0, 0.11, 0.42))
-        pleats = 0.54 + 0.46 * np.sin(px * (folds * 2.0) + 1.2 * np.sin(v * 3.2 + phase))
-        sky += mix(c1, c2, 0.5 + 0.5 * np.sin(px * 3.8 + phase)) * (0.86 * drape * pleats)[..., None]
-        sky += mix(c3, hi, np.clip(1.0 - np.abs(dy) / 0.32, 0.0, 1.0)) * (0.42 * bell(dy / 0.075))[..., None]
+        tilt = rng.uniform(-0.35, 0.35)
+        folds = rng.uniform(4.8, 7.8)
     else:
-        # Мягкий спиральный вихрь с гладким центром
-        dx = u - 0.5
-        dy = v - 0.5
-        r = np.sqrt(dx * dx + dy * dy + 1e-6)
-        theta = np.arctan2(dy, dx)
-        arms = int(rng.integers(2, 4))
-        twist = float(rng.uniform(4.0, 6.2)) * (1.0 if flip_x else -1.0)
-        sp = 0.5 + 0.5 * np.sin(arms * theta + twist * r + phase)
-        env = (1.0 - np.exp(-((r / 0.14) ** 2))) * bell((r - 0.34) / 0.42)
-        sky += mix(c1, c3, 0.5 + 0.5 * np.cos(theta + r * 2.8 + phase)) * (0.82 * (sp ** 2.0) * env)[..., None]
-        sky += mix(c2, hi, np.clip(1.0 - r * 1.2, 0.0, 1.0)) * (0.48 * (sp ** 4.5) * env)[..., None]
+        arms = rng.randrange(2, 4)
+        twist = rng.uniform(4.0, 6.2) * (1.0 if flip_x else -1.0)
 
-    if motif == 5:
-        # Лёгкий внутренний каустический блик в преломлённой сфере
-        ox, oy, sr = meta["ox"], meta["oy"], meta["sr"]
-        r_orb = np.sqrt((x - ox) ** 2 + (y - oy) ** 2 + 1e-7)
-        sky += c3 * (0.32 * bell((r_orb - sr * 0.72) / (sr * 0.24)))[..., None]
+    params = CAuroraParams(
+        bg=(ct.c_float * 3)(*bg_t),
+        c1=(ct.c_float * 3)(*c1_t),
+        c2=(ct.c_float * 3)(*c2_t),
+        c3=(ct.c_float * 3)(*c3_t),
+        hi=(ct.c_float * 3)(*hi_t),
+        motif=motif,
+        field_kind=field_kind,
+        flip_x=int(flip_x),
+        flip_y=int(flip_y),
+        phase=phase,
+        cx0=cx0,
+        cy0=cy0,
+        ox=ox,
+        oy=oy,
+        sr=sr,
+        light_ang=light_ang,
+        tilt=tilt,
+        folds=folds,
+        ang=ang,
+        freq=freq,
+        bands=bands,
+        arms=arms,
+        twist=twist,
+        blobs=blobs,
+    )
 
-    # Мягкое угловое виньетирование и кинематографичное плечо яркости (не слепит в тёмной теме)
-    rad2 = (x - 0.5) ** 2 + (y - 0.5) ** 2
-    vignette = (1.0 - 0.34 * np.clip(rad2 * 1.85, 0.0, 1.0))[..., None]
-    sky = np.maximum(sky, 0.0) * vignette
-    lin = (sky / (1.0 + 1.22 * sky)) * 0.84
+    base_img = QImage(n, n, QImage.Format_RGB32)
+    base_buf = (ct.c_ubyte * base_img.sizeInBytes()).from_buffer(base_img.bits())
+    lib = img_lib()
+    lib.silven_render_aurora(n, ct.byref(params), base_buf)
+    del base_buf
 
-    # Перевод Linear sRGB -> gamma sRGB и упаковка в нативный для Qt Format_RGB32 (BGRA little-endian)
-    srgb = np.where(lin <= 0.0031308, 12.92 * lin, 1.055 * np.power(np.maximum(lin, 0.0), 1.0 / 2.4) - 0.055)
-    rgb8 = np.clip(srgb * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
-    bgra = np.empty((n, n, 4), dtype=np.uint8)
-    bgra[..., 0] = rgb8[..., 2]
-    bgra[..., 1] = rgb8[..., 1]
-    bgra[..., 2] = rgb8[..., 0]
-    bgra[..., 3] = 255
-
-    base_img = QImage(bgra.data, n, n, n * 4, QImage.Format_RGB32).copy()
     if n != side:
         image = base_img.scaled(side, side, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
         if image.format() != QImage.Format_RGB32:
@@ -990,14 +918,9 @@ def _render(seed: int, side: int) -> QImage:
         image = base_img
 
     if side > 128:
-        # Бесшовное плёночное зерно из суммы двух взаимно простых тайлов (период > 8000 px, ~0.3 мс)
-        ta = (rng.standard_normal((97, 89), dtype=np.float32) * 2.5).astype(np.int16)
-        tb = (rng.standard_normal((83, 101), dtype=np.float32) * 2.5).astype(np.int16)
-        ga = np.tile(ta, ((side + 96) // 97, (side + 88) // 89))[:side, :side]
-        gb = np.tile(tb, ((side + 82) // 83, (side + 100) // 101))[:side, :side]
-        grain = ga + gb
-        buf = np.frombuffer(image.bits(), dtype=np.uint8).reshape(side, side, 4)
-        buf[..., :3] = np.clip(buf[..., :3].astype(np.int16) + grain[..., None], 0, 255).astype(np.uint8)
+        img_buf = (ct.c_ubyte * image.sizeInBytes()).from_buffer(image.bits())
+        lib.silven_aurora_grain(side, image.bytesPerLine(), u32, img_buf)
+        del img_buf
 
     # Чёткий векторный силуэт и светящаяся астральная графика в целевом разрешении
     bg_q = _lin_to_qcolor(bg_t)

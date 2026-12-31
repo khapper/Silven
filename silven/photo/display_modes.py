@@ -53,7 +53,16 @@ class _PurePhotoWindow(QWidget):
         if name and self.owner.view.handle_key(name, is_repeat=e.isAutoRepeat()):
             e.accept()
             return
+        self.owner.view.keyPressEvent(e)
+        if e.isAccepted():
+            return
         super().keyPressEvent(e)
+
+    def keyReleaseEvent(self, e):
+        self.owner.view.keyReleaseEvent(e)
+        if e.isAccepted():
+            return
+        super().keyReleaseEvent(e)
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():

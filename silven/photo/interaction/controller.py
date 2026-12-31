@@ -864,16 +864,15 @@ class PhotoInteractionController:
             mod = modifier_name(e)
             kn = key_name(e)
             was_compare = bool(self._held_compare_keys) or (mod is not None and mod in cbinds)
-            if kn:
-                self._held_straight_keys.discard(kn)
-                self._held_pick_keys.discard(kn)
-                self._held_compare_keys.discard(kn)
-            if (mod and mod in cbinds) or (kn and kn in cbinds):
+            dropped_compare = self._discard_held(self._held_compare_keys, mod, kn)
+            dropped_pick = self._discard_held(self._held_pick_keys, mod, kn)
+            dropped_straight = self._discard_held(self._held_straight_keys, mod, kn)
+            if (mod and mod in cbinds) or (kn and kn in cbinds) or dropped_compare:
                 if was_compare:
                     h.update()
                     e.accept()
                     return True
-            if (mod in pbinds) or (kn in pbinds):
+            if (mod in pbinds) or (kn in pbinds) or dropped_pick:
                 self._quick_pick_picked = False
                 self.restore_tool_cursor()
                 h.update()
@@ -881,12 +880,30 @@ class PhotoInteractionController:
                     e.accept()
                     return True
             regions = h.regions_if_created()
-            if regions is not None and (mod in binds or kn in binds or not self._held_straight_keys):
+            if regions is not None and (mod in binds or kn in binds or dropped_straight or not self._held_straight_keys):
                 regions.set_manual_straight(self._is_straight_held(e.modifiers()))
                 if h.active_tool == "magnetic_lasso" and mod in binds:
                     e.accept()
                     return True
         return False
+
+    @staticmethod
+    def _discard_held(held: set[str], mod: str | None, kn: str | None) -> bool:
+        """Снять удержанные бинды, даже если модификатор отпустили раньше основной клавиши."""
+        if not held:
+            return False
+        mod_prefix = {"ALT": "Alt+", "CTRL": "Ctrl+", "SHIFT": "Shift+"}.get(mod or "")
+        base = kn.split("+")[-1] if kn else None
+        to_drop = [
+            k for k in held
+            if (mod is not None and k == mod)
+            or (mod_prefix is not None and mod_prefix in k)
+            or (kn is not None and k == kn)
+            or (base is not None and k.split("+")[-1] == base)
+        ]
+        for k in to_drop:
+            held.discard(k)
+        return bool(to_drop)
 
     def focus_out(self) -> None:
         if self.transform.is_active():

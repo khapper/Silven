@@ -197,7 +197,7 @@ def save(bindings: dict[str, list[str]], *, audio: bool = False, mode: str | Non
 
 _NAMES = {
     "SPACE": "Space", "LEFT": "←", "RIGHT": "→", "UP": "↑", "DOWN": "↓", "ENTER": "Enter",
-    "ESC": "Esc", "BS": "Backspace", "DEL": "Delete", "PGUP": "Page Up", "PGDWN": "Page Down",
+    "ESC": "Esc", "BS": "Backspace", "TAB": "Tab", "DEL": "Delete", "PGUP": "Page Up", "PGDWN": "Page Down",
     "HOME": "Home", "END": "End", "WHEEL_UP": "Wheel Up", "WHEEL_DOWN": "Wheel Down",
     "ALT": "Alt", "CTRL": "Ctrl", "SHIFT": "Shift",
 }

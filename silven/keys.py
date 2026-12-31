@@ -13,7 +13,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeyEvent, QWheelEvent
 
 _VK = {
-    0x08: "BS", 0x0D: "ENTER", 0x1B: "ESC", 0x20: "SPACE",
+    0x08: "BS", 0x09: "TAB", 0x0D: "ENTER", 0x1B: "ESC", 0x20: "SPACE",
     0x21: "PGUP", 0x22: "PGDWN", 0x23: "END", 0x24: "HOME",
     0x25: "LEFT", 0x26: "UP", 0x27: "RIGHT", 0x28: "DOWN", 0x2E: "DEL",
     0xBB: "=", 0xBC: ",", 0xBD: "-", 0xBE: ".", 0xBF: "/",
@@ -27,7 +27,7 @@ def _v(x) -> int:
 
 
 _QT = {
-    _v(Qt.Key_Backspace): "BS", _v(Qt.Key_Return): "ENTER", _v(Qt.Key_Enter): "ENTER",
+    _v(Qt.Key_Backspace): "BS", _v(Qt.Key_Tab): "TAB", _v(Qt.Key_Return): "ENTER", _v(Qt.Key_Enter): "ENTER",
     _v(Qt.Key_Escape): "ESC", _v(Qt.Key_Space): "SPACE",
     _v(Qt.Key_PageUp): "PGUP", _v(Qt.Key_PageDown): "PGDWN",
     _v(Qt.Key_End): "END", _v(Qt.Key_Home): "HOME",
