@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QLabel
 
 from ..audiotags import AudioTags
 from ..widgets.common import fmt_time
+from .aurora import aurora_cover, aurora_thumb, cover_seed
 from .common import (
     decode_cover_image,
     sample_cover_accent,
@@ -29,6 +30,7 @@ class TrackMetaController:
         self.host = host
         self._bitrate_kbps: int | None = None
         self._bitrate_path: Path | None = None
+        self._caption_path: Path | None = None
         self.live_bitrate_timer = QTimer(host.as_widget(), interval=1000)
         self.live_bitrate_timer.timeout.connect(self.refresh_tech_label)
 
@@ -61,7 +63,7 @@ class TrackMetaController:
         self.host.title_lbl.setText(tags.title or path.stem)
         self.host.artist_lbl.setText(self.elide(self.host.artist_lbl, self.subtitle_text(tags, path), artist_w))
 
-    def request_tags_and_cover(self, path: Path) -> None:
+    def request_tags_and_cover(self, path: Path, *, known_tags: AudioTags | None = None) -> None:
         allow_folder = bool(self.host.cfg.audio_folder_cover)
         preview_only = not bool(self.host.cfg.audio_large_cover)
         p_key = thumb_cache_key(path, THUMB_DECODE_PX)
@@ -71,39 +73,46 @@ class TrackMetaController:
             if tags.cover_from_folder and not allow_folder:
                 cover_bytes = None
             img = decode_cover_image(cover_bytes, max_side=96 if preview_only else 1024)
-            accent = sample_cover_accent(img)
-            thumb = square_thumb_image(img, THUMB_DECODE_PX) if not img.isNull() else None
-            if thumb is not None and not thumb.isNull() and not tags.cover_from_folder:
-                save_cached_thumb(path, THUMB_DECODE_PX, thumb, expected_key=p_key)
-            return img, accent, thumb
+            # Кэш на диске только для настоящих обложек. Иначе Aurora может
+            # заслонить появившийся позже cover.jpg или попасть в редактор.
+            if img.isNull() and p_key is not None:
+                seed = cover_seed(path, tags)
+                img = aurora_cover(seed, small=preview_only)
+                thumb = aurora_thumb(seed, THUMB_DECODE_PX)
+            else:
+                thumb = square_thumb_image(img, THUMB_DECODE_PX)
+                if not thumb.isNull() and not tags.cover_from_folder:
+                    save_cached_thumb(path, THUMB_DECODE_PX, thumb, expected_key=p_key)
+            return img, sample_cover_accent(img), thumb
+
+        def _loaded(p: Path, tags: AudioTags, prepared) -> None:
+            if tags.duration <= 0.0 and p == self.host.current_path and self.host.duration > 0.0:
+                tags.duration = self.host.duration
+            image, accent, thumb = prepared or (None, None, None)
+            from_folder = tags.cover_from_folder and allow_folder
+            img = self.host.cover.set_cover(
+                tags.cover_bytes if allow_folder or not tags.cover_from_folder else None,
+                from_folder=from_folder,
+                preview_only=preview_only,
+                decoded_image=image,
+            )
+            self.host.win_media.set_cover_path(p)
+            self.host.mini_pane.cover.set_image(img)
+            self.host.queue_panel.cache_thumb_image(p, thumb if thumb is not None else img)
+            self.host.set_cover_accent(img, precomputed=accent)
+            if known_tags is None:
+                self.apply_tags_to_ui(p, tags, update_cover=False)
+            else:
+                self.host.win_media.publish_system_media()
 
         self.host.playlist.request_tags_and_cover(
-            path,
-            on_loaded=self.apply_tags_to_ui,
-            transform=_prepare,
+            path, on_loaded=_loaded, transform=_prepare, known_tags=known_tags,
         )
 
-    def apply_tags_to_ui(self, path: Path, tags: AudioTags, prepared=None, *, update_cover: bool = True) -> None:
-        if update_cover:
-            cover_bytes = tags.cover_bytes
-            from_folder = tags.cover_from_folder
-            if from_folder and not self.host.cfg.audio_folder_cover:
-                cover_bytes = None
-                from_folder = False
-            decoded_img, precomputed_accent, precomputed_thumb = (
-                prepared if prepared is not None else (None, None, None)
-            )
-            img = self.host.cover.set_cover(
-                cover_bytes,
-                from_folder=from_folder,
-                preview_only=not self.host.cfg.audio_large_cover,
-                decoded_image=decoded_img,
-            )
-            self.host.win_media.set_cover_path(path)
-            self.host.mini_pane.cover.set_image(img)
-            if hasattr(self.host, "queue_panel"):
-                self.host.queue_panel.cache_thumb_image(path, precomputed_thumb if precomputed_thumb is not None else img)
-            self.host.set_cover_accent(img, precomputed=precomputed_accent)
+    def apply_tags_to_ui(self, path: Path, tags: AudioTags, *, update_cover: bool = True) -> None:
+        if update_cover and path == self.host.current_path:
+            # Текст после редактирования показываем сразу, картинку готовим в фоне.
+            self.request_tags_and_cover(path, known_tags=tags)
         title = tags.title or path.stem
         title_w, artist_w = self.meta_max_widths()
         self.host.title_lbl.set_max_text_width(title_w)
@@ -117,6 +126,9 @@ class TrackMetaController:
             self.host.sync_queue_sidebar()
 
     def set_track_caption(self, title: str, artist: str = "") -> None:
+        if self._caption_path != self.host.current_path:
+            self._caption_path = self.host.current_path
+            self.host.restart_track_marquees()
         caption = f"{title} — {artist}" if artist else title
         if self.host.is_classic_caption() and self.host.duration > 0:
             caption = f"{caption} · {fmt_time(self.host.duration)}"
@@ -137,10 +149,13 @@ class TrackMetaController:
             and self.host.current_path is not None
             and not self.host.is_paused()
             and not self.host.is_closing()
+            and self.host.tech_lbl.isVisible()
+            and not self.host.as_widget().isMinimized()
         )
         if want:
             if not self.live_bitrate_timer.isActive():
                 self.live_bitrate_timer.start()
+                self.refresh_tech_label()
         else:
             self.live_bitrate_timer.stop()
 
@@ -228,6 +243,8 @@ class TrackMetaController:
             self.host.tech_lbl.setText(elided)
 
     def clear_display(self) -> None:
+        self._caption_path = None
+        self.live_bitrate_timer.stop()
         self._bitrate_kbps = None
         self._bitrate_path = None
         self.host.title_lbl.setText("No audio loaded")

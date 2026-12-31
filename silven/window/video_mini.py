@@ -91,9 +91,9 @@ class VideoMiniController:
             set_prop(h.central, "pip", "true")
             if edit is not None:
                 edit.hide()
+            h.fullscreen.enter_mini_hud()
             h._titlebar.set_mode("pip")
             h._titlebar.sync_title()
-            h.fullscreen.enter_mini_hud()
             if is_maximized:
                 set_win32_normal_rect(h, target)
             h.showNormal()

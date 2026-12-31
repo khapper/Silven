@@ -53,6 +53,13 @@ class PhotoCanvasPainter:
         p.setRenderHint(QPainter.SmoothPixmapTransform, h.camera.zoom < 2.0)  # крупно — пиксели чёткие
         tl = h.camera.to_screen(QPointF(0, 0))
         img_rect = QRectF(tl.x(), tl.y(), h.image.width() * s, h.image.height() * s)
+        if h.interaction.is_comparing_original() and not h.original.isNull():
+            orig_rect = self._paint_compare_original(p, img_rect, pure)
+            if pure:
+                h.set_last_drawn_rect(orig_rect.toAlignedRect().adjusted(-2, -2, 2, 2))
+            self._paint_hint(p, pure)
+            p.end()
+            return
         regions = h.regions_if_created()
         region_image = regions.display_image if regions is not None else QImage()
         editor = h.editor_if_created()
@@ -366,3 +373,50 @@ class PhotoCanvasPainter:
         p.drawRoundedRect(box, 15, 15)
         p.setPen(QColor(theme.TEXT))
         p.drawText(box, Qt.AlignCenter, fm.elidedText(text, Qt.ElideMiddle, int(w - 24)))
+
+    def _paint_compare_original(self, p: QPainter, img_rect: QRectF, pure: bool) -> QRectF:
+        """Отрисовать чистое исходное фото и бейдж 'Original' в режиме сравнения До/После."""
+        h = self.host
+        orig = h.original
+        if orig.size() == h.image.size():
+            target = img_rect
+        else:
+            pad = 0.0 if pure else 16.0
+            avail_w = max(1.0, h.width() - pad * 2.0)
+            avail_h = max(1.0, h.height() - h.bottom_ui_height() - pad * 2.0)
+            scale = min(avail_w / max(1, orig.width()), avail_h / max(1, orig.height()))
+            w = orig.width() * scale
+            h_px = orig.height() * scale
+            target = QRectF(
+                (h.width() - w) * 0.5,
+                pad + (avail_h - h_px) * 0.5,
+                w,
+                h_px,
+            )
+
+        if not pure and self._needs_checkerboard(orig):
+            if self.checker_brush is None:
+                from .editor import checkerboard_brush
+
+                self.checker_brush = checkerboard_brush()
+            p.fillRect(target, self.checker_brush)
+
+        p.drawImage(target, orig)
+        if not pure:
+            p.save()
+            p.setRenderHint(QPainter.Antialiasing, True)
+            font = QFont(theme.UI_FAMILY or "Segoe UI", 9)
+            font.setWeight(theme.SEMIBOLD)
+            p.setFont(font)
+            fm = p.fontMetrics()
+            label = "Original"
+            bw = fm.horizontalAdvance(label) + 22
+            bh = max(24, fm.height() + 8)
+            badge = QRectF(16.0, 16.0, float(bw), float(bh))
+            p.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
+            p.setBrush(QColor(20, 20, 24, 215))
+            p.drawRoundedRect(badge, bh * 0.5, bh * 0.5)
+            p.setPen(QColor(theme.TEXT))
+            p.drawText(badge, Qt.AlignCenter, label)
+            p.restore()
+        return target

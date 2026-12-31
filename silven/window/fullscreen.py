@@ -17,6 +17,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import (
     QApplication,
+    QGraphicsOpacityEffect,
 )
 
 from ..titlebar import (
@@ -59,7 +60,9 @@ class FullscreenController:
         self._mini_poll = QTimer(ctx, interval=80)
         self._mini_poll.timeout.connect(self._poll_mini_cursor)
         self._mini_last_pos: QPoint | None = None
-        self._mini_hud_cache: tuple[tuple[int, int, int, bool], tuple[int, int, int, int]] | None = None
+        self._mini_anim: QVariantAnimation | None = None
+        self._mini_opacity: float = 1.0
+        self._mini_layout_key: tuple[int, int, int, int, bool] | None = None
         self._window_hud: bool = False
         self._win_poll = QTimer(ctx, interval=80)
         self._win_poll.timeout.connect(self._poll_window_cursor)
@@ -221,7 +224,7 @@ class FullscreenController:
             h._titlebar.compact_bar.place_actions(vf.width())
         # При чистом переносе (SWP_NOZORDER) Z-порядок не меняется — не дёргаем raise_() на каждый пиксель.
         if just_shown or resized:
-            if (h.isFullScreen() or h.video_mini_active or self._window_hud) and self._hud_shown():
+            if (h.isFullScreen() or self._window_hud) and self._hud_shown() and self.hud_win is not None:
                 self.hud_win.raise_()  # плавающая панель — поверх слоя
             if getattr(h, "_titlebar", None) is not None:
                 h._titlebar.raise_overlay_if_shown()
@@ -356,7 +359,7 @@ class FullscreenController:
         rect = QRect(geo.center().x() - w // 2, geo.bottom() - h_px - 28 + self._hud_offset, w, h_px)
         self._present_hud(rect)
 
-    def _present_hud(self, rect: QRect | None) -> None:
+    def _present_hud(self, rect: QRect) -> None:
         """Плавно показать (или удержать) HudWindow в заданной геометрии и запустить таймер скрытия."""
         h = self.host
         hiding = (
@@ -367,10 +370,7 @@ class FullscreenController:
         if hiding:  # мышь вернулась, пока панель гасла, — показываем обратно
             self._hud_anim.stop()
             self._animate_hud(True)
-        mini = rect is None
-        if mini:
-            self._sync_mini_hud_box()
-        elif self.hud_win.geometry() != rect:
+        if self.hud_win.geometry() != rect:
             self.hud_win.setGeometry(rect)
             self.hud_win.lay.activate()
             h._bottom_layout.activate()
@@ -410,7 +410,25 @@ class FullscreenController:
         self._hud_offset = 0
 
     def _hud_shown(self) -> bool:
+        if self.host.video_mini_active and not self.host.isFullScreen():
+            return self._mini_hud_shown()
         return self.hud_win is not None and self.hud_win.isVisible()
+
+    def _mini_hud_shown(self) -> bool:
+        h = self.host
+        return (
+            h.video_mini_active
+            and h.bottom.parentWidget() is h.click_overlay
+            and h.bottom.isVisible()
+        )
+
+    def _mini_pip_bar(self):
+        tb = getattr(self.host, "_titlebar", None)
+        return tb.pip_bar if tb is not None else None
+
+    def _mini_controls_visible(self) -> bool:
+        bar = self._mini_pip_bar()
+        return self._mini_hud_shown() or (bar is not None and bar.isVisible())
 
     def _hud_wanted(self) -> bool:
         """Курсор у нижнего края экрана или над самой панелью."""
@@ -609,12 +627,64 @@ class FullscreenController:
         if h._edit_visible() or h.crop_ctrl.cropping or self._window_hud_wanted():
             self._show_window_hud()
 
-    # --- Мини-плеер (браузерный Picture-in-Picture HUD) ----------------------
+    # --- Мини-плеер (единый оверлей поверх видео в ClickOverlay) -------------
+    def _mini_control_widgets(self):
+        widgets = [self.host.bottom]
+        bar = self._mini_pip_bar()
+        if bar is not None:
+            widgets.append(bar)
+        return widgets
+
+    def _set_mini_opacity(self, alpha: float) -> None:
+        for w in self._mini_control_widgets():
+            if not w.isVisible() or alpha >= 0.999:
+                if w.graphicsEffect() is not None:
+                    w.setGraphicsEffect(None)
+                continue
+            eff = w.graphicsEffect()
+            if not isinstance(eff, QGraphicsOpacityEffect):
+                eff = QGraphicsOpacityEffect(w)
+                w.setGraphicsEffect(eff)
+            eff.setOpacity(alpha)
+
+    def _animate_mini(self, show: bool) -> None:
+        if self._mini_anim is None:
+            self._mini_anim = QVariantAnimation(timer_ctx_of(self.host))
+            self._mini_anim.valueChanged.connect(self._mini_anim_step)
+            self._mini_anim.finished.connect(self._mini_anim_done)
+        a = self._mini_anim
+        a.stop()
+        a.setStartValue(float(self._mini_opacity))
+        a.setEndValue(1.0 if show else 0.0)
+        a.setDuration(180 if show else 150)
+        a.setEasingCurve(QEasingCurve.OutCubic)
+        a.start()
+
+    def _mini_anim_step(self, v) -> None:
+        self._mini_opacity = float(v)
+        self._set_mini_opacity(self._mini_opacity)
+
+    def _mini_anim_done(self) -> None:
+        h = self.host
+        if self._mini_anim is not None and self._mini_anim.endValue() == 0.0:
+            h.bottom.setGraphicsEffect(None)
+            h.bottom.hide()
+            tb = getattr(h, "_titlebar", None)
+            if tb is not None:
+                tb.hide_overlay(animate=False)
+        else:
+            self._set_mini_opacity(1.0)
+        self._mini_opacity = 1.0
+
     def freeze_mini_motion(self) -> None:
+        if self._mini_anim is not None:
+            self._mini_anim.stop()
         if self._hud_anim is not None:
             self._hud_anim.stop()
         self._hud_offset = 0
-        if self._hud_shown():
+        self._mini_opacity = 1.0
+        self._set_mini_opacity(1.0)
+        if self.hud_win is not None and self.hud_win.isVisible():
             self.hud_win.setWindowOpacity(1.0)
 
     def enter_mini_hud(self) -> None:
@@ -622,19 +692,26 @@ class FullscreenController:
         h = self.host
         self._win_poll.stop()
         self._window_hud = False
-        if self.hud_win is None:
-            self.hud_win = HudWindow(h)
-        if h.bottom.parentWidget() is not self.hud_win:
+        if self.hud_win is not None:
+            self.hud_win.hide()
+            self.hud_win.setWindowOpacity(1.0)
+            if h.bottom.parentWidget() is self.hud_win:
+                self.hud_win.lay.removeWidget(h.bottom)
+        if h.bottom.parentWidget() is h.central:
             h.layout_.removeWidget(h.bottom)
-            self.hud_win.lay.addWidget(h.bottom)
+        h.bottom.setParent(h.click_overlay)
         h.bottom.set_hud(True)
+        h.bottom.setGraphicsEffect(None)
         h.click_overlay.cancel_pointer()
         h.bar.set_mini(True)
         self._bottom_margins()
-        h.bottom.show()
-        self.hud_win.hide()
+        h.bottom.hide()
+        tb = getattr(h, "_titlebar", None)
+        if tb is not None:
+            tb.attach_pip_bar(h.click_overlay)
         self._mini_last_pos = None
-        self._mini_hud_cache = None
+        self._mini_layout_key = None
+        self._mini_opacity = 1.0
         self._mini_poll.start()
 
     def exit_mini_hud(self) -> None:
@@ -642,16 +719,10 @@ class FullscreenController:
         self.hide_timer.stop()
         self._mini_poll.stop()
         self._mini_last_pos = None
-        self._mini_hud_cache = None
-        if self._hud_anim is not None:
-            self._hud_anim.stop()
-        self._hud_offset = 0
-        if self.hud_win is not None:
-            self.hud_win.hide()
-            self.hud_win.setWindowOpacity(1.0)
-            self.hud_win.setMinimumSize(0, 0)
-            self.hud_win.setMaximumSize(16777215, 16777215)
-            self.hud_win.lay.removeWidget(h.bottom)
+        self._mini_layout_key = None
+        self.freeze_mini_motion()
+        h.bottom.setGraphicsEffect(None)
+        h.bottom.hide()
         h.bottom.setParent(h.central)
         h.bottom.set_hud(False)
         h.click_overlay.cancel_pointer()
@@ -659,52 +730,68 @@ class FullscreenController:
         self._bottom_margins()
         h.layout_.addWidget(h.bottom)
         h.bottom.show()
-        if getattr(h, "_titlebar", None) is not None:
-            h._titlebar.hide_overlay(animate=False)
+        tb = getattr(h, "_titlebar", None)
+        if tb is not None:
+            tb.attach_pip_bar(None)
+
+    def _mini_inset(self) -> int:
+        h = self.host
+        border = (
+            RESIZE_BORDER
+            if not h.idle and h._titlebar.frameless_active
+            and not h.isMaximized() and not h.isFullScreen()
+            else 0
+        )
+        return max(2, 8 - border)
 
     def _mini_hud_layout(self) -> tuple[int, int, int, int]:
         h = self.host
-        w = max(180, h.width() - 16)
+        ov = h.click_overlay
+        inset = self._mini_inset()
+        border = (
+            RESIZE_BORDER
+            if not h.idle and h._titlebar.frameless_active
+            and not h.isMaximized() and not h.isFullScreen()
+            else 0
+        )
+        ov_w = ov.width() if ov.width() > 0 else max(1, h.width() - 2 * border)
+        ov_h = ov.height() if ov.height() > 0 else max(1, h.height() - 2 * border)
+        w = max(1, ov_w - 2 * inset) if ov_w > 2 * inset else max(1, ov_w)
         h.bar.fit_mini(w, h.height())
         h.bar._update_responsive(w)
+        h.bar.grid.invalidate()
+        h.bar.grid.activate()
+        h.bar.updateGeometry()
         h._bottom_layout.invalidate()
         h_px = max(h.bottom.heightForWidth(w), h.bottom.sizeHint().height(), 40)
-        h_px = min(h_px, max(40, h.height() - 40))
-        return (h.width() - w) // 2, h.height() - h_px - 8 + self._hud_offset, w, h_px
+        h_px = min(h_px, max(40, ov_h - inset * 2))
+        return (ov_w - w) // 2, max(inset, ov_h - h_px - inset), w, h_px
 
     def _sync_mini_hud_box(self) -> None:
         h = self.host
-        if self.hud_win is None:
+        ov = h.click_overlay
+        if h.bottom.parentWidget() is not ov:
             return
-        key = (h.width(), h.height(), self._hud_offset, h.bar.mini_inline)
-        if self._mini_hud_cache is not None and self._mini_hud_cache[0] == key and self.hud_win.isVisible():
-            rx, ry, rw, rh = self._mini_hud_cache[1]
-            _, resized = place_tool_overlay(h, self.hud_win, rx, ry, rw, rh)
-            if resized:
-                self._mini_hud_cache = None
-                h.bar._update_responsive(max(1, self.hud_win.width()))
-                flush_overlay_resize(self.hud_win)
+        key = (ov.width(), ov.height(), h.width(), h.height(), h.bar.mini_inline)
+        if self._mini_layout_key == key and h.bottom.isVisible():
             return
-        self.hud_win.setMinimumSize(0, 0)
-        self.hud_win.setMaximumSize(16777215, 16777215)
         rx, ry, rw, rh = self._mini_hud_layout()
-        _, resized = place_tool_overlay(h, self.hud_win, rx, ry, rw, rh)
-        if resized:
-            self._mini_hud_cache = None
-            h.bar._update_responsive(max(1, self.hud_win.width()))
-            flush_overlay_resize(self.hud_win)
-        else:
-            self._mini_hud_cache = ((h.width(), h.height(), self._hud_offset, h.bar.mini_inline), (rx, ry, rw, rh))
+        rect = QRect(rx, ry, rw, rh)
+        if h.bottom.geometry() != rect:
+            h.bottom.setGeometry(rect)
+        h._bottom_layout.activate()
+        h.bottom.raise_()
+        self._mini_layout_key = (ov.width(), ov.height(), h.width(), h.height(), h.bar.mini_inline)
 
     def sync_mini_overlays(self) -> None:
         h = self.host
         if not h.video_mini_active or h.isFullScreen():
             return
-        if self._hud_shown() and self.hud_win is not None:
+        if self._mini_hud_shown():
             self._sync_mini_hud_box()
         tb = getattr(h, "_titlebar", None)
         if tb is not None and tb.overlay_shown():
-            tb._position_overlay()
+            tb.position_pip_bar()
 
     def wake_mini_hud(self) -> None:
         h = self.host
@@ -718,7 +805,7 @@ class FullscreenController:
         self._show_mini_hud()
 
     def _mini_window_unobscured(self, pos: QPoint) -> bool:
-        """True, если в точке курсора находится сам мини-плеер/его HUD, а не другое окно поверх."""
+        """True, если в точке курсора находится сам мини-плеер/его оверлей, а не другое окно поверх."""
         if QApplication.activeModalWidget() is not None:
             return False
         if sys.platform != "win32" or QApplication.platformName() != "windows":
@@ -751,14 +838,15 @@ class FullscreenController:
 
     def _mini_over_controls(self, pos: QPoint) -> bool:
         h = self.host
-        over_hud = self._hud_shown() and self.hud_win.frameGeometry().adjusted(-8, -8, 8, 8).contains(pos)
-        tb = getattr(h, "_titlebar", None)
-        over_tb = (
-            tb is not None
-            and tb.overlay_shown()
-            and tb._overlay is not None
-            and tb._overlay.frameGeometry().adjusted(0, -4, 0, 8).contains(pos)
-        )
+        over_hud = False
+        if self._mini_hud_shown():
+            tl = h.bottom.mapToGlobal(QPoint(0, 0))
+            over_hud = QRect(tl, h.bottom.size()).adjusted(-8, -8, 8, 8).contains(pos)
+        bar = self._mini_pip_bar()
+        over_tb = False
+        if bar is not None and bar.isVisible():
+            tl = bar.mapToGlobal(QPoint(0, 0))
+            over_tb = QRect(tl, bar.size()).adjusted(0, -4, 0, 8).contains(pos)
         return over_hud or over_tb
 
     def _poll_mini_cursor(self) -> None:
@@ -784,40 +872,73 @@ class FullscreenController:
 
     def _show_mini_hud(self) -> None:
         h = self.host
-        if not h.video_mini_active or h.isFullScreen() or self.hud_win is None:
+        if not h.video_mini_active or h.isFullScreen():
             return
+        if not h.click_overlay.isVisible() or h.click_overlay.size() != h.video_frame.size():
+            self._sync_click_overlay()
         tb = getattr(h, "_titlebar", None)
-        if tb is not None and h.bar.needs_inline_seek(h.width() - 16, h.height()) and not h.bar.dragging:
-            # In a short window show only the controls nearest the pointer.
+        short = h.bar.needs_inline_seek(h.width() - 16, h.height()) and not h.bar.dragging
+        want_title = tb is not None
+        want_bottom = True
+        if tb is not None and short:
+            # В компактном окне показываем только панель, ближайшую к курсору.
             if tb._trigger_wanted():
-                self.freeze_mini_motion()
-                self.hud_win.hide()
-                tb.show_overlay()
-                return
-            tb.hide_overlay(animate=False)
-        was_visible = self._hud_shown()
-        self._present_hud(None)
-        if not was_visible:
+                want_bottom = False
+            else:
+                want_title = False
+
+        was_any = self._mini_controls_visible()
+        hiding = (
+            self._mini_anim is not None
+            and self._mini_anim.state() == QVariantAnimation.Running
+            and self._mini_anim.endValue() == 0.0
+        )
+
+        if want_bottom:
             self._sync_mini_hud_box()
-        if tb is not None and not h.bar.mini_inline:
-            # Скрываем капсулу и нижнюю панель одним общим hide_timer (1200 мс), без рассинхрона.
+            if not h.bottom.isVisible():
+                h.bottom.show()
+            h.bottom.raise_()
+        else:
+            h.bottom.setGraphicsEffect(None)
+            h.bottom.hide()
+
+        if want_title and tb is not None:
             tb.show_overlay(auto_hide=False)
+        elif tb is not None:
+            tb.hide_overlay(animate=False)
+
+        if hiding:
+            self._animate_mini(True)
+        elif not was_any:
+            if h.cfg.animations:
+                self._mini_opacity = 0.0
+                self._set_mini_opacity(0.0)
+                self._animate_mini(True)
+            else:
+                self._mini_opacity = 1.0
+                self._set_mini_opacity(1.0)
+        elif self._mini_anim is None or self._mini_anim.state() != QVariantAnimation.Running:
+            self._mini_opacity = 1.0
+            self._set_mini_opacity(1.0)
+        self.hide_timer.start()
 
     def _hide_mini_hud(self, *, animate: bool = True) -> None:
         h = self.host
-        if self._hud_shown():
-            if animate and h.cfg.animations:
-                if self._hud_anim is None or self._hud_anim.state() != QVariantAnimation.Running or self._hud_anim.endValue() != 0.0:
-                    self._animate_hud(False)
-            else:
-                if self._hud_anim is not None:
-                    self._hud_anim.stop()
-                self._hud_offset = 0
-                self.hud_win.hide()
-                self.hud_win.setWindowOpacity(1.0)
+        if not self._mini_controls_visible():
+            return
+        if animate and h.cfg.animations:
+            if self._mini_anim is None or self._mini_anim.state() != QVariantAnimation.Running or self._mini_anim.endValue() != 0.0:
+                self._animate_mini(False)
+            return
+        if self._mini_anim is not None:
+            self._mini_anim.stop()
+        self._mini_opacity = 1.0
+        h.bottom.setGraphicsEffect(None)
+        h.bottom.hide()
         tb = getattr(h, "_titlebar", None)
         if tb is not None and tb.overlay_shown():
-            tb.hide_overlay(animate=animate)
+            tb.hide_overlay(animate=False)
 
     def shutdown(self) -> None:
         """Остановить таймеры/анимации и закрыть вспомогательные окна HUD и клик-оверлея."""
@@ -828,6 +949,8 @@ class FullscreenController:
         self._mini_poll.stop()
         self._win_poll.stop()
         self._window_hud = False
+        if self._mini_anim is not None:
+            self._mini_anim.stop()
         if self._hud_anim is not None:
             self._hud_anim.stop()
         if self.hud_win is not None:

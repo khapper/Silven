@@ -5,9 +5,9 @@ import os
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QRect, Qt
+from PySide6.QtCore import QRect, QStandardPaths, Qt
 from PySide6.QtGui import QImage
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
 
 from .. import APP_NAME
 from ..images import read_image
@@ -170,12 +170,15 @@ class PhotoFileOpsController:
         tmp_dst = None
         dst = src
         saved_ok = False
+        parent_write_failed = False
+        image_format = {".jpg": "JPEG", ".jpeg": "JPEG", ".tif": "TIFF", ".tiff": "TIFF"}.get(ext, ext[1:].upper())
+        # Для PNG в Qt quality=95 отключает zlib-сжатие и раздувает файл в ~15x; -1 даёт стандартное сжатие без потерь.
+        quality = -1 if image_format == "PNG" else int(h.cfg.photo_jpeg_quality)
         try:
             fd, tmp_name = tempfile.mkstemp(prefix=".silven-save-", dir=src.parent)
             tmp_dst = Path(tmp_name)
             os.close(fd)
-            image_format = {".jpg": "JPEG", ".tif": "TIFF"}.get(ext, ext[1:].upper())
-            if img.save(str(tmp_dst), image_format, quality=int(h.cfg.photo_jpeg_quality)):
+            if img.save(str(tmp_dst), image_format, quality=quality):
                 n = 1
                 while True:
                     name = stem if n == 1 else f"{stem} {n}"
@@ -191,6 +194,7 @@ class PhotoFileOpsController:
                     saved_ok = True
                     break
         except OSError:
+            parent_write_failed = True
             saved_ok = False
         finally:
             if tmp_dst is not None:
@@ -198,6 +202,45 @@ class PhotoFileOpsController:
                     tmp_dst.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+        # Fallback для папок только для чтения: предложить пользователю выбрать доступную папку.
+        if not saved_ok and parent_write_failed:
+            pics = QStandardPaths.writableLocation(QStandardPaths.PicturesLocation) or str(Path.home())
+            fallback_start = str(Path(pics) / f"{stem}{ext}")
+            chosen, _ = QFileDialog.getSaveFileName(
+                h.display_window(),
+                "Save a copy",
+                fallback_start,
+                f"Image (*{ext});;All files (*)",
+            )
+            if not chosen:
+                return False
+            dst = Path(chosen)
+            if not dst.suffix:
+                dst = dst.with_suffix(ext)
+            fb_tmp = None
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                fd, fb_name = tempfile.mkstemp(prefix=".silven-save-", dir=dst.parent)
+                fb_tmp = Path(fb_name)
+                os.close(fd)
+                fb_ext = dst.suffix.lower()
+                fb_fmt = {".jpg": "JPEG", ".jpeg": "JPEG", ".tif": "TIFF", ".tiff": "TIFF"}.get(
+                    fb_ext, fb_ext[1:].upper() or image_format
+                )
+                fb_quality = -1 if fb_fmt == "PNG" else int(h.cfg.photo_jpeg_quality)
+                if img.save(str(fb_tmp), fb_fmt, quality=fb_quality):
+                    os.replace(fb_tmp, dst)
+                    saved_ok = True
+            except OSError:
+                saved_ok = False
+            finally:
+                if fb_tmp is not None:
+                    try:
+                        fb_tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
         if not saved_ok:
             v.show_hint("Couldn’t save the copy")
             if not open_saved:
@@ -205,5 +248,48 @@ class PhotoFileOpsController:
             return False
         if not open_saved:
             return True
-        v.load_saved_copy(dst, src, h.cfg.photo_sort)
+        v.load_saved_copy(dst, dst if dst.parent != src.parent else src, h.cfg.photo_sort)
         return True
+
+    def export_copy(self) -> bool:
+        """Открыть диалог Export Copy… (ресайз, формат, целевой вес, очистка/перенос EXIF)."""
+        h = self.host
+        v = h.view
+        if v.image.isNull() or v.path is None:
+            return False
+        v.commit_pending_draw()
+        if v.finish_stroke():
+            v.update()
+        img = v.composite_image()
+        if img.isNull():
+            return False
+
+        from ..photo_meta import extract_exif_bytes, read_photo_meta
+        from .export_dialog import PhotoExportDialog
+
+        src = v.path
+        has_alpha = bool(
+            img.hasAlphaChannel()
+            and (
+                img.width() * img.height() >= 2048 * 2048
+                or pkg_attr("has_transparent_pixels", has_transparent_pixels)(img)
+            )
+        )
+        source_exif = extract_exif_bytes(src)
+        meta = read_photo_meta(src, width=img.width(), height=img.height(), has_alpha=has_alpha)
+        dlg = PhotoExportDialog(
+            img,
+            src,
+            h.cfg,
+            meta=meta,
+            source_exif=source_exif,
+            has_alpha=has_alpha,
+            parent=h.display_window(),
+        )
+        accepted = dlg.exec() == QDialog.Accepted
+        exported = dlg.exported_path
+        dlg.deleteLater()
+        if accepted and exported is not None:
+            v.show_hint(f"Exported {exported.name}")
+            return True
+        return False

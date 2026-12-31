@@ -47,9 +47,12 @@ class SavedPlaylistsBridge:
 
     def apply_setting(self) -> None:
         enabled = self.host.cfg.audio_saved_playlists
+        self._store.favorites.reload()
+        created = False
         if self._pane is None:
             from .saved_playlists import SavedPlaylistsPane
 
+            created = True
             self._pane = SavedPlaylistsPane(
                 self.store(),
                 self.host.ordered_queue,
@@ -70,6 +73,8 @@ class SavedPlaylistsBridge:
             self._pane.append_tracks_requested.connect(self.append_tracks)
             self._pane.playlist_deleted.connect(self._on_playlist_deleted)
         self._pane.set_favorites_only(not enabled)
+        if not created:
+            self._pane.reload_data()
         self.host.queue_panel.set_playlists_pane(self._pane, True)
         self.set_paused(self.host.is_paused())
 

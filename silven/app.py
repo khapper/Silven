@@ -579,10 +579,8 @@ def _run_audio_player(app, files: list[str], router, startup: _StartupTimer | No
     player.open(files)
     if not player.has_tracks():
         player.restore_playlist()
-    if not player.has_tracks():  # запустили без аудио и нет сохранённой папки — выбрать файлы; отменили — выходим
-        player.open_dialog()
-        if not player.has_tracks():
-            return 0
+    if not player.has_tracks():  # нет прошлых файлов или их переместили — открываем пустое окно с плейлистами
+        player.open_empty()
     if startup is not None:
         startup.mark("window_show")
     return app.exec()

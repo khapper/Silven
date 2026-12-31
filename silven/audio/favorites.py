@@ -5,10 +5,11 @@ import json
 import os
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QSettings, Signal
+from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QMessageBox
 
 from .. import APP_NAME
+from .settings_io import sync_setting_value
 
 FAVORITES_ID = "favorites"
 
@@ -38,12 +39,24 @@ class Favorites(QObject):
     def __init__(self, settings):
         super().__init__()
         self.settings = settings
+        self._tracks, self._keys = self._load_from_settings()
+
+    def _load_from_settings(self) -> tuple[list[str], set[str]]:
         try:
-            raw = json.loads(settings.value(self.KEY, "[]"))
+            raw = json.loads(self.settings.value(self.KEY, "[]"))
         except (ValueError, TypeError):
             raw = []
-        self._tracks = _unique_paths(p for p in raw if isinstance(p, str)) if isinstance(raw, list) else []
-        self._keys = {_norm_key(p) for p in self._tracks}
+        tracks = _unique_paths(p for p in raw if isinstance(p, str)) if isinstance(raw, list) else []
+        return tracks, {_norm_key(p) for p in tracks}
+
+    def reload(self) -> bool:
+        """Перечитать избранное из QSettings (например, после импорта бэкапа)."""
+        tracks, keys = self._load_from_settings()
+        if tracks == self._tracks:
+            return False
+        self._tracks, self._keys = tracks, keys
+        self.changed.emit("")
+        return True
 
     def contains(self, path: str | Path | None) -> bool:
         return bool(path and _norm_key(path) in self._keys)
@@ -59,12 +72,13 @@ class Favorites(QObject):
         tracks = _unique_paths(paths)
         if tracks == self._tracks:
             return
-        previous = self.settings.value(self.KEY, "[]")
-        self.settings.setValue(self.KEY, json.dumps(tracks, ensure_ascii=False))
-        self.settings.sync()
-        if self.settings.status() != QSettings.NoError:
-            self.settings.setValue(self.KEY, previous)
-            raise OSError("Could not save Favorites.")
+        sync_setting_value(
+            self.settings,
+            self.KEY,
+            json.dumps(tracks, ensure_ascii=False),
+            default="[]",
+            error_message="Could not save Favorites.",
+        )
         keys = {_norm_key(p) for p in tracks}
         added = keys - self._keys
         self._tracks, self._keys = tracks, keys

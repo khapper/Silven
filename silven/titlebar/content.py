@@ -392,11 +392,29 @@ class TitleBarContent(QFrame):
             self._on_drag()
             e.accept()
             return
+        if self._floating:
+            e.accept()
+            return
         super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if self._floating:
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
 
     def mouseDoubleClickEvent(self, e):
         if not self._actions_only and e.button() == Qt.LeftButton:
             self._handle_toggle_max()
             e.accept()
             return
+        if self._floating:
+            e.accept()
+            return
         super().mouseDoubleClickEvent(e)
+
+    def wheelEvent(self, e):
+        if self._floating and getattr(self._target, "video_mini_active", False):
+            self._target.wheelEvent(e)
+            return
+        super().wheelEvent(e)

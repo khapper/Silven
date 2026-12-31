@@ -2,14 +2,29 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl
+from PySide6.QtCore import QPointF, QRectF, Qt, QStandardPaths, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
 )
 
+from . import APP_NAME
+from .backup import BACKUP_EXT, BackupError, ImportResult, apply_backup, export_backup, inspect_backup
 from .cache import CATEGORIES, MB, AUTO_MB, media_cache
+from .settings import Settings
 from .widgets.common import RoundMenu, style_menu
 
 _IO = ThreadPoolExecutor(max_workers=1, thread_name_prefix="silven-storage")
@@ -108,11 +123,20 @@ def _labels(title, hint):
 
 
 class StoragePanel(QWidget):
-    def __init__(self, limit, scroll: QScrollArea):
+    def __init__(
+        self,
+        limit,
+        scroll: QScrollArea,
+        *,
+        settings: Settings | None = None,
+        on_backup_imported: Callable[[ImportResult], None] | None = None,
+    ):
         super().__init__()
         self.cache = media_cache()
         self.scroll = scroll
         self.limit = limit
+        self._settings = settings
+        self._on_backup_imported = on_backup_imported
         self._job = None
         self._sizes = {}
         root = QVBoxLayout(self)
@@ -182,6 +206,28 @@ class StoragePanel(QWidget):
         col.addLayout(bottom)
         root.addWidget(self.details)
         self.details.hide()
+
+        root.addWidget(QFrame(objectName="RowSep"))
+        backup_row = QHBoxLayout()
+        backup_row.setSpacing(10)
+        b_text, b_title, _b_hint = _labels(
+            "Backup & restore",
+            "Export or import settings, shortcuts, Favorites and playlists (.silvenbackup).",
+        )
+        b_title.setObjectName("CacheTitle")
+        backup_row.addLayout(b_text, 1)
+        self.export_backup_btn = QPushButton("Export…")
+        self.export_backup_btn.setFixedWidth(96)
+        self.export_backup_btn.setAutoDefault(False)
+        self.export_backup_btn.clicked.connect(self._export_backup)
+        self.import_backup_btn = QPushButton("Import…")
+        self.import_backup_btn.setFixedWidth(96)
+        self.import_backup_btn.setAutoDefault(False)
+        self.import_backup_btn.clicked.connect(self._import_backup)
+        backup_row.addWidget(self.export_backup_btn)
+        backup_row.addWidget(self.import_backup_btn)
+        root.addLayout(backup_row)
+
         self._enable_buttons()
 
     def showEvent(self, e):
@@ -258,3 +304,112 @@ class StoragePanel(QWidget):
             settings.set("cache_limit_mb", value)
             self.cache.limit_mb = value
             _IO.submit(self.cache.maintain, force=True)
+
+    def _backup_settings(self) -> Settings:
+        return self._settings if self._settings is not None else Settings()
+
+    @staticmethod
+    def _default_backup_dir() -> str:
+        docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation)
+        return docs or str(Path.home())
+
+    def _export_backup(self) -> None:
+        from .backup_dialog import BackupExportDialog
+
+        cfg = self._backup_settings()
+        dlg = BackupExportDialog(cfg, self.window())
+        accepted = dlg.exec() == QDialog.Accepted
+        sections = dlg.selected_sections()
+        dlg.deleteLater()
+        if not accepted or not sections:
+            return
+        stamp = datetime.now().strftime("%Y-%m-%d")
+        default_path = str(Path(self._default_backup_dir()) / f"silven-backup-{stamp}{BACKUP_EXT}")
+        dst_str, _ = QFileDialog.getSaveFileName(
+            self.window(),
+            "Export Silven backup",
+            default_path,
+            f"Silven Backup (*{BACKUP_EXT})",
+        )
+        if not dst_str:
+            return
+        dst = Path(dst_str)
+        if dst.suffix.lower() != BACKUP_EXT:
+            dst = dst.with_suffix(BACKUP_EXT)
+        try:
+            summary = export_backup(cfg, dst, sections=sections)
+        except (BackupError, OSError) as exc:
+            QMessageBox.warning(self.window(), APP_NAME, f"Could not export backup.\n\n{exc}")
+            return
+        parts = []
+        if "settings" in summary.sections:
+            parts.append(f"{summary.counts.settings} settings")
+        if "shortcuts" in summary.sections:
+            parts.append(f"{summary.counts.shortcuts} custom shortcuts")
+        if "favorites" in summary.sections:
+            parts.append(f"{summary.counts.favorites} Favorites")
+        if "saved_playlists" in summary.sections:
+            parts.append(f"{summary.counts.saved_playlists} playlists")
+        QMessageBox.information(
+            self.window(),
+            APP_NAME,
+            f"Backup saved to:\n{summary.path}\n\nIncluded: {', '.join(parts)}.",
+        )
+
+    def _import_backup(self) -> None:
+        from .backup_dialog import BackupImportDialog
+
+        src_str, _ = QFileDialog.getOpenFileName(
+            self.window(),
+            "Import Silven backup",
+            self._default_backup_dir(),
+            f"Silven Backups (*{BACKUP_EXT} *.json);;All files (*)",
+        )
+        if not src_str:
+            return
+        try:
+            data = inspect_backup(Path(src_str))
+        except (BackupError, OSError) as exc:
+            QMessageBox.warning(self.window(), APP_NAME, f"Could not read backup file.\n\n{exc}")
+            return
+
+        cfg = self._backup_settings()
+        dlg = BackupImportDialog(cfg, data, self.window())
+        accepted = dlg.exec() == QDialog.Accepted
+        mode = dlg.import_mode()
+        sections = dlg.selected_sections()
+        remap_from, remap_to = dlg.remap_roots()
+        dlg.deleteLater()
+        if not accepted or not sections:
+            return
+
+        try:
+            result = apply_backup(
+                cfg,
+                data,
+                mode=mode,
+                sections=sections,
+                remap_from=remap_from,
+                remap_to=remap_to,
+            )
+        except (BackupError, OSError) as exc:
+            QMessageBox.warning(self.window(), APP_NAME, f"Could not import backup.\n\n{exc}")
+            return
+
+        lines = [f"Mode: {'Replace selected' if result.mode == 'replace' else 'Merge'}"]
+        if "settings" in result.applied_sections:
+            lines.append(f"Settings applied: {result.settings_applied}")
+        if "shortcuts" in result.applied_sections:
+            lines.append(f"Custom shortcuts applied: {result.shortcuts_applied}")
+        if "favorites" in result.applied_sections:
+            lines.append(f"Favorites: {result.favorites_total} total ({result.favorites_added} added)")
+        if "saved_playlists" in result.applied_sections:
+            lines.append(
+                f"Playlists: {result.playlists_total} total "
+                f"({result.playlists_added} added, {result.playlists_updated} updated)"
+            )
+        if result.remapped_paths:
+            lines.append(f"Relinked paths: {result.remapped_paths}")
+        QMessageBox.information(self.window(), APP_NAME, "Backup imported.\n\n" + "\n".join(lines))
+        if self._on_backup_imported is not None:
+            self._on_backup_imported(result)

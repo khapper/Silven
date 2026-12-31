@@ -1,6 +1,7 @@
 """Диалог настройки оформления вставки (переход, длина, поля и звук клипа)."""
 from __future__ import annotations
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QDialogButtonBox, QFormLayout, QLabel, QWidget
 
 from ..join import FILLS, JOIN_AUDIO, TRANSITION_SECONDS, TRANSITIONS
@@ -23,6 +24,7 @@ class InsertLookDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
+        self.setWindowModality(Qt.WindowModal)
         form = QFormLayout(self)
         form.setContentsMargins(20, 16, 20, 14)
         form.setSpacing(10)

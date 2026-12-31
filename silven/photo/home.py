@@ -62,6 +62,12 @@ def _viewer_icon(name: str) -> QIcon:
         p.drawLine(5, 13, 16, 13)
         p.drawLine(2, 5, 13, 5)
         p.drawLine(13, 5, 13, 16)
+    elif name == "info":
+        p.drawEllipse(QRectF(2.5, 2.5, 13.0, 13.0))
+        p.drawLine(9, 8, 9, 12)
+        p.setBrush(QColor(theme.TEXT))
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(QRectF(8.1, 4.9, 1.8, 1.8))
     p.end()
     return QIcon(pix)
 
@@ -108,6 +114,7 @@ class PhotoToolbar(QFrame):
         self.edit = tool("edit", "Open or close the photo editor")
         self.edit.setCheckable(True)
         sep()
+        self.info = tool("info", "Photo info / EXIF (F3)")
         self.fullscreen = tool("fullscreen", "Full screen (F / F11)")
 
     def measure_for_width(self, available_width):

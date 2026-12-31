@@ -58,6 +58,7 @@ class PhotoEditBar(QFrame):
     remove_layer_clicked = Signal()
     undo_clicked = Signal()
     redo_clicked = Signal()
+    compare_changed = Signal(bool)
     copy_clicked = Signal()
     cut_clicked = Signal()
     contiguous_changed = Signal(bool)
@@ -66,6 +67,7 @@ class PhotoEditBar(QFrame):
     sample_all_layers_changed = Signal(bool)
     sample_size_changed = Signal(int)
     save_clicked = Signal()
+    export_clicked = Signal()
     close_clicked = Signal()
     layout_changed = Signal()
 
@@ -323,18 +325,28 @@ class PhotoEditBar(QFrame):
         self._actions.addWidget(self._hist_sep)
         self.undo_btn = make_icon_btn("undo", "Undo (Ctrl+Z)", vector=True, target_lay=self._actions)
         self.redo_btn = make_icon_btn("redo", "Redo (Ctrl+Y)", vector=True, target_lay=self._actions)
+        self.compare_btn = make_icon_btn("compare", "Before / After (hold \\)", vector=True, target_lay=self._actions)
         self._save_sep = make_divider()
         self._actions.addSpacing(2)
         self._actions.addWidget(self._save_sep)
         self._actions.addSpacing(2)
         self.save_btn = make_icon_btn("save", "Save composite copy (Ctrl+S)", vector=True, target_lay=self._actions)
+        self.export_btn = make_icon_btn(
+            "export",
+            "Export copy… (resize, format, target size, EXIF — Ctrl+Shift+S)",
+            vector=True,
+            target_lay=self._actions,
+        )
         self.close_btn = make_icon_btn("close", "Hide edit bar", vector=True, target_lay=self._actions)
 
         self.add_btn.clicked.connect(self.add_layer_clicked)
         self.del_layer_btn.clicked.connect(self.remove_layer_clicked)
         self.undo_btn.clicked.connect(self.undo_clicked)
         self.redo_btn.clicked.connect(self.redo_clicked)
+        self.compare_btn.pressed.connect(lambda: self.compare_changed.emit(True))
+        self.compare_btn.released.connect(lambda: self.compare_changed.emit(False))
         self.save_btn.clicked.connect(self.save_clicked)
+        self.export_btn.clicked.connect(self.export_clicked)
         self.close_btn.clicked.connect(self.close_clicked)
 
     def _build_popups(self) -> None:
@@ -422,6 +434,10 @@ class PhotoEditBar(QFrame):
             self._root.invalidate()
             self._root.activate()
         return self.sizeHint()
+
+    def hideEvent(self, e) -> None:
+        self.compare_changed.emit(False)
+        super().hideEvent(e)
 
     def event(self, e) -> bool:
         handled = super().event(e)
@@ -742,4 +758,6 @@ class PhotoEditBar(QFrame):
         self.del_layer_btn.setEnabled(has_overlay)
         self.undo_btn.setEnabled(editor.can_undo())
         self.redo_btn.setEnabled(editor.can_redo())
+        self.compare_btn.setEnabled(has_image and (editor.dirty or has_overlay))
         self.save_btn.setEnabled(has_image and (editor.dirty or has_overlay))
+        self.export_btn.setEnabled(has_image)

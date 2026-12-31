@@ -131,6 +131,28 @@ def _make_tool_icon(kind: str, color: str = theme.TEXT) -> QIcon:
         p.drawRoundedRect(QRectF(2, 2, 12, 12), 1.5, 1.5)
         p.drawRect(QRectF(5, 2, 6, 4))
         p.drawRect(QRectF(5, 9, 6, 5))
+    elif kind == "export":
+        # Стрелка вверх из открытого лотка — экспорт копии с настройками
+        p.drawLine(QPointF(8.0, 10.2), QPointF(8.0, 2.2))
+        p.drawLine(QPointF(5.0, 5.2), QPointF(8.0, 2.2))
+        p.drawLine(QPointF(11.0, 5.2), QPointF(8.0, 2.2))
+        tray = QPainterPath(QPointF(2.5, 9.5))
+        tray.lineTo(QPointF(2.5, 13.0))
+        tray.lineTo(QPointF(13.5, 13.0))
+        tray.lineTo(QPointF(13.5, 9.5))
+        p.drawPath(tray)
+    elif kind == "compare":
+        # Разделённый пополам кадр «До / После»
+        fill = QColor(col)
+        fill.setAlpha(95)
+        p.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(2.2, 2.8, 11.6, 10.4), 1.8, 1.8)
+        p.setClipPath(clip)
+        p.fillRect(QRectF(2.0, 2.5, 6.0, 11.0), fill)
+        p.restore()
+        p.drawRoundedRect(QRectF(2.2, 2.8, 11.6, 10.4), 1.8, 1.8)
+        p.drawLine(QPointF(8.0, 1.4), QPointF(8.0, 14.6))
     elif kind == "pan":
         # Стильная ладошка / рука для панорамирования холста
         path = QPainterPath()

@@ -222,6 +222,11 @@ class ControlBar(QWidget):
         self.clear_hover()
         super().hideEvent(e)
 
+    def closeEvent(self, e):
+        self.clear_hover()
+        self.preview.close()
+        super().closeEvent(e)
+
     def _chapter_title_at(self, seconds: float) -> str:
         title = ""
         for t, name in self._chapters:

@@ -65,6 +65,19 @@ class TrackCache:
                 columns = {r[1] for r in db.execute("PRAGMA table_info(tracks)")}
                 if "full" not in columns:
                     db.execute("ALTER TABLE tracks ADD COLUMN full INTEGER NOT NULL DEFAULT 0")
+                ver_row = db.execute("PRAGMA user_version").fetchone()
+                if (ver_row[0] if ver_row else 0) < 2:
+                    # Старая версия могла сохранить duration=0.0 после фолбэка на ffmpeg у треков без тегов.
+                    stale = []
+                    for key, payload in db.execute(
+                        "SELECT path, payload FROM tracks WHERE payload LIKE '%\"duration\": 0%' OR payload LIKE '%\"duration\":0%'"
+                    ).fetchall():
+                        decoded = _decode(payload)
+                        if decoded is None or decoded.duration <= 0.0:
+                            stale.append((key,))
+                    if stale:
+                        db.executemany("DELETE FROM tracks WHERE path=?", stale)
+                    db.execute("PRAGMA user_version = 2")
                 yield db
                 db.commit()
 

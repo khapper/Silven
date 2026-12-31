@@ -204,6 +204,18 @@ class AudioApp(QObject):
         self._open_tracks(tracks, target, folder=folder)
         return True
 
+    def open_empty(self) -> AudioWindow:
+        """Открыть пустое окно аудиоплеера (если прошлые файлы перемещены или запуск без аргументов)."""
+        w = self._ensure_window()
+        store = w.saved_playlists.store()
+        has_saved = w.favorites.count > 0 or (bool(w.cfg.audio_saved_playlists) and bool(store.all()))
+        if has_saved:
+            if not w.is_queue_open():
+                w.set_queue_open(True)
+            w.queue_panel.show_playlists()
+        self._bring_to_front(w)
+        return w
+
     def restore_playlist(self) -> bool:
         """Восстановить сохранённую подборку или заново прочитать последнюю папку."""
         from .favorites import FAVORITES_ID

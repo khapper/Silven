@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QEasingCurve, QPointF, QRectF, Qt, QVariantAnimation, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QRectF, Qt, QVariantAnimation, Signal
 from PySide6.QtGui import (
     QColor,
     QMouseEvent,
@@ -27,6 +27,8 @@ from .. import theme
 class AppleSlider(QSlider):
     """Тонкая скруглённая дорожка; при наведении утолщается и появляется ручка."""
 
+    value_hovered = Signal(float, int)  # (x в координатах дорожки, значение); x < 0 — курсор ушёл
+
     def __init__(self, track: float = 4, fill: str = "#ffffff", parent=None):
         super().__init__(Qt.Horizontal, parent)
         self.setFocusPolicy(Qt.NoFocus)
@@ -40,6 +42,8 @@ class AppleSlider(QSlider):
         self._expansion: QVariantAnimation | None = None
         self.pad = 7  # отступ дорожки от краёв (подгоняется под значки панели)
         self.pad_right: int | None = None
+        self.show_value_hover = False
+        self._value_hover_x = -1.0
 
     # геометрия ----------------------------------------------------------------
     def _rail(self) -> QRectF:
@@ -86,19 +90,43 @@ class AppleSlider(QSlider):
             anim.start()
         self.update()
 
+    def _clear_value_hover(self):
+        if self._value_hover_x >= 0:
+            self._value_hover_x = -1.0
+            if self.show_value_hover:
+                self.value_hovered.emit(-1.0, self.value())
+                self.update()
+
+    def changeEvent(self, e):
+        if e.type() == QEvent.EnabledChange:
+            enabled = self.isEnabled()
+            if not enabled:
+                self._hover = False
+                self._clear_value_hover()
+                self.setSliderDown(False)
+                if self._expansion is not None:
+                    self._expansion.stop()
+            self.setCursor(Qt.PointingHandCursor if enabled else Qt.ArrowCursor)
+            self.update()
+        super().changeEvent(e)
+
     def enterEvent(self, e):
+        if not self.isEnabled():
+            return
         self._hover = True
         self._sync_hover()
         super().enterEvent(e)
 
     def leaveEvent(self, e):
         self._hover = False
+        self._clear_value_hover()
         self._sync_hover()
         super().leaveEvent(e)
 
     def mousePressEvent(self, e: QMouseEvent):
-        if e.button() != Qt.LeftButton or self.maximum() <= self.minimum():
+        if not self.isEnabled() or e.button() != Qt.LeftButton or self.maximum() <= self.minimum():
             return
+        self._clear_value_hover()
         v = self._value_at(e.position().x())
         if v != self.value():
             self.setValue(v)
@@ -106,10 +134,22 @@ class AppleSlider(QSlider):
         self._sync_hover()
 
     def mouseMoveEvent(self, e: QMouseEvent):
+        if not self.isEnabled():
+            return
         if self.isSliderDown():
             self._drag_to(e.position().x())
+        elif self.show_value_hover and self.maximum() > self.minimum():
+            r = self._rail()
+            x = min(max(e.position().x(), r.left()), r.right())
+            if x != self._value_hover_x:
+                self._value_hover_x = x
+                self.update()
+            self.value_hovered.emit(x, self._value_at(x))
 
     def mouseReleaseEvent(self, e: QMouseEvent):
+        if not self.isEnabled():
+            self.setSliderDown(False)
+            return
         if self.isSliderDown():
             v = self._value_at(e.position().x())
             if v != self.value():
@@ -128,6 +168,8 @@ class AppleSlider(QSlider):
 
     # рисование ----------------------------------------------------------------
     def _track_height(self) -> float:
+        if not self.isEnabled():
+            return self._track
         if self._expansion is not None:
             return self._track + float(self._expansion.currentValue() or 0.0)
         return self._track + (2 if (self._hover or self.isSliderDown()) else 0)
@@ -146,7 +188,7 @@ class AppleSlider(QSlider):
         cy = rail.top()
         track = QRectF(rail.left(), cy - h / 2, rail.width(), h)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(255, 255, 255, 46))
+        p.setBrush(QColor(255, 255, 255, 46 if self.isEnabled() else 24))
         p.drawRoundedRect(track, h / 2, h / 2)
 
         self.paint_under(p, rail, h)
@@ -156,13 +198,24 @@ class AppleSlider(QSlider):
             fill = QRectF(rail.left(), cy - h / 2, max(x - rail.left(), 0), h)
             color = QColor(self._fill)
             if not self.isEnabled():
-                color.setAlpha(90)
+                color.setAlpha(70)
             p.setBrush(color)
             p.drawRoundedRect(fill, h / 2, h / 2)
 
             self.paint_over(p, rail, h)
 
-            if self._hover or self.isSliderDown():
+            if self.isEnabled() and self.show_value_hover and self._value_hover_x >= 0 and not self.isSliderDown():
+                gx0, gx1 = min(x, self._value_hover_x), max(x, self._value_hover_x)
+                if gx1 - gx0 > 1.0:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(255, 255, 255, 42))
+                    p.drawRoundedRect(QRectF(gx0, cy - h / 2.0, gx1 - gx0, h), h / 2.0, h / 2.0)
+                p.setPen(QPen(QColor(0, 0, 0, 120), 1.0))
+                p.setBrush(QColor(255, 255, 255, 235))
+                p.drawEllipse(QPointF(self._value_hover_x, cy), 3.0, 3.0)
+                p.setPen(Qt.NoPen)
+
+            if self.isEnabled() and (self._hover or self.isSliderDown()):
                 p.setBrush(QColor(0, 0, 0, 70))
                 p.drawEllipse(QPointF(x, cy + 0.6), 7.5, 7.5)
                 p.setBrush(QColor("#ffffff"))

@@ -43,8 +43,9 @@ class VolumeOverlayController(QObject):
         self.panel: QWidget
         self.caption: QLabel
         self.percent: QLabel
-        self._timeline_opacity: QGraphicsOpacityEffect
-        self._volume_opacity: QGraphicsOpacityEffect
+        self._timeline: QWidget | None = None
+        self._timeline_opacity: QGraphicsOpacityEffect | None = None
+        self._volume_opacity: QGraphicsOpacityEffect | None = None
         self._volume_animation: QVariantAnimation
         self._volume_hold: QTimer
         self._volume_watch: QTimer
@@ -109,10 +110,7 @@ class VolumeOverlayController(QObject):
         wrap_lay.addStretch(1)
         stack.addWidget(self.wrap)
 
-        self._timeline_opacity = QGraphicsOpacityEffect(timeline)
-        self._volume_opacity = QGraphicsOpacityEffect(self.wrap)
-        timeline.setGraphicsEffect(self._timeline_opacity)
-        self.wrap.setGraphicsEffect(self._volume_opacity)
+        self._timeline = timeline
         self._volume_alpha = 0.0
         self._volume_animation = QVariantAnimation(self)
         self._volume_animation.setEasingCurve(QEasingCurve.InOutQuad)
@@ -243,9 +241,33 @@ class VolumeOverlayController(QObject):
 
     def _set_volume_alpha(self, alpha: float) -> None:
         self._volume_alpha = alpha
-        # Надписи времени и громкости не должны проступать друг сквозь друга.
-        self._timeline_opacity.setOpacity(max(0.0, 1.0 - 4.0 * alpha))
-        self._volume_opacity.setOpacity(max(0.0, (alpha - 0.25) / 0.75))
+        timeline = self._timeline
+        if alpha <= 0.0:
+            # В покое снимаем оба QGraphicsOpacityEffect, чтобы полоса перемотки рисовалась напрямую.
+            if timeline is not None and self._timeline_opacity is not None:
+                timeline.setGraphicsEffect(None)
+                self._timeline_opacity = None
+            if self._volume_opacity is not None:
+                self.wrap.setGraphicsEffect(None)
+                self._volume_opacity = None
+            self.wrap.hide()
+            return
+        tl_alpha = max(0.0, 1.0 - 4.0 * alpha)
+        vol_alpha = max(0.0, (alpha - 0.25) / 0.75)
+        if timeline is not None:
+            if self._timeline_opacity is None:
+                self._timeline_opacity = QGraphicsOpacityEffect(timeline)
+                timeline.setGraphicsEffect(self._timeline_opacity)
+            self._timeline_opacity.setOpacity(tl_alpha)
+        if vol_alpha >= 1.0:
+            if self._volume_opacity is not None:
+                self.wrap.setGraphicsEffect(None)
+                self._volume_opacity = None
+        else:
+            if self._volume_opacity is None:
+                self._volume_opacity = QGraphicsOpacityEffect(self.wrap)
+                self.wrap.setGraphicsEffect(self._volume_opacity)
+            self._volume_opacity.setOpacity(vol_alpha)
         if alpha > 0.25 and self.wrap.isHidden():
             self.wrap.show()
             self.wrap.raise_()

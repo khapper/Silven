@@ -138,9 +138,11 @@ class Thumbnailer(QObject):
             expected_gen = self._active_gen
             if self._stop or (expected_gen is not None and self._generation != expected_gen):
                 return None
-        cmd = [self.ffmpeg, "-v", "error", "-nostdin", "-ss", f"{seconds:.3f}", "-i", path,
-               "-frames:v", "1", "-vf", f"scale={THUMB_WIDTH}:-2", "-f", "image2pipe",
-               "-c:v", "png", "-"]
+        cmd = [self.ffmpeg, "-v", "error", "-nostdin", "-threads", "1",
+               "-skip_loop_filter", "all", "-flags2", "+fast",
+               "-ss", f"{seconds:.3f}", "-i", path,
+               "-an", "-sn", "-dn", "-frames:v", "1", "-vf", f"scale={THUMB_WIDTH}:-2",
+               "-f", "image2pipe", "-c:v", "png", "-"]
         flags = 0x08000000 if sys.platform == "win32" else 0  # без окна консоли
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

@@ -147,6 +147,7 @@ class AudioTagWriter(QObject):
         resume, self._resume = self._resume, None
         if refreshed is not None and path is not None:
             self.host.playlist.update_tags(path, refreshed)
+            self.host.queue_panel.invalidate_thumb(path)
             self.host.sync_queue_sidebar()
             self.host.saved_playlists.on_tags_updated()
         if path is not None and self.host.current_path == path:

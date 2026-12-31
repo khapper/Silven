@@ -742,6 +742,8 @@ class QueueEdgeButton(QToolButton):
         self._sync_reveal()
 
     def set_cover_hovered(self, hovered: bool):
+        if self._cover_hovered == hovered:
+            return
         self._cover_hovered = hovered
         self._sync_reveal()
 

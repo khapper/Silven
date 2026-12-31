@@ -479,6 +479,13 @@ class PhotoView(QWidget):
         )
 
     @property
+    def comparing_original(self) -> bool:
+        return self.interaction.is_comparing_original()
+
+    def set_compare_original(self, active: bool) -> None:
+        self.interaction.set_compare_original(active)
+
+    @property
     def active_tool(self) -> str:
         return self._editor.tool if self._editor is not None else "view"
 

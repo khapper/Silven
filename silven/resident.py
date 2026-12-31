@@ -495,7 +495,7 @@ class ResidentHost(QObject):
             if not self._audio_app.has_tracks():
                 self._audio_app.restore_playlist()
             if not self._audio_app.has_tracks():
-                self._audio_app.open_dialog()
+                self._audio_app.open_empty()
             elif self._audio_app.window is not None:
                 self._bring_to_front(self._audio_app.window)
         timer.mark("window_show")

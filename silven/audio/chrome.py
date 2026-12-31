@@ -171,6 +171,10 @@ class AudioChromeController:
     def set_queue_open(self, opened: bool) -> None:
         opened = bool(opened)
         changed = opened != self._queue_open
+        if changed and not opened and self.queue_width_timer.isActive():
+            # Сохраняем отложенную ручную правку до смены флага открытия.
+            self.queue_width_timer.stop()
+            self.persist_queue_width()
         self._queue_open = opened
         settings = self.host.qsettings()
         settings.setValue("audio_queue_open", opened)
@@ -195,71 +199,90 @@ class AudioChromeController:
                 )
             return
 
-        if not opened and self.host.queue_panel.isVisible():
-            self.persist_queue_width()
         self.host.playback.persist_queue_state()
+        panel = self.host.queue_panel
+        if not changed:
+            return
 
-        sizes = self.host.splitter.sizes()
-        cur_qw = (
-            sizes[1]
-            if (len(sizes) >= 2 and self.host.queue_panel.isVisible() and sizes[1] > 0)
-            else self.queue_width()
-        )
-        if not changed and self.host.queue_panel.isVisible() == opened:
+        if not opened:
+            self.sync_splitter_handle()
+            self._finish_queue_close()
             return
 
         if self.host.isMaximized() or self.host.isFullScreen():
-            self.host.queue_panel.setVisible(opened)
-            self.host.setMinimumSize(*self.min_window_size(opened))
-            if opened:
-                self.restore_splitter_sizes()
+            panel.show()
+            self.host.splitter.refresh()
+            self.host.setMinimumSize(*self.min_window_size(True))
+            self.restore_splitter_sizes()
             self.host.track_meta.refresh_track_labels()
             self.host.update()
-            return
+        else:
+            self._open_windowed_queue(hw)
 
+    def _open_windowed_queue(self, hw: int) -> None:
         w = self.host.as_widget()
         pane = self.host.player_pane
-        locked_pane = False
         w.setUpdatesEnabled(False)
         try:
-            if opened:
-                cur_g = QRect(self.host.geometry())
-                cur_pw = max(self.host.PLAYER_MIN_WIDTH, pane.width() if pane.width() > 0 else cur_g.width())
-                qw = max(self.host.queue_panel.minimumWidth(), self.queue_width())
-                scr = self.host.screen() or QApplication.primaryScreen()
-                avail = scr.availableGeometry() if scr is not None else QRect(0, 0, 1920, 1080)
-                new_w = max(self.host.FULL_MIN_SIZE[0], min(avail.width(), cur_pw + hw + qw))
-                nx = max(avail.left(), min(cur_g.x(), avail.right() + 1 - new_w))
-                # Фиксируем ширину player_pane на время resize, чтобы сплиттер не растягивал обложку на всё окно до show() очереди.
-                pane.setFixedWidth(cur_pw)
-                locked_pane = True
-                # Сначала меняем размер окна, потом поднимаем minimumSize — иначе Qt делает два SetWindowPos подряд.
-                if nx == cur_g.x():
-                    self.host.resize(new_w, cur_g.height())
-                else:
-                    self.host.setGeometry(nx, cur_g.y(), new_w, cur_g.height())
-                self.host.setMinimumSize(*self.min_window_size(True))
-                self.host.queue_panel.show()
-                actual_qw = max(self.host.queue_panel.minimumWidth(), min(qw, new_w - hw - self.host.PLAYER_MIN_WIDTH))
-                self.host.splitter.setSizes([new_w - hw - actual_qw, actual_qw])
-                self.sync_splitter_handle()
-            else:
-                cur_g = QRect(self.host.geometry())
-                drop_w = hw + max(self.host.queue_panel.minimumWidth(), cur_qw)
-                new_w = max(self.host.PLAYER_MIN_WIDTH, cur_g.width() - drop_w)
-                self.host.setMinimumSize(*self.min_window_size(False))
-                self.host.queue_panel.hide()
+            cur_g = QRect(self.host.geometry())
+            cur_pw = max(self.host.PLAYER_MIN_WIDTH, pane.width() if pane.width() > 0 else cur_g.width())
+            qw = max(self.host.queue_panel.minimumWidth(), self.queue_width())
+            scr = self.host.screen() or QApplication.primaryScreen()
+            avail = scr.availableGeometry() if scr is not None else QRect(0, 0, 1920, 1080)
+            new_w = max(self.host.FULL_MIN_SIZE[0], min(avail.width(), cur_pw + hw + qw))
+            nx = max(avail.left(), min(cur_g.x(), avail.right() + 1 - new_w))
+            # Фиксируем ширину player_pane на время resize, чтобы сплиттер не растягивал обложку на всё окно до show() очереди.
+            pane.setFixedWidth(cur_pw)
+            # Сначала меняем размер окна, потом поднимаем minimumSize — иначе Qt делает два SetWindowPos подряд.
+            if nx == cur_g.x():
                 self.host.resize(new_w, cur_g.height())
+            else:
+                self.host.setGeometry(nx, cur_g.y(), new_w, cur_g.height())
+            self.host.setMinimumSize(*self.min_window_size(True))
+            self.host.queue_panel.show()
+            # До следующего цикла событий Qt может включать ширину ещё скрытой
+            # ручки в ширину очереди, в том числе при немедленном входе в мини.
+            self.host.splitter.refresh()
+            actual_qw = max(self.host.queue_panel.minimumWidth(), min(qw, new_w - hw - self.host.PLAYER_MIN_WIDTH))
+            self.host.splitter.setSizes([new_w - hw - actual_qw, actual_qw])
+            self.sync_splitter_handle()
             lay = w.layout()
             if lay is not None:
                 lay.activate()
             self.host.track_meta.refresh_track_labels()
         finally:
-            if locked_pane:
+            pane.setMinimumWidth(self.host.PLAYER_MIN_WIDTH)
+            pane.setMaximumWidth(16777215)
+            w.setUpdatesEnabled(True)
+        w.repaint()
+
+    def _finish_queue_close(self) -> None:
+        if self._queue_open or self.host.is_mini_mode():
+            return
+        # Режим окна и ширина могли измениться за время анимации.
+        w = self.host.as_widget()
+        pane = self.host.player_pane
+        windowed = not (self.host.isMaximized() or self.host.isFullScreen())
+        width = max(self.host.PLAYER_MIN_WIDTH, pane.width())
+        w.setUpdatesEnabled(False)
+        try:
+            if windowed:
+                pane.setFixedWidth(width)
+            self.host.setMinimumSize(*self.min_window_size(False))
+            self.host.queue_panel.hide()
+            self.host.splitter.refresh()
+            if windowed:
+                self.host.resize(width, self.host.height())
+            lay = w.layout()
+            if lay is not None:
+                lay.activate()
+            self.host.track_meta.refresh_track_labels()
+        finally:
+            if windowed:
                 pane.setMinimumWidth(self.host.PLAYER_MIN_WIDTH)
                 pane.setMaximumWidth(16777215)
             w.setUpdatesEnabled(True)
-        w.repaint()
+        w.update()
 
     def restore_splitter_sizes(self) -> None:
         if not hasattr(self.host, "splitter") or self.host.is_mini_mode() or not self._queue_open:

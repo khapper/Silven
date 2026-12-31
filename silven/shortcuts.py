@@ -141,7 +141,9 @@ PHOTO_ACTIONS = [
     Action("redo", "Redo edit", "Editing & layers", ("Ctrl+y", "Ctrl+Shift+z"), True),
     Action("paste_layer", "Paste image as Layer 2", "Editing & layers", ("Ctrl+v",)),
     Action("undo", "Undo edit", "Editing & layers", ("Ctrl+z",), True),
+    Action("compare_original", "Before / After (hold)", "Editing & layers", ("\\",)),
     Action("save_copy", "Save a copy", "Editing & layers", ("Ctrl+s",)),
+    Action("export_copy", "Export copy… (resize / compress)", "Editing & layers", ("Ctrl+Shift+s",)),
     # --- Window & files ---
     Action("pure_mode", "Picture-only mode", "Window & files", ("ENTER",)),
     Action("fullscreen", "Full screen", "Window & files", ("f", "F11")),
@@ -150,6 +152,7 @@ PHOTO_ACTIONS = [
     Action("open", "Open files…", "Window & files", ("Ctrl+o",)),
     Action("delete_file", "Move photo to Recycle Bin", "Window & files", ("DEL",)),
     Action("settings", "Settings", "Window & files", ("Ctrl+,",)),
+    Action("photo_info", "Photo info / EXIF", "Window & files", ("F3",)),
     Action("help", "Keyboard shortcuts", "Window & files", ("F1", "h")),
     Action("close", "Close photo", "Window & files", ("Ctrl+w", "q", "Ctrl+q")),
 ]
@@ -199,7 +202,7 @@ _NAMES = {
     "ALT": "Alt", "CTRL": "Ctrl", "SHIFT": "Shift",
 }
 
-HOLD_ACTIONS = {"magnetic_lasso_straight", "quick_eyedropper"}
+HOLD_ACTIONS = {"magnetic_lasso_straight", "quick_eyedropper", "compare_original"}
 
 
 def display(key: str) -> str:

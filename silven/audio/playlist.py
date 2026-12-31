@@ -511,6 +511,9 @@ class AudioPlaylist:
 
     def update_tags(self, path: Path, tags: AudioTags) -> None:
         """Принять свежие теги и отменить ожидающий результат чтения текущего трека."""
+        prev = self.tag_cache.get(path)
+        if tags.duration <= 0.0 and prev is not None and prev.duration > 0.0:
+            tags.duration = prev.duration
         if path == self.current_path:
             self._queued_request_id += 1
             # Полную обложку в кэше держим только для текущего трека.
@@ -525,25 +528,29 @@ class AudioPlaylist:
         *,
         on_loaded: Callable[..., None] | None = None,
         transform: Callable[[AudioTags], Any] | None = None,
+        known_tags: AudioTags | None = None,
     ) -> Future:
         """Прочитать полные теги и обложку текущего трека в фоне, освободив старые полные обложки.
 
+        После правки ``known_tags`` позволяет подготовить обложку без повторного чтения файла.
         Необязательный ``transform(tags)`` выполняется в том же фоновом потоке (например,
         для декодирования QImage и расчёта акцентного цвета без нагрузки на GUI-поток).
         """
         self._queued_request_id += 1
         req_id = self._queued_request_id
-        ff = find_ffmpeg(self._lib_dir)
+        ff = find_ffmpeg(self._lib_dir) if known_tags is None else None
 
         def worker() -> tuple[AudioTags, Any]:
             if self._closing or req_id != self._queued_request_id:
                 return AudioTags(), None
-            disk = self.disk_tags
-            generation = disk.manager.generation("tags") if disk else 0
-            stamp = signature(path) if disk else None
-            tags = read_audio_tags(path, ffmpeg=ff)
-            if disk and stamp:
-                disk.save([(path, stamp, tags)], generation, full=True)
+            tags = known_tags
+            if tags is None:
+                disk = self.disk_tags
+                generation = disk.manager.generation("tags") if disk else 0
+                stamp = signature(path) if disk else None
+                tags = read_audio_tags(path, ffmpeg=ff)
+                if disk and stamp:
+                    disk.save([(path, stamp, tags)], generation, full=True)
             if self._closing or req_id != self._queued_request_id:
                 return tags, None
             extra = transform(tags) if transform is not None else None
@@ -555,8 +562,9 @@ class AudioPlaylist:
             try:
                 tags, extra = done_fut.result()
             except Exception:
-                tags, extra = AudioTags(), None
-            self.update_tags(path, tags)
+                tags, extra = known_tags or AudioTags(), None
+            if known_tags is None:
+                self.update_tags(path, tags)
             if on_loaded is not None:
                 if transform is not None:
                     on_loaded(path, tags, extra)

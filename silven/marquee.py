@@ -15,15 +15,23 @@ MARQUEE_FPS_CHOICES = (24, 30, 40, 60)
 MARQUEE_DEFAULT_FPS = 40
 MARQUEE_INTERVAL_MS = 1000 // MARQUEE_DEFAULT_FPS
 MARQUEE_SPEED_PX_S = 24.0
+MARQUEE_SPEED_CHOICES = (("Slow", 18), ("Normal", 24), ("Fast", 32))
+_SHORT_OVERFLOW = 10.0
 MARQUEE_CUR_PAUSE_S = 1.4
-MARQUEE_HOVER_PAUSE_S = 0.45
+MARQUEE_HOVER_PAUSE_S = 0.35
 MARQUEE_GAP = "     •     "
 _EDGE_FADE_PX = 10.0
 _STRIP_CACHE_MAX = 32
+_STRIP_BUDGET = 30 * 1024 * 1024
+_BUFFER_BUDGET = 2 * 1024 * 1024
+_MAX_STRIP_BYTES = 8 * 1024 * 1024
+_MAX_TEXT_LENGTH = 2048
+_buffers: OrderedDict[tuple, QPixmap] = OrderedDict()
 _TEXT_WIDTH_CACHE_MAX = 512
-_strip_cache: OrderedDict[tuple, tuple[QPixmap, float, float]] = OrderedDict()
+_strip_cache: OrderedDict[tuple, QPixmap] = OrderedDict()
 _text_width_cache: OrderedDict[tuple, float] = OrderedDict()
-_marquee_fps: int = MARQUEE_DEFAULT_FPS
+_marquee_fps = 0
+_speed = MARQUEE_SPEED_PX_S
 _frame_now: float = 0.0
 
 
@@ -31,6 +39,8 @@ def measure_text_width(text: str, font: QFont) -> float:
     """Кэшированный horizontalAdvance(), чтобы не создавать QFontMetricsF на каждом кадре."""
     if not text:
         return 0.0
+    if len(text) > _MAX_TEXT_LENGTH + len(MARQUEE_GAP):
+        text = text[:_MAX_TEXT_LENGTH] + "…"
     key = (text, font.family(), font.pixelSize(), round(float(font.pointSizeF()), 2), int(font.weight()))
     hit = _text_width_cache.get(key)
     if hit is not None:
@@ -44,24 +54,29 @@ def measure_text_width(text: str, font: QFont) -> float:
 
 
 def set_marquee_fps(fps: int) -> int:
-    """Установить частоту обновления всех бегущих строк (20–60 fps) на лету."""
+    """Ноль означает автоматический выбор частоты по скорости и масштабу."""
     global _marquee_fps
     try:
-        clamped = max(20, min(60, int(fps)))
+        value = int(fps)
     except (TypeError, ValueError):
-        clamped = MARQUEE_DEFAULT_FPS
-    _marquee_fps = clamped
-    interval = max(10, 1000 // clamped)
-    if _shared_clock is not None:
-        try:
-            _shared_clock._timer.setInterval(interval)
-        except RuntimeError:
-            pass
-    return clamped
+        value = MARQUEE_DEFAULT_FPS
+    _marquee_fps = max(20, min(60, value)) if value else 0
+    return _marquee_fps
+
+
+def set_marquee_speed(speed: int) -> None:
+    global _speed
+    _speed = next((float(n) for _, n in MARQUEE_SPEED_CHOICES if speed == n), MARQUEE_SPEED_PX_S)
 
 
 def get_marquee_fps() -> int:
     return _marquee_fps
+
+
+def _auto_fps(refresh_rate: float) -> int:
+    # Частота экрана задаёт ритм кадров. Совпадающие позиции пропускаем уже
+    # при отрисовке, чтобы не терять плавность из-за округления времени.
+    return min(60, max(24, round(refresh_rate))) if refresh_rate > 0 else 60
 
 
 def _now_for_marquee() -> float:
@@ -74,15 +89,35 @@ class _MarqueeClock(QObject):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._handles: list[MarqueeTickHandle] = []
-        self._timer = QTimer(self, interval=max(10, 1000 // _marquee_fps))
+        self._deadline = 0.0
+        self._timer = QTimer(self, singleShot=True)
         self._timer.setTimerType(Qt.PreciseTimer)
         self._timer.timeout.connect(self._dispatch)
 
     def add(self, handle: MarqueeTickHandle) -> None:
         if handle not in self._handles:
             self._handles.append(handle)
-        if not self._timer.isActive():
-            self._timer.start()
+        if len(self._handles) == 1:
+            self._deadline = time.monotonic()
+            self._schedule()
+
+    def _schedule(self):
+        if not self._handles:
+            return
+        fps = _marquee_fps
+        if not fps:
+            for handle in self._handles:
+                screen = handle.surface.screen()
+                fps = max(fps, _auto_fps(screen.refreshRate() if screen else 60))
+                if fps == 60:
+                    break
+        # Считаем сроки от предыдущего кадра, не накапливая округление 16,67 до 16 мс.
+        now = time.monotonic()
+        period = 1.0 / fps
+        self._deadline += period
+        if self._deadline <= now:
+            self._deadline += (1 + math.floor((now - self._deadline) / period)) * period
+        self._timer.start(max(1, round((self._deadline - now) * 1000)))
 
     def remove(self, handle: MarqueeTickHandle) -> None:
         try:
@@ -106,6 +141,7 @@ class _MarqueeClock(QObject):
                     handle.stop()
         finally:
             _frame_now = 0.0
+            self._schedule()
 
 
 _shared_clock: _MarqueeClock | None = None
@@ -127,7 +163,8 @@ def _get_marquee_clock() -> _MarqueeClock:
 class MarqueeTickHandle:
     """Лёгкая обёртка над общим таймером бегущей строки с интерфейсом start/stop/isActive."""
 
-    def __init__(self, owner: QObject, callback) -> None:
+    def __init__(self, owner: QObject, callback, *, surface: QWidget) -> None:
+        self.surface = surface
         self._callback = callback
         self._active = False
         owner.destroyed.connect(self.stop)
@@ -150,14 +187,30 @@ class MarqueeTickHandle:
                     pass
 
 
+def _bytes(pm: QPixmap) -> int:
+    return pm.width() * pm.height() * pm.depth() // 8
+
+
+def _cycle_px(text: str, font: QFont, dpr: float) -> int:
+    return round(measure_text_width(text + MARQUEE_GAP, font) * dpr)
+
+
+def _can_scroll(text: str, font: QFont, text_w: float, dpr: float, height: int) -> bool:
+    # Не создаём гигантские растры для повреждённых или аномально длинных тегов.
+    if len(text) > _MAX_TEXT_LENGTH:
+        return False
+    width_px = _cycle_px(text, font, dpr) + math.ceil((text_w + 16) * dpr)
+    return width_px <= 32000 and width_px * math.ceil(height * dpr) * 4 <= _MAX_STRIP_BYTES
+
+
 def _cached_marquee_strip(
     text: str,
     font: QFont,
     color: QColor,
     dpr: float,
     height_px: int,
-) -> tuple[QPixmap, float, float]:
-    """Вернуть закэшированную DPR-полоску (QPixmap, cycle_w, text_w) для плавной прокрутки без перерастеризации."""
+) -> QPixmap:
+    """Растеризуем две копии текста только при первом запросе полосы."""
     key = (
         text,
         font.family(),
@@ -173,10 +226,9 @@ def _cached_marquee_strip(
         _strip_cache.move_to_end(key)
         return hit
 
-    fm = QFontMetricsF(font)
     full = text + MARQUEE_GAP
-    cycle_w = float(fm.horizontalAdvance(full))
-    text_w = float(fm.horizontalAdvance(text))
+    cycle_w = _cycle_px(text, font, dpr) / dpr
+    text_w = measure_text_width(text, font)
     logical_w = cycle_w + text_w + 16.0
     pm = QPixmap(max(1, int(round(logical_w * dpr))), max(1, int(round(height_px * dpr))))
     pm.setDevicePixelRatio(dpr)
@@ -185,31 +237,72 @@ def _cached_marquee_strip(
     sp.setRenderHint(QPainter.TextAntialiasing, True)
     sp.setFont(font)
     sp.setPen(color)
-    sp.drawText(QRectF(0.0, 0.0, logical_w, float(height_px)), Qt.AlignVCenter | Qt.AlignLeft, full + text)
+    # Обе копии имеют одинаковую раскладку и начинаются на целом физическом
+    # пикселе. На стыке нет смещения из-за дробной ширины или кернинга.
+    bounds = QRectF(0.0, 0.0, logical_w, float(height_px))
+    sp.drawText(bounds, Qt.AlignVCenter | Qt.AlignLeft, full)
+    sp.translate(cycle_w, 0.0)
+    sp.drawText(bounds, Qt.AlignVCenter | Qt.AlignLeft, full)
     sp.end()
 
-    val = (pm, cycle_w, text_w)
-    _strip_cache[key] = val
-    while len(_strip_cache) > _STRIP_CACHE_MAX:
-        _strip_cache.popitem(last=False)
-    return val
+    used = sum(_bytes(entry) for entry in _strip_cache.values()) + _bytes(pm)
+    while _strip_cache and (len(_strip_cache) >= _STRIP_CACHE_MAX or used > _STRIP_BUDGET):
+        _, old = _strip_cache.popitem(last=False)
+        used -= _bytes(old)
+    if not pm.isNull() and used <= _STRIP_BUDGET:
+        _strip_cache[key] = pm
+    return pm
 
 
-def _marquee_offset_px(cycle_w: float, t0: float, pause_s: float) -> float:
-    """Текущее смещение бегущей строки в логических пикселях с учётом паузы в начале цикла."""
-    if cycle_w <= 0.0:
+def _motion(distance: float, elapsed: float, pause: float, *, bounce: bool) -> float:
+    """Длинный текст идёт непрерывно. Короткий задерживается у обоих краёв."""
+    if distance <= 0:
         return 0.0
-    loop_s = pause_s + cycle_w / MARQUEE_SPEED_PX_S
-    elapsed = max(0.0, _now_for_marquee() - t0) % loop_s
-    return 0.0 if elapsed < pause_s else (elapsed - pause_s) * MARQUEE_SPEED_PX_S
+    elapsed = max(0.0, elapsed)
+    if not bounce:
+        return (max(0.0, elapsed - pause) * _speed) % distance
+    leg = pause + distance / _speed
+    phase = elapsed % (2 * leg)
+    returning = phase >= leg
+    t = phase - (leg if returning else 0.0)
+    x = max(0.0, t - pause) * _speed
+    return distance - x if returning else x
 
 
-def _draw_faded_slice(painter: QPainter, rf: QRectF, pm: QPixmap, src_x: float, dpr: float, fade_left: bool) -> None:
+def marquee_position(text: str, font: QFont, width: float, height: int, dpr: float,
+                      t0: float, pause: float) -> int | None:
+    """Общая позиция для проверки кадра и рисования, в физических пикселях."""
+    text_w = measure_text_width(text, font)
+    overflow = text_w - width
+    if width <= 4 or overflow <= 0.5 or not _can_scroll(text, font, text_w, dpr, height):
+        return None
+    bounce = overflow <= _SHORT_OVERFLOW
+    span = round(overflow * dpr) if bounce else _cycle_px(text, font, dpr)
+    pos = round(_motion(span / dpr, _now_for_marquee() - t0, pause, bounce=bounce) * dpr)
+    return pos if bounce or pos < span else 0
+
+
+def _slice_buffer(w: int, h: int, dpr: float) -> QPixmap:
+    # Вызовы paint идут последовательно в GUI-потоке. Буфер очищается перед каждым использованием.
+    key = (w, h, dpr)
+    if key in _buffers:
+        _buffers.move_to_end(key)
+        return _buffers[key]
+    buf = QPixmap(w, h)
+    buf.setDevicePixelRatio(dpr)
+    if _bytes(buf) <= _BUFFER_BUDGET:
+        used = sum(_bytes(pm) for pm in _buffers.values()) + _bytes(buf)
+        while _buffers and (len(_buffers) >= 16 or used > _BUFFER_BUDGET):
+            used -= _bytes(_buffers.popitem(last=False)[1])
+        _buffers[key] = buf
+    return buf
+
+
+def _draw_faded_slice(painter: QPainter, rf: QRectF, pm: QPixmap, src_x: float, dpr: float, fade_left: float, fade_right: float) -> None:
     """Отрисовать видимый срез бегущей строки с мягким затуханием по краям (работает на любом фоне)."""
     w_px = max(1, int(round(rf.width() * dpr)))
     h_px = max(1, int(round(rf.height() * dpr)))
-    buf = QPixmap(w_px, h_px)
-    buf.setDevicePixelRatio(dpr)
+    buf = _slice_buffer(w_px, h_px, dpr)
     buf.fill(Qt.transparent)
     bp = QPainter(buf)
     src = QRectF(src_x, 0.0, rf.width() * dpr, rf.height() * dpr)
@@ -218,13 +311,10 @@ def _draw_faded_slice(painter: QPainter, rf: QRectF, pm: QPixmap, src_x: float, 
     if fade_w >= 2.0:
         grad = QLinearGradient(0.0, 0.0, rf.width(), 0.0)
         frac = fade_w / rf.width()
-        if fade_left:
-            grad.setColorAt(0.0, QColor(0, 0, 0, 0))
-            grad.setColorAt(frac, QColor(0, 0, 0, 255))
-        else:
-            grad.setColorAt(0.0, QColor(0, 0, 0, 255))
-        grad.setColorAt(max(frac, 1.0 - frac), QColor(0, 0, 0, 255))
-        grad.setColorAt(1.0, QColor(0, 0, 0, 0))
+        grad.setColorAt(0.0, QColor(0, 0, 0, round(255 * (1 - fade_left))))
+        grad.setColorAt(frac, QColor(0, 0, 0, 255))
+        grad.setColorAt(1.0 - frac, QColor(0, 0, 0, 255))
+        grad.setColorAt(1.0, QColor(0, 0, 0, round(255 * (1 - fade_right))))
         bp.setCompositionMode(QPainter.CompositionMode_DestinationIn)
         bp.fillRect(QRectF(0.0, 0.0, rf.width(), rf.height()), grad)
     bp.end()
@@ -242,6 +332,7 @@ def draw_marquee_text(
     t0: float,
     pause_s: float,
     align_when_fit: Qt.AlignmentFlag = Qt.AlignLeft,
+    frame_x: int | None = None,
 ):
     """Отрисовать строку: статично, если влезает, либо плавной бегущей строкой из QPixmap-кэша."""
     rf = QRectF(rect)
@@ -249,27 +340,39 @@ def draw_marquee_text(
         return
     painter.save()
     painter.setClipRect(rf)
+    if len(text) > _MAX_TEXT_LENGTH:
+        text = text[:_MAX_TEXT_LENGTH] + "…"
+        animate = False
+    dpr = max(1.0, painter.device().devicePixelRatioF())
+    height_px = max(1, int(round(rf.height())))
     text_w = measure_text_width(text, font)
     if text_w <= rf.width() + 0.5:
         painter.setRenderHint(QPainter.TextAntialiasing, True)
         painter.setFont(font)
         painter.setPen(color)
         painter.drawText(rf, Qt.AlignVCenter | align_when_fit, text)
-    elif not animate:
+    elif not animate or not _can_scroll(text, font, text_w, dpr, height_px):
         painter.setRenderHint(QPainter.TextAntialiasing, True)
         painter.setFont(font)
         painter.setPen(color)
         elided = QFontMetricsF(font).elidedText(text, Qt.ElideRight, rf.width())
         painter.drawText(rf, Qt.AlignVCenter | Qt.AlignLeft, elided)
     else:
-        dev = painter.device()
-        dpr = max(1.0, float(dev.devicePixelRatioF())) if dev is not None else 1.0
-        height_px = max(1, int(round(rf.height())))
-        pm, cycle_w, _ = _cached_marquee_strip(text, font, color, dpr, height_px)
-        dx = _marquee_offset_px(cycle_w, t0, pause_s)
-        # Привязка к физическому пикселю DPR убирает чередование «резко/мыльно» на медленной прокрутке.
-        src_x = float(round(dx * dpr))
-        _draw_faded_slice(painter, rf, pm, src_x, dpr, fade_left=dx > 0.5)
+        pm = _cached_marquee_strip(text, font, color, dpr, height_px)
+        src_x = frame_x
+        if src_x is None:
+            src_x = marquee_position(text, font, rf.width(), height_px, dpr, t0, pause_s) or 0
+        # Привязка к физическому пикселю сохраняет чёткость тонких штрихов.
+        overflow = text_w - rf.width()
+        # Убираем затухание постепенно, без вспышки первой буквы на стыке.
+        edge = _EDGE_FADE_PX * dpr
+        if overflow <= _SHORT_OVERFLOW:
+            left = src_x
+            right = max(0, round(overflow * dpr) - src_x)
+        else:
+            left = min(src_x, max(0, _cycle_px(text, font, dpr) - src_x))
+            right = edge
+        _draw_faded_slice(painter, rf, pm, src_x, dpr, min(1.0, left / edge), min(1.0, right / edge))
     painter.restore()
 
 
@@ -298,7 +401,7 @@ class MarqueeLabel(QWidget):
         self._pause_s = float(pause_s)
         self._marquee_enabled = True
         self._t0 = time.monotonic()
-        self._last_src_x: float | None = None
+        self._last_src_x: int | None = None
 
         f = QFont(theme.UI_FAMILY)
         f.setPixelSize(font_px)
@@ -306,7 +409,7 @@ class MarqueeLabel(QWidget):
         f.setHintingPreference(QFont.PreferNoHinting)
         self.setFont(f)
 
-        self._timer = MarqueeTickHandle(self, self._tick)
+        self._timer = MarqueeTickHandle(self, self._tick, surface=self)
         self.setFixedHeight(max(math.ceil(QFontMetricsF(f).height()) + 2, 18))
 
     def text(self) -> str:
@@ -320,6 +423,11 @@ class MarqueeLabel(QWidget):
             self._last_src_x = None
             self.updateGeometry()
         self._sync_timer()
+        self.update()
+
+    def restart_scroll(self) -> None:
+        self._t0 = time.monotonic()
+        self._last_src_x = None
         self.update()
 
     def set_color(self, color: str | QColor) -> None:
@@ -351,7 +459,8 @@ class MarqueeLabel(QWidget):
     def _has_overflow(self) -> bool:
         if not self._text or self.width() <= 4:
             return False
-        return measure_text_width(self._text, self.font()) > float(self.width()) + 0.5
+        width = measure_text_width(self._text, self.font())
+        return width > self.width() + 0.5 and _can_scroll(self._text, self.font(), width, self.devicePixelRatioF(), self.height())
 
     def set_marquee_enabled(self, enabled: bool) -> None:
         self._marquee_enabled = bool(enabled)
@@ -363,10 +472,8 @@ class MarqueeLabel(QWidget):
         if self.window().isMinimized() or not self.isVisible():
             self._timer.stop()
             return
-        cycle_w = measure_text_width(self._text + MARQUEE_GAP, self.font())
-        dx = _marquee_offset_px(cycle_w, self._t0, self._pause_s)
-        dpr = max(1.0, float(self.devicePixelRatioF()))
-        src_x = float(round(dx * dpr))
+        src_x = marquee_position(self._text, self.font(), self.width(), self.height(),
+                                  self.devicePixelRatioF(), self._t0, self._pause_s)
         if src_x != self._last_src_x:
             self._last_src_x = src_x
             self.update()
@@ -407,5 +514,6 @@ class MarqueeLabel(QWidget):
             t0=self._t0,
             pause_s=self._pause_s,
             align_when_fit=self._align,
+            frame_x=self._last_src_x,
         )
         p.end()

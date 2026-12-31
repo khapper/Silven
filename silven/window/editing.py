@@ -38,7 +38,7 @@ from ..join import Insert
 from ..media import PHOTO_EXTS, VIDEO_AND_AUDIO_EXTS, find_ffmpeg, is_photo
 from ..paths import LIB_DIR
 from ..settings import SEGMENT_SPEEDS
-from ..preview import SeekStoryboard
+from ..preview import SeekPreviewPlayer
 from ..thumbs import Thumbnailer
 from ..widgets import (
     EditBar,
@@ -65,7 +65,7 @@ class EditController:
         self._edit_target: bool = False
         self._thumb_keys: dict[str, tuple] = {}
         self.thumbs: Thumbnailer | None = None
-        self.storyboard: SeekStoryboard | None = None
+        self.preview_player: SeekPreviewPlayer | None = None
         ctx = host if isinstance(host, QObject) else None
         self._thumb_timer = QTimer(ctx, singleShot=True, interval=120)
         self._thumb_timer.timeout.connect(self._request_thumbs)
@@ -105,8 +105,8 @@ class EditController:
         self._thumb_timer.stop()
         if self.thumbs is not None:
             self.thumbs.cancel_running()
-        if self.storyboard is not None:
-            self.storyboard.cancel_running()
+        if self.preview_player is not None:
+            self.preview_player.release_media()
 
     def ensure_thumbnails(self) -> Thumbnailer:
         """Кэш точных кадров для монтажных карточек."""
@@ -115,12 +115,18 @@ class EditController:
             self.thumbs.ffmpeg = find_ffmpeg(LIB_DIR)
         return self.thumbs
 
-    def ensure_storyboard(self) -> SeekStoryboard:
-        """Ленивая лента превью в ОЗУ + быстрый on-demand для полосы перемотки."""
-        if self.storyboard is None:
-            self.storyboard = SeekStoryboard(timer_ctx_of(self.host))
-            self.storyboard.ffmpeg = find_ffmpeg(LIB_DIR)
-        return self.storyboard
+    def ensure_preview_player(self, wid: int, *, hwdec: str = "auto-safe") -> SeekPreviewPlayer:
+        """Ленивый GPU-плеер libmpv для мгновенного превью на полосе перемотки."""
+        if self.preview_player is not None and self.preview_player.wid != int(wid):
+            self.preview_player.shutdown()
+            self.preview_player = None
+        if self.preview_player is None:
+            self.preview_player = SeekPreviewPlayer(wid, hwdec=hwdec, parent=timer_ctx_of(self.host))
+        return self.preview_player
+
+    def set_preview_hwdec(self, hwdec: str) -> None:
+        if self.preview_player is not None:
+            self.preview_player.set_hwdec(hwdec)
 
     def _build_edit(self) -> None:
         h = self.host
@@ -353,8 +359,8 @@ class EditController:
         self.cancel_thumbnails()
         if self.thumbs is not None:
             self.thumbs.clear()
-        if self.storyboard is not None:
-            self.storyboard.clear()
+        if self.preview_player is not None:
+            self.preview_player.unload()
         if self._edit is not None:
             for slot in ("in", "out", "crop"):
                 self._edit.set_thumb(slot, None)

@@ -313,10 +313,8 @@ class MiniPlayerBar(QWidget):
         for i, button in enumerate((self.min_btn, self.restore_btn, self.close_btn)):
             button.setParent(self._actions)
             button.move(2 + 28 * i, 0)
-        self._actions_opacity = QGraphicsOpacityEffect(self._actions)
-        self._actions.setGraphicsEffect(self._actions_opacity)
-        self._time_opacity = QGraphicsOpacityEffect(self.time_lbl)
-        self.time_lbl.setGraphicsEffect(self._time_opacity)
+        self._actions_opacity: QGraphicsOpacityEffect | None = None
+        self._time_opacity: QGraphicsOpacityEffect | None = None
         self._fade = QVariantAnimation(self)
         self._fade.setDuration(150)
         self._fade.setEasingCurve(QEasingCurve.Linear)
@@ -365,6 +363,35 @@ class MiniPlayerBar(QWidget):
     def _set_fade(self, value: float):
         # Не даём нажать на ещё невидимый крестик при быстром входе мыши.
         self._actions.setAttribute(Qt.WA_TransparentForMouseEvents, value < 0.5 or not self._hovered)
+        # Держим QGraphicsOpacityEffect только на время перехода, чтобы в покое текст и иконки были чёткими.
+        if value <= 0.0:
+            if self._actions_opacity is not None:
+                self._actions.setGraphicsEffect(None)
+                self._actions_opacity = None
+            if self._time_opacity is not None:
+                self.time_lbl.setGraphicsEffect(None)
+                self._time_opacity = None
+            self._actions.hide()
+            self.time_lbl.show()
+            return
+        if value >= 1.0:
+            if self._actions_opacity is not None:
+                self._actions.setGraphicsEffect(None)
+                self._actions_opacity = None
+            if self._time_opacity is not None:
+                self.time_lbl.setGraphicsEffect(None)
+                self._time_opacity = None
+            self.time_lbl.hide()
+            self._actions.show()
+            return
+        if self._actions_opacity is None:
+            self._actions_opacity = QGraphicsOpacityEffect(self._actions)
+            self._actions.setGraphicsEffect(self._actions_opacity)
+        if self._time_opacity is None:
+            self._time_opacity = QGraphicsOpacityEffect(self.time_lbl)
+            self.time_lbl.setGraphicsEffect(self._time_opacity)
+        self._actions.show()
+        self.time_lbl.show()
         self._actions_opacity.setOpacity(max(0.0, 2 * value - 1))
         self._time_opacity.setOpacity(max(0.0, 1 - 2 * value))
 

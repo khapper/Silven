@@ -246,6 +246,7 @@ class MainWindow(QMainWindow):
         ov.side_button.connect(lambda d: self.playback.seek_relative(10 * d))
         ov.files_dropped.connect(self._drop_paths)
         ov.hovered.connect(self.fullscreen.wake_mini_hud)
+        ov.resized.connect(self.fullscreen.sync_mini_overlays)
         self._overlay_timer = QTimer(self, singleShot=True, interval=0)
         self._overlay_timer.timeout.connect(self._sync_click_overlay)
         self.player.error.connect(self._on_error)
@@ -741,15 +742,25 @@ class MainWindow(QMainWindow):
             self._watch_end_jitter(value)
             self._apply_speed(value)
 
-    def _request_seek_preview(self, seconds: float):
+    def _request_seek_preview(self, seconds: float, exact: bool = False):
         if (self.idle or self._closing or not self.video_params or not self.duration
                 or not self.current_path or "://" in self.current_path or self.saving.swapping):
             return
-        worker = self.editing.ensure_storyboard()
-        if worker.ffmpeg:
-            # В точке EOF уже нет кадра. Оставляем запас на округление -ss до мс.
-            last = max(0.0, self.duration - self._frame() - 0.001)
-            self.bar.preview.load(worker, self.current_path, min(seconds, last), duration=self.duration)
+        engine = self.editing.ensure_preview_player(
+            self.bar.preview.surface_wid(),
+            hwdec=self.cfg.video_hwdec,
+        )
+        dims = self._oriented_dims(self.video_params)
+        # В точке EOF уже нет кадра. Оставляем запас на округление до мс.
+        last = max(0.0, self.duration - self._frame() - 0.001)
+        self.bar.preview.load(
+            engine,
+            self.current_path,
+            min(seconds, last),
+            duration=self.duration,
+            exact=exact,
+            dims=dims,
+        )
 
     def _on_duration(self, value):
         self.duration = value or 0.0
@@ -1382,6 +1393,7 @@ class MainWindow(QMainWindow):
         self._reload_bindings()
         self.player.osd_enabled = self.cfg.show_osd
         self.player.set_hwdec_pref(self.cfg.video_hwdec)
+        self.editing.set_preview_hwdec(self.cfg.video_hwdec)
         self.player.set_screenshots(self.cfg.screenshots_path(), self.cfg.screenshot_format)
         self.placeholder.set_background(self.cfg.background_path())
         self.placeholder.sync_animations()
@@ -1612,8 +1624,9 @@ class MainWindow(QMainWindow):
             self._picture_dialog.close()
         if self.editing.thumbs is not None:
             self.editing.thumbs.shutdown()
-        if self.editing.storyboard is not None:
-            self.editing.storyboard.shutdown()
+        if self.editing.preview_player is not None:
+            self.editing.preview_player.shutdown()
+        self.bar.preview.close()
         self.joining.shutdown_thumbnails()
         self.persist_playback_position()
         self.player.cmd("stop")

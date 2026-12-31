@@ -101,11 +101,15 @@ QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 QMessageBox {{ background: {t.SURFACE}; }}
 QMessageBox QLabel {{ color: {t.TEXT}; }}
 QCheckBox {{ color: {t.SECONDARY}; spacing: 8px; }}
+QCheckBox:disabled {{ color: {t.TERTIARY}; }}
 QCheckBox::indicator {{
     width: 16px; height: 16px; border-radius: 4px; background: {t.ELEVATED};
     border: 1px solid #48484a;
 }}
 QCheckBox::indicator:checked {{ background: {t.ACCENT}; border-color: {t.ACCENT}; }}
+QCheckBox::indicator:disabled {{ background: #222225; border-color: #343438; }}
+#SettingsDialog QCheckBox {{ color: {t.TEXT}; }}
+#SettingsDialog QCheckBox:disabled {{ color: {t.TERTIARY}; }}
 
 /* ---------- нижний блок ---------- */
 #Bottom {{ background: {t.PANEL}; border-top: 1px solid #000000; }}
@@ -435,6 +439,23 @@ QPushButton#KeyChip[state="capture"], #Card QPushButton#KeyChip[state="capture"]
 #SettingsDialog QLabel#ExportWarning[bad="true"] {{ color: {t.DANGER}; }}
 #SettingsDialog QLabel#RowHint[bad="true"] {{ color: {t.DANGER}; }}
 #SettingsDialog QLabel#RowLabel {{ color: {t.TEXT}; }}
+#SettingsDialog QLabel#InfoValue {{ color: {t.TEXT}; font-size: 12px; }}
+QFrame#ExportTabStrip QPushButton {{
+    background: transparent; border: none; padding: 0; min-height: 0;
+    color: {t.SECONDARY}; font-size: 13px; font-weight: 600;
+}}
+QFrame#ExportTabStrip QPushButton:hover {{ color: #ceced3; }}
+QFrame#ExportTabStrip QPushButton:checked {{ color: {t.TEXT}; }}
+QPushButton#LockAspectBtn {{
+    background: rgba(255, 255, 255, 0.045); border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 7px; padding: 0; min-height: 0;
+}}
+QPushButton#LockAspectBtn:hover {{
+    background: rgba(255, 255, 255, 0.09); border-color: rgba(255, 255, 255, 0.22);
+}}
+QPushButton#LockAspectBtn:checked {{
+    background: {_rgba(t.ACCENT, 0.22)}; border-color: {_rgba(t.ACCENT, 0.58)};
+}}
 QListWidget#JoinList {{ background: {t.SURFACE}; border: none; border-radius: 10px; padding: 4px; }}
 QListWidget#JoinList::item {{ border-radius: 8px; }}
 QListWidget#JoinList::item:selected {{ background: {t.ELEVATED}; }}

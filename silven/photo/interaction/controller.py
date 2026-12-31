@@ -38,6 +38,8 @@ class PhotoInteractionController:
         self.space_pan = False
         self._held_straight_keys: set[str] = set()
         self._held_pick_keys: set[str] = set()
+        self._held_compare_keys: set[str] = set()
+        self._compare_button_held = False
         self._quick_pick_dragging = False
         self._quick_pick_picked = False
         self._quick_pick_prev_color: QColor | None = None
@@ -98,6 +100,8 @@ class PhotoInteractionController:
         self.drag = None
         self._win_drag_origin = None
         self.space_pan = False
+        self._held_compare_keys.clear()
+        self._compare_button_held = False
         self.crop.reset_gesture()
         self.strokes.reset_gesture()
         self.transform.reset_gesture()
@@ -331,7 +335,8 @@ class PhotoInteractionController:
         bindings = self.host.photo_shortcut_bindings()
         if isinstance(bindings, dict) and action in bindings:
             return list(bindings[action])
-        return ["ALT"]
+        act = next((a for a in shortcuts.PHOTO_ACTIONS if a.id == action), None)
+        return list(act.default) if act is not None else []
 
     def _is_binding_held(self, bindings: list[str], held_keys: set[str], modifiers=None) -> bool:
         mods = QApplication.keyboardModifiers() if modifiers is None else modifiers
@@ -378,6 +383,32 @@ class PhotoInteractionController:
             self._held_pick_keys,
             modifiers,
         )
+
+    def _can_compare_original(self) -> bool:
+        h = self.host
+        if h.original.isNull() or not (h.has_edits or h.rotation):
+            return False
+        if h.annotations.is_text_edit_focused():
+            return False
+        return True
+
+    def is_comparing_original(self, modifiers=None) -> bool:
+        if not self._can_compare_original():
+            return False
+        if self._compare_button_held:
+            return True
+        return self._is_binding_held(
+            self._binding_list("compare_original"),
+            self._held_compare_keys,
+            modifiers,
+        )
+
+    def set_compare_original(self, active: bool) -> None:
+        want = bool(active) and self._can_compare_original()
+        if want == self._compare_button_held:
+            return
+        self._compare_button_held = want
+        self.host.update()
 
     def restore_tool_cursor(self) -> None:
         apply_tool_cursor(
@@ -785,6 +816,17 @@ class PhotoInteractionController:
 
     def key_press(self, e) -> bool:
         h = self.host
+        c_binds = self._binding_list("compare_original")
+        if c_binds and self._can_compare_original():
+            mod = modifier_name(e)
+            kn = key_name(e)
+            if (mod and mod in c_binds) or (kn and kn in c_binds):
+                if not e.isAutoRepeat():
+                    if kn and kn in c_binds:
+                        self._held_compare_keys.add(kn)
+                    h.update()
+                e.accept()
+                return True
         if h.active_tool == "magnetic_lasso" and not e.isAutoRepeat():
             binds = self._binding_list("magnetic_lasso_straight")
             mod = modifier_name(e)
@@ -818,11 +860,19 @@ class PhotoInteractionController:
         if not e.isAutoRepeat():
             binds = self._binding_list("magnetic_lasso_straight")
             pbinds = self._binding_list("quick_eyedropper")
+            cbinds = self._binding_list("compare_original")
             mod = modifier_name(e)
             kn = key_name(e)
+            was_compare = bool(self._held_compare_keys) or (mod is not None and mod in cbinds)
             if kn:
                 self._held_straight_keys.discard(kn)
                 self._held_pick_keys.discard(kn)
+                self._held_compare_keys.discard(kn)
+            if (mod and mod in cbinds) or (kn and kn in cbinds):
+                if was_compare:
+                    h.update()
+                    e.accept()
+                    return True
             if (mod in pbinds) or (kn in pbinds):
                 self._quick_pick_picked = False
                 self.restore_tool_cursor()
@@ -843,8 +893,13 @@ class PhotoInteractionController:
             self.finish_transform(cancel=True)
         self._held_straight_keys.clear()
         self._held_pick_keys.clear()
+        had_compare = bool(self._held_compare_keys) or self._compare_button_held
+        self._held_compare_keys.clear()
+        self._compare_button_held = False
         self._quick_pick_dragging = False
         regions = self.host.regions_if_created()
         if regions is not None:
             regions.set_manual_straight(False)
         self.end_space_pan()
+        if had_compare:
+            self.host.update()

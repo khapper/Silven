@@ -44,6 +44,7 @@ class ClickOverlay(QWidget):
     side_button = Signal(int)    # −1 «назад», +1 «вперёд»
     files_dropped = Signal(list)
     hovered = Signal()
+    resized = Signal()
 
     def __init__(self, owner: QWidget):
         super().__init__(
@@ -86,6 +87,7 @@ class ClickOverlay(QWidget):
         actions = self._video_actions()
         if actions is not None:
             actions.place_actions(self.width())
+        self.resized.emit()
 
     def _video_actions(self):
         if getattr(self._owner, "_system_frame", False):
@@ -94,6 +96,14 @@ class ClickOverlay(QWidget):
                 return actions
         return None
 
+    def _pip_child_under_mouse(self) -> bool:
+        if not getattr(self._owner, "video_mini_active", False):
+            return False
+        for child in self.children():
+            if isinstance(child, QWidget) and child.isVisible() and child.underMouse():
+                return True
+        return False
+
     def _sleep_cursor(self):
         actions = self._video_actions()
         if actions is not None and actions.isVisible():
@@ -101,6 +111,9 @@ class ClickOverlay(QWidget):
                 self._cursor_timer.start()
                 return
             actions.hide()
+        if self._pip_child_under_mouse():
+            self._cursor_timer.start()
+            return
         self.setCursor(Qt.BlankCursor)
 
     def _wake_cursor(self):
@@ -273,12 +286,34 @@ class BottomPanel(QWidget):
         # Плавающей панели размер задаём сами (_show_bar_temporarily); без явного
         # минимума Qt мог бы растянуть окно по устаревшей раскладке.
         self.setMinimumSize(1, 1) if on else self.setMinimumSize(0, 0)
+        if on:
+            self.setCursor(Qt.ArrowCursor)
+        else:
+            self.unsetCursor()
         set_prop(self, "hud", "true" if on else "false")
         # стили панелей внутри зависят от этого свойства — перечитываем их
         for w in [self, *self.findChildren(QWidget, "ControlBar"), *self.findChildren(QWidget, "EditBar")]:
             w.style().unpolish(w)
             w.style().polish(w)
             w.update()
+
+    def mousePressEvent(self, e):
+        if self.hud:
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if self.hud:
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        if self.hud:
+            e.accept()
+            return
+        super().mouseDoubleClickEvent(e)
 
 
 class HudWindow(QWidget):

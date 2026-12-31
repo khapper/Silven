@@ -32,7 +32,7 @@ from .constants import (
     _WM_WINDOWPOSCHANGED,
 )
 from .content import TitleBarContent
-from .drag import _queue_system_mouse_release
+from .drag import _queue_system_mouse_release, start_system_drag
 from .geometry import _signed_short, calc_hit_test
 from .native import (
     _strip_caption_on_stylechanging,
@@ -112,6 +112,8 @@ class WindowTitleController(QObject):
         self._overlay_anim: QVariantAnimation | None = None
         self._overlay_offset = 0
         self._overlay_layout_key: tuple | None = None
+        self._pip_host: QWidget | None = None
+        self._pip_bar: TitleBarContent | None = None
 
         self._poll_timer = QTimer(self, interval=70)
         self._poll_timer.timeout.connect(self._poll_cursor)
@@ -150,7 +152,79 @@ class WindowTitleController(QObject):
         self._suppressed = val
         self.sync_layout()
 
+    @property
+    def pip_bar(self) -> TitleBarContent | None:
+        """Встроенная шапка PiP внутри общего оверлея (None вне режима PiP)."""
+        return self._pip_bar if self._pip_host is not None else None
+
+    def attach_pip_bar(self, host: QWidget | None) -> TitleBarContent | None:
+        """Привязать шапку PiP как дочерний виджет общего оверлея (без отдельного TitleOverlay)."""
+        if host is None:
+            self._pip_host = None
+            if self._pip_bar is not None:
+                self._pip_bar.setGraphicsEffect(None)
+                self._pip_bar.hide()
+            return None
+        self._pip_host = host
+        self._poll_timer.stop()
+        self._hide_timer.stop()
+        self._hide_overlay_now()
+        if self._pip_bar is None:
+            self._pip_bar = TitleBarContent(
+                self.win,
+                floating=True,
+                highlight_active=self._highlight_active,
+                animations=self._animations,
+                marquee_enabled=self._marquee_enabled,
+                tooltips=self._tooltips,
+                on_drag=lambda: start_system_drag(self.win, source=self._pip_host),
+                on_pin=self._on_pin,
+                on_queue=self._on_queue,
+                on_mini=self._on_mini,
+                on_settings=self._on_settings,
+                parent=host,
+            )
+            if self._accent is not None:
+                self._pip_bar.set_accent(self._accent)
+            if self._system_frame:
+                self._pip_bar.use_actions()
+            self._pip_bar.setCursor(Qt.ArrowCursor)
+        elif self._pip_bar.parentWidget() is not host:
+            self._pip_bar.setParent(host)
+        self._pip_bar.setGraphicsEffect(None)
+        self._pip_bar.sync_from_target()
+        self._pip_bar.hide()
+        return self._pip_bar
+
+    def position_pip_bar(self, *, y_offset: int = 0) -> None:
+        """Разместить встроенную шапку PiP в локальных координатах общего оверлея."""
+        host = self._pip_host
+        bar = self._pip_bar
+        if host is None or bar is None or self.mode != MODE_PIP or self._suppressed or self.win.isMinimized() or self.win.isFullScreen():
+            return
+        hw = host.width()
+        if hw <= 0:
+            return
+        border = RESIZE_BORDER if (self.frameless_active and not self.win.isMaximized() and not self.win.isFullScreen()) else 0
+        inset = max(2, 8 - border)
+        if self._system_frame:
+            width = bar.width()
+            x = max(inset, hw - width - inset)
+        else:
+            width = max(1, hw - 2 * inset)
+            x = inset
+            bar.setMinimumWidth(1)
+            bar.setMaximumWidth(16777215)
+        y = inset + y_offset
+        rect = QRect(x, y, width, TITLEBAR_HEIGHT)
+        if bar.geometry() != rect:
+            bar.setGeometry(rect)
+        bar._adapt_floating_layout(width)
+        bar.raise_()
+
     def overlay_shown(self) -> bool:
+        if self._pip_host is not None:
+            return self._pip_bar is not None and self._pip_bar.isVisible()
         return self._overlay is not None and self._overlay.isVisible()
 
     def set_mode(self, mode: str) -> None:
@@ -167,16 +241,22 @@ class WindowTitleController(QObject):
         self.compact_bar.set_accent(color)
         if self._overlay is not None:
             self._overlay.bar.set_accent(color)
+        if self._pip_bar is not None:
+            self._pip_bar.set_accent(color)
 
     def restyle(self) -> None:
         self.compact_bar.restyle()
         if self._overlay is not None:
             self._overlay.bar.restyle()
+        if self._pip_bar is not None:
+            self._pip_bar.restyle()
 
     def sync_title(self) -> None:
         self.compact_bar.sync_from_target()
         if self._overlay is not None:
             self._overlay.bar.sync_from_target()
+        if self._pip_bar is not None:
+            self._pip_bar.sync_from_target()
 
     def compact_actions_wanted(self) -> bool:
         return self.mode == MODE_COMPACT and not self.win.isFullScreen() and not self._suppressed
@@ -188,6 +268,24 @@ class WindowTitleController(QObject):
         self.compact_bar.place_actions()
         self.compact_bar.setVisible(want_compact and (not self._system_frame or self._has_actions))
         self.sync_title()
+
+        if self._pip_host is not None:
+            self._poll_timer.stop()
+            self._hide_timer.stop()
+            self._hide_overlay_now()
+            if (
+                self.mode != MODE_PIP
+                or in_fs
+                or self._suppressed
+                or not self.win.isVisible()
+                or self.win.isMinimized()
+            ):
+                if self._pip_bar is not None:
+                    self._pip_bar.setGraphicsEffect(None)
+                    self._pip_bar.hide()
+            elif self._pip_bar is not None and self._pip_bar.isVisible():
+                self.position_pip_bar()
+            return
 
         if (
             self.mode == MODE_PIP
@@ -206,6 +304,10 @@ class WindowTitleController(QObject):
             self._hide_overlay_now()
 
     def raise_overlay_if_shown(self) -> None:
+        if self._pip_host is not None:
+            if self._pip_bar is not None and self._pip_bar.isVisible():
+                self._pip_bar.raise_()
+            return
         if self.overlay_shown() and self._overlay is not None:
             self._overlay.raise_()
 
@@ -228,17 +330,25 @@ class WindowTitleController(QObject):
                 self.compact_bar.sync_highlight()
                 if self._overlay is not None:
                     self._overlay.bar.sync_highlight()
+                if self._pip_bar is not None:
+                    self._pip_bar.sync_highlight()
             elif t == QEvent.Resize:
                 self.compact_bar.place_actions()
                 sync_maximized_margins(self.win)
-                if self.overlay_shown():
+                if self._pip_host is not None:
+                    if self._pip_bar is not None and self._pip_bar.isVisible():
+                        self.position_pip_bar()
+                elif self.overlay_shown():
                     self._position_overlay()
-            elif t == QEvent.Move and self.overlay_shown():
+            elif t == QEvent.Move and self._pip_host is None and self.overlay_shown():
                 self._position_overlay()
             elif t in (QEvent.Hide, QEvent.Close):
                 self._poll_timer.stop()
                 self._hide_timer.stop()
                 self._hide_overlay_now()
+                if self._pip_bar is not None:
+                    self._pip_bar.setGraphicsEffect(None)
+                    self._pip_bar.hide()
         return False
 
     def handle_native_event(self, event_type, message, *, restoring_maximized=False) -> tuple[bool, int]:
@@ -407,6 +517,11 @@ class WindowTitleController(QObject):
         trigger = QRect(tl.x(), tl.y(), w, TRIGGER_HEIGHT)
         if trigger.contains(pos):
             return True
+        if self._pip_host is not None:
+            if self._pip_bar is not None and self._pip_bar.isVisible():
+                bar_tl = self._pip_bar.mapToGlobal(QPoint(0, 0))
+                return QRect(bar_tl, self._pip_bar.size()).adjusted(0, -4, 0, 8).contains(pos)
+            return False
         if self.overlay_shown() and self._overlay is not None:
             return self._overlay.frameGeometry().adjusted(0, -4, 0, 8).contains(pos)
         return False
@@ -424,6 +539,15 @@ class WindowTitleController(QObject):
 
     def show_overlay(self, *, auto_hide: bool = True) -> None:
         if self._suppressed or self.mode != MODE_PIP or self.win.isFullScreen():
+            return
+        if self._pip_host is not None:
+            bar = self._pip_bar
+            if bar is not None:
+                bar.sync_from_target()
+                self.position_pip_bar()
+                bar.show()
+                bar.raise_()
+            self._hide_timer.stop()
             return
         ov = self._ensure_overlay()
         ov.bar.sync_from_target()
@@ -455,6 +579,11 @@ class WindowTitleController(QObject):
             self._hide_timer.stop()
 
     def hide_overlay(self, *, animate: bool = True) -> None:
+        if self._pip_host is not None:
+            if self._pip_bar is not None:
+                self._pip_bar.setGraphicsEffect(None)
+                self._pip_bar.hide()
+            return
         if not self.overlay_shown():
             return
         if animate and self._animations():

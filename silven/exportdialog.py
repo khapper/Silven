@@ -98,6 +98,7 @@ class ExportDialog(QDialog):
         self.win = win
         self.setObjectName("SettingsDialog")
         self.setWindowTitle("Custom export")
+        self.setWindowModality(Qt.WindowModal)
         self.resize(600, 760)
         cfg = win.cfg
         c = dict(win.export_state.custom or {})

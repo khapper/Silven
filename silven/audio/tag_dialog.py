@@ -210,6 +210,7 @@ class AudioTagDialog(QDialog):
             mode="compact",
             animations=animations_fn,
         )
+        self.setWindowModality(Qt.WindowModal)
         self._titlebar.compact_bar.min_btn.hide()
         self._titlebar.compact_bar.max_btn.hide()
         self._titlebar.compact_bar._on_toggle_max = lambda: None

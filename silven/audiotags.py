@@ -942,7 +942,10 @@ def read_audio_tags(
 
     has_any_text = any((tags.title, tags.artist, tags.album, tags.date, tags.track, tags.genre))
     if ffmpeg and not has_any_text and (not include_cover or tags.cover_bytes is None):
+        fast_duration = tags.duration
         tags = _read_tags_via_ffmpeg(p, ffmpeg, include_cover=include_cover)
+        if tags.duration <= 0.0 and fast_duration > 0.0:
+            tags.duration = fast_duration
 
     if include_cover and include_folder_cover and tags.cover_bytes is None:
         cov = find_folder_cover(p)

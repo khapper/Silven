@@ -16,6 +16,7 @@ class BarAutohideController:
         parent = host.as_widget()
         self._placing_bar = False
         self._bar_offset = 0
+        self._bar_opacity = 1.0
         self.anim: QVariantAnimation | None = None
         self.opacity: QGraphicsOpacityEffect | None = None
         self._cursor_timer = QTimer(parent, singleShot=True, interval=1700)
@@ -90,6 +91,19 @@ class BarAutohideController:
         in_zone = fg.contains(pos) and pos.y() >= fg.bottom() - 80
         return over_bar or in_zone
 
+    def _ensure_opacity(self) -> QGraphicsOpacityEffect:
+        if self.opacity is None:
+            eff = QGraphicsOpacityEffect(self.host.bar)
+            eff.setOpacity(self._bar_opacity)
+            self.host.bar.setGraphicsEffect(eff)
+            self.opacity = eff
+        return self.opacity
+
+    def _clear_opacity(self) -> None:
+        if self.opacity is not None:
+            self.host.bar.setGraphicsEffect(None)
+            self.opacity = None
+
     def sync(self, *, initial: bool = False) -> None:
         h = self.host
         if h.is_empty_home():
@@ -97,6 +111,8 @@ class BarAutohideController:
             self._bar_hide_timer.stop()
             if self.anim is not None:
                 self.anim.stop()
+            self._bar_opacity = 1.0
+            self._clear_opacity()
             h.bar.hide()
             edit_bar = h.edit_bar_if_created()
             if edit_bar is not None:
@@ -109,15 +125,11 @@ class BarAutohideController:
             if self.anim is not None:
                 self.anim.stop()
             self._bar_offset = 0
-            if self.opacity is not None:
-                self.opacity.setOpacity(1.0)
+            self._bar_opacity = 1.0
+            self._clear_opacity()
             h.bar.setVisible(not h.is_pure_mode())
             self.place_bar()
             return
-        if self.opacity is None:
-            self.opacity = QGraphicsOpacityEffect(h.bar)
-            self.opacity.setOpacity(1.0)
-            h.bar.setGraphicsEffect(self.opacity)
         if h.isVisible() and not h.isMinimized() and not self._bar_poll.isActive():
             self._bar_poll.start()
         if self.bar_keep_open() or self.bar_wanted():
@@ -126,16 +138,14 @@ class BarAutohideController:
             if self.anim is not None:
                 self.anim.stop()
             self._bar_offset = 0
+            self._bar_opacity = 1.0
+            self._clear_opacity()
             h.bar.hide()
 
     def show_animated(self) -> None:
         h = self.host
         if not self.auto_bar() or h.is_pure_mode() or h.is_closing():
             return
-        if self.opacity is None:
-            self.opacity = QGraphicsOpacityEffect(h.bar)
-            self.opacity.setOpacity(1.0)
-            h.bar.setGraphicsEffect(self.opacity)
         hiding = (
             self.anim is not None
             and self.anim.state() == QVariantAnimation.Running
@@ -148,26 +158,27 @@ class BarAutohideController:
             if h.cfg.animations:
                 self._bar_offset = 16
                 self.place_bar()
-                self.opacity.setOpacity(0.0)
+                self._bar_opacity = 0.0
+                self._ensure_opacity().setOpacity(0.0)
                 h.bar.show()
                 self._animate_bar(True)
             else:
                 self._bar_offset = 0
                 self.place_bar()
-                self.opacity.setOpacity(1.0)
+                self._bar_opacity = 1.0
+                self._clear_opacity()
                 h.bar.show()
         self._bar_hide_timer.start()
 
     def _animate_bar(self, show: bool) -> None:
-        if self.opacity is None:
-            return
         if self.anim is None:
             self.anim = QVariantAnimation(self.host.as_widget())
             self.anim.valueChanged.connect(self._bar_step)
             self.anim.finished.connect(self._bar_done)
         a = self.anim
         a.stop()
-        a.setStartValue(float(self.opacity.opacity()))
+        self._ensure_opacity().setOpacity(self._bar_opacity)
+        a.setStartValue(float(self._bar_opacity))
         a.setEndValue(1.0 if show else 0.0)
         a.setDuration(200 if show else 160)
         a.setEasingCurve(QEasingCurve.OutCubic)
@@ -175,6 +186,7 @@ class BarAutohideController:
 
     def _bar_step(self, v) -> None:
         val = float(v)
+        self._bar_opacity = val
         if self.opacity is not None:
             self.opacity.setOpacity(val)
         if self.anim is not None and self.anim.endValue() == 1.0:
@@ -186,8 +198,8 @@ class BarAutohideController:
     def _bar_done(self) -> None:
         if self.anim is not None and self.anim.endValue() == 0.0:
             self.host.bar.hide()
-            if self.opacity is not None:
-                self.opacity.setOpacity(1.0)
+        self._bar_opacity = 1.0
+        self._clear_opacity()
         self._bar_offset = 0
         self.place_bar()
 
@@ -220,6 +232,8 @@ class BarAutohideController:
         if h.cfg.animations and h.bar.isVisible():
             self._animate_bar(False)
         else:
+            self._bar_opacity = 1.0
+            self._clear_opacity()
             h.bar.hide()
 
     def stop_all(self) -> None:

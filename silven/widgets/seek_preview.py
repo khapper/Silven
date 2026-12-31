@@ -1,156 +1,234 @@
-"""Превью над временем таймлайна, в том числе поверх нативного окна mpv."""
+"""Превью над временем таймлайна с прямым GPU-рендером libmpv поверх нативного окна."""
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath
+from typing import Protocol
+
+from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QWidget
 
-from ..preview import SeekStoryboard, storyboard_step
+from ..preview import PREVIEW_MAX_SIZE, SEEK_THROTTLE_MS, ZOOM_EXACT_DELAY_MS
+
+
+class _PreviewEngine(Protocol):
+    frame_ready: Signal
+    video_size_ready: Signal
+
+    def seek_preview(self, path: str, seconds: float, *, exact: bool = False) -> None: ...
+    def schedule_idle_unload(self, delay_ms: int | None = None) -> None: ...
+    def cancel_idle_unload(self) -> None: ...
+    def unload(self, *, wait_idle: bool = False) -> None: ...
+
+
+class _PreviewSurface(QWidget):
+    """Нативный child-виджет, в HWND которого напрямую рендерит libmpv."""
+
+    wid_changed = Signal(int)
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_NativeWindow)
+        self.setAttribute(Qt.WA_DontCreateNativeAncestors)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setAutoFillBackground(True)
+        pal = self.palette()
+        pal.setColor(self.backgroundRole(), QColor("#101116"))
+        self.setPalette(pal)
+
+    def event(self, event):
+        if event.type() == QEvent.WinIdChange:
+            try:
+                self.wid_changed.emit(int(self.winId()))
+            except RuntimeError:
+                pass
+        return super().event(event)
 
 
 class SeekPreview(QWidget):
-    requested = Signal(float)
+    """Плавающее окно превью кадра над полосой перемотки."""
+
+    # (секунды, нужен ли точный кадр вместо keyframe)
+    requested = Signal(float, bool)
 
     def __init__(self, bar: QWidget):
-        super().__init__(bar, Qt.ToolTip | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint
-                         | Qt.WindowDoesNotAcceptFocus | Qt.WindowTransparentForInput)
+        # parent=None: переезд ControlBar в HudWindow/ClickOverlay (полный экран / PiP)
+        # не пересоздаёт HWND окна превью и не ломает привязанный wid libmpv.
+        super().__init__(
+            None,
+            Qt.ToolTip | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint
+            | Qt.WindowDoesNotAcceptFocus | Qt.WindowTransparentForInput
+            | Qt.WindowStaysOnTopHint,
+        )
         self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self._bar = bar
-        self._timer = QTimer(self, singleShot=True)
-        self._timer.timeout.connect(self._request)
-        self._worker: SeekStoryboard | None = None
+        bar.destroyed.connect(self.close)
+
+        self._surface = _PreviewSurface(self)
+        self._surface.setGeometry(1, 1, 190, 106)
+
+        self._seek_timer = QTimer(self, singleShot=True)
+        self._seek_timer.setInterval(SEEK_THROTTLE_MS)
+        self._seek_timer.timeout.connect(self._emit_keyframe_request)
+
+        self._exact_timer = QTimer(self, singleShot=True)
+        self._exact_timer.setInterval(ZOOM_EXACT_DELAY_MS)
+        self._exact_timer.timeout.connect(self._emit_exact_request)
+
+        self._engine: _PreviewEngine | None = None
         self._path = ""
         self._duration = 0.0
+        self._dims: tuple[int, int] | None = None
         self._view_span: float | None = None
         self._seconds: float | None = None
         self._shown_ts: float | None = None
+        self._exact_requested_for: float | None = None
         self._anchor = QPoint()
-        self._image = QImage()
+        self.resize(192, 108)
 
-    def set_view_span(self, span: float | None):
+    def surface_wid(self) -> int:
+        return int(self._surface.winId())
+
+    def set_view_span(self, span: float | None) -> None:
         self._view_span = span if (span is not None and span > 0) else None
 
-    def clear_source(self):
+    def clear_source(self) -> None:
         self.reset()
         self._path = ""
         self._duration = 0.0
-
-    def reset(self):
-        self._timer.stop()
-        self._seconds = None
+        self._dims = None
         self._shown_ts = None
-        self._image = QImage()
-        self.hide()
+        self._exact_requested_for = None
+        if self._engine is not None:
+            self._engine.unload()
 
-    def follow(self, anchor: QPoint, seconds: float):
+    def reset(self) -> None:
+        self._seek_timer.stop()
+        self._exact_timer.stop()
+        self._seconds = None
+        self._exact_requested_for = None
+        self.hide()
+        if self._engine is not None:
+            self._engine.schedule_idle_unload()
+
+    def follow(self, anchor: QPoint, seconds: float) -> None:
         self._anchor = anchor
         self._seconds = seconds
+        self._exact_requested_for = None
+        if self._engine is not None:
+            self._engine.cancel_idle_unload()
         if self.isVisible():
             self._place()
 
-        # Если лента/кэш уже знают кадр поблизости — показываем мгновенно, без скрытия окна.
-        if self._worker is not None and self._path:
-            hit = self._worker.nearest(self._path, seconds)
-            if hit is not None:
-                hit_ts, hit_img = hit
-                if (self._shown_ts is None or self._image.isNull()
-                        or abs(hit_ts - seconds) < abs(self._shown_ts - seconds) - 1e-4):
-                    self._show_frame(hit_ts, hit_img)
-                if abs(hit_ts - seconds) <= self._tolerance():
-                    self._timer.stop()
-                    self._worker.ensure_storyboard(self._path, self._duration)
-                    return
-
-        # Не блокируемся в ожидании старого запроса: таймер всегда перенацеливает hover.
-        if not self._timer.isActive():
-            self._timer.start(45 if self._image.isNull() else 25)
-
-    def _tolerance(self) -> float:
-        step = storyboard_step(self._duration) if self._duration > 0 else 1.0
-        tol = max(1.0, step * 0.75)
+        # В режиме зума при остановке мыши дотягиваем точный кадр через 150 мс.
         if self._view_span is not None:
-            tol = min(tol, max(0.35, self._view_span / 24.0))
-        return tol
+            self._exact_timer.start(ZOOM_EXACT_DELAY_MS)
+        else:
+            self._exact_timer.stop()
 
-    def _request(self):
+        if not self._seek_timer.isActive():
+            self._seek_timer.start(SEEK_THROTTLE_MS)
+
+    def _emit_keyframe_request(self) -> None:
         if self._seconds is not None and self._bar.isVisible():
-            self.requested.emit(self._seconds)
+            self.requested.emit(self._seconds, False)
 
-    def load(self, worker: SeekStoryboard, path: str, seconds: float, *, duration: float = 0.0):
-        if self._worker is not worker:
-            if self._worker is not None:
+    def _emit_exact_request(self) -> None:
+        if self._seconds is not None and self._bar.isVisible():
+            self._exact_requested_for = self._seconds
+            self.requested.emit(self._seconds, True)
+
+    def load(
+        self,
+        engine: _PreviewEngine,
+        path: str,
+        seconds: float,
+        *,
+        duration: float = 0.0,
+        exact: bool = False,
+        dims: tuple[int, int] | None = None,
+    ) -> None:
+        if self._engine is not engine:
+            if self._engine is not None:
                 for sig, slot in (
-                    (self._worker.frame_ready, self._on_frame_ready),
-                    (self._worker.storyboard_frame, self._on_storyboard_frame),
+                    (self._engine.frame_ready, self._on_frame_ready),
+                    (self._engine.video_size_ready, self._on_video_size_ready),
                 ):
                     try:
                         sig.disconnect(slot)
                     except (RuntimeError, TypeError):
                         pass
-            self._worker = worker
-            worker.frame_ready.connect(self._on_frame_ready)
-            worker.storyboard_frame.connect(self._on_storyboard_frame)
+            self._engine = engine
+            engine.frame_ready.connect(self._on_frame_ready)
+            engine.video_size_ready.connect(self._on_video_size_ready)
+
         if self._path != path:
             self._path = path
             self._shown_ts = None
-            self._image = QImage()
+            self._dims = None
+            self.hide()
         if duration > 0:
             self._duration = duration
-        worker.request_hover(path, seconds, self._duration)
+        if dims is not None and dims[0] > 0 and dims[1] > 0:
+            self._apply_dims(*dims)
+        engine.seek_preview(path, seconds, exact=exact)
 
-    @Slot(str, float, QImage)
-    def _on_frame_ready(self, path: str, seconds: float, image: QImage):
-        if self._seconds is None or path != self._path or not self._bar.isVisible():
+    def _apply_dims(self, w: int, h: int) -> None:
+        if w <= 0 or h <= 0:
             return
-        if image.isNull():
-            if self._image.isNull():
-                self.hide()
-            return
-        if (self._shown_ts is None or self._image.isNull()
-                or abs(seconds - self._seconds) <= abs(self._shown_ts - self._seconds) + 1e-3):
-            self._show_frame(seconds, image)
+        self._dims = (w, h)
+        max_w, max_h = PREVIEW_MAX_SIZE
+        target = QSize(w, h).scaled(QSize(max_w, max_h), Qt.KeepAspectRatio)
+        target = QSize(max(48, target.width()), max(36, target.height()))
+        if self.size() != target:
+            self.resize(target)
+        if self._seconds is not None:
+            self._place()
+
+    @Slot(str, int, int)
+    def _on_video_size_ready(self, path: str, w: int, h: int) -> None:
+        if path == self._path:
+            self._apply_dims(w, h)
 
     @Slot(str, float)
-    def _on_storyboard_frame(self, path: str, ts: float):
-        if (self._seconds is None or path != self._path
-                or not self._bar.isVisible() or self._worker is None):
+    def _on_frame_ready(self, path: str, pos: float) -> None:
+        if self._seconds is None or path != self._path or not self._bar.isVisible():
             return
-        if (self._shown_ts is None or self._image.isNull()
-                or abs(ts - self._seconds) < abs(self._shown_ts - self._seconds) - 1e-4):
-            hit = self._worker.nearest(path, self._seconds)
-            if hit is not None:
-                self._show_frame(*hit)
-
-    def _show_frame(self, ts: float, image: QImage):
-        if image.isNull() or not self._bar.isVisible():
-            return
-        self._shown_ts = ts
-        self._image = image
-        self.resize(image.size().scaled(QSize(192, 132), Qt.KeepAspectRatio))
+        self._shown_ts = pos
         self._place()
-        self.show()
+        if not self.isVisible():
+            self.show()
         self.update()
+        # На коротких клипах с одним keyframe: если пауза и keyframe сильно мимо — дотягиваем.
+        if (
+            self._view_span is None
+            and 0 < self._duration <= 15.0
+            and abs(pos - self._seconds) > 1.5
+            and self._exact_requested_for != self._seconds
+            and not self._exact_timer.isActive()
+        ):
+            self._exact_timer.start(ZOOM_EXACT_DELAY_MS)
 
-    def _place(self):
+    def _place(self) -> None:
         pt = self._bar.mapToGlobal(self._anchor)
-        screen = self._bar.screen().geometry()
+        scr = self._bar.screen()
+        if scr is None:
+            return
+        screen = scr.geometry()
         left = max(screen.left(), self._bar.mapToGlobal(QPoint()).x())
         right = min(screen.right() + 1, self._bar.mapToGlobal(QPoint(self._bar.width(), 0)).x())
         x = max(left, min(pt.x() - self.width() // 2, right - self.width()))
         self.move(x, max(screen.top(), pt.y() - self.height() - 4))
 
-    def paintEvent(self, event):
-        if self._image.isNull():
-            return
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        inner = self.rect().adjusted(1, 1, -1, -1)
+        if inner.width() > 0 and inner.height() > 0:
+            self._surface.setGeometry(inner)
+
+    def paintEvent(self, event) -> None:
         p = QPainter(self)
-        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
-        outline = QPainterPath()
-        outline.addRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 7, 7)
-        p.setClipPath(outline)
-        p.drawImage(self.rect(), self._image)
-        p.setClipping(False)
-        p.setPen(QColor(255, 255, 255, 105))
-        p.drawPath(outline)
+        p.fillRect(self.rect(), QColor(16, 17, 22))
+        p.setPen(QColor(255, 255, 255, 95))
+        p.drawRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5))
         p.end()

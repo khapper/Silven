@@ -181,6 +181,7 @@ class VideoQueueDialog(QDialog):
     def __init__(self, parent) -> None:
         super().__init__(parent)
         self.setWindowTitle("Video Queue")
+        self.setWindowModality(Qt.WindowModal)
         self.resize(740, 480)
         self.setMinimumSize(620, 400)
         self.host = parent

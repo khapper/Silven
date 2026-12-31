@@ -47,6 +47,7 @@ def __getattr__(name: str):
 def _pyinstaller_bundle_hints():  # pragma: no cover
     """Статические ссылки для PyInstaller: ленивый __getattr__ не виден анализатору."""
     from . import (  # noqa: F401
+        aurora,
         chrome,
         common,
         controller,
@@ -58,9 +59,14 @@ def _pyinstaller_bundle_hints():  # pragma: no cover
         playback,
         playlist,
         ports,
+        queue_delegate,
         queue_panel,
+        queue_widgets,
         saved_playlists,
         saved_playlists_bridge,
+        saved_playlists_store,
+        saved_playlists_widgets,
+        settings_io,
         tag_cache,
         tag_dialog,
         tag_writer,

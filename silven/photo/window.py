@@ -105,6 +105,7 @@ class PhotoWindow(QWidget):
         b.rotate.clicked.connect(lambda: self.view.rotate(90))
         b.crop.clicked.connect(self.view.start_crop)
         b.edit.clicked.connect(lambda: self.view.toggle_editor())
+        b.info.clicked.connect(self.open_info)
         b.fullscreen.clicked.connect(self.toggle_fullscreen)
 
         self.view.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -188,6 +189,7 @@ class PhotoWindow(QWidget):
         eb.remove_layer_clicked.connect(self.view.remove_overlay)
         eb.undo_clicked.connect(self.view.undo_edit)
         eb.redo_clicked.connect(self.view.redo_edit)
+        eb.compare_changed.connect(self.view.set_compare_original)
         eb.copy_clicked.connect(self.view.copy_image)
         eb.cut_clicked.connect(lambda: self.view.copy_image(cut=True))
         eb.contiguous_changed.connect(self.view.regions.set_contiguous)
@@ -196,6 +198,7 @@ class PhotoWindow(QWidget):
         eb.sample_all_layers_changed.connect(self.view.regions.set_sample_all_layers)
         eb.sample_size_changed.connect(self.view.regions.set_sample_size)
         eb.save_clicked.connect(lambda: self.save_copy(None))
+        eb.export_clicked.connect(self.export_copy)
         eb.close_clicked.connect(lambda: self.view.toggle_editor(False))
         eb.layout_changed.connect(self.bar_autohide.place_bar)
 
@@ -242,6 +245,9 @@ class PhotoWindow(QWidget):
     def save_copy(self, rect: QRect | None, *, open_saved: bool = True) -> bool:
         return self.file_ops.save_copy(rect, open_saved=open_saved)
 
+    def export_copy(self) -> bool:
+        return self.file_ops.export_copy()
+
     def has_photo_shortcut(self, token: str) -> bool:
         return self.menu_shortcuts.has_shortcut(token)
 
@@ -256,6 +262,36 @@ class PhotoWindow(QWidget):
 
     def show_keys(self) -> None:
         self.open_settings(keys=True)
+
+    def open_info(self) -> None:
+        """Открыть компактный инспектор информации о фото и EXIF (F3)."""
+        path = self.view.path
+        if path is None:
+            return
+        from ..photo_meta import read_photo_meta
+        from .common import has_transparent_pixels
+        from .info_dialog import PhotoInfoDialog
+
+        img = self.view.original if not self.view.original.isNull() else self.view.image
+        w = img.width() if not img.isNull() else 0
+        h = img.height() if not img.isNull() else 0
+        has_alpha: bool | None = None
+        if not img.isNull():
+            if not img.hasAlphaChannel():
+                has_alpha = False
+            elif w * h >= 2048 * 2048:
+                has_alpha = True
+            else:
+                has_alpha = bool(has_transparent_pixels(img))
+        meta = read_photo_meta(path, width=w, height=h, has_alpha=has_alpha)
+        dlg = PhotoInfoDialog(
+            meta,
+            self.cfg,
+            has_unsaved_edits=bool(self.view.has_edits or self.view.rotation),
+            parent=self.display_window(),
+        )
+        dlg.exec()
+        dlg.deleteLater()
 
     # --- настройки и внешний вид --------------------------------------------------
     def open_settings(self, *, keys: bool = False) -> None:
@@ -443,7 +479,18 @@ class PhotoWindow(QWidget):
                 has_selection=not v.regions.selection.isEmpty(),
                 has_pending_commit=v.has_pending_draw(),
             )
-            self.edit_bar.save_btn.setEnabled(bool(v.has_edits or v.rotation))
+            has_changes = bool(v.has_edits or v.rotation)
+            self.edit_bar.save_btn.setEnabled(has_changes)
+            self.edit_bar.compare_btn.setEnabled(has_changes)
+            c_keys = self.menu_shortcuts.bindings.get("compare_original", [])
+            if c_keys:
+                from .. import shortcuts as _sc
+
+                self.edit_bar.compare_btn.setToolTip(f"Before / After (hold {_sc.display(c_keys[0])})")
+            else:
+                self.edit_bar.compare_btn.setToolTip("Before / After (hold)")
+            if not has_changes:
+                v.set_compare_original(False)
             self.edit_bar.undo_btn.setEnabled(v.can_undo_edit())
             self.edit_bar.redo_btn.setEnabled(v.can_redo_edit())
         was_editing = self._was_editing
@@ -480,6 +527,7 @@ class PhotoWindow(QWidget):
             (self.bar.prev, wrap or v.index > 0),
             (self.bar.next, wrap or v.index < n - 1),
             (self.bar.last, v.index < n - 1),
+            (self.bar.info, v.path is not None),
         ):
             btn.setEnabled(ok)
 

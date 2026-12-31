@@ -59,6 +59,7 @@ class PhotoMenuController:
             "copy_merged": lambda: v.copy_image(merged=True),
             "cut_selection": lambda: v.copy_image(cut=True),
             "save_copy": lambda: fo.save_copy(None),
+            "export_copy": fo.export_copy,
             "pure_mode": dm.toggle_pure_mode,
             "fullscreen": dm.toggle_fullscreen,
             "exit_mode": lambda: dm.exit_pure_mode() if dm.is_pure_mode() else dm.exit_fullscreen(),
@@ -66,6 +67,7 @@ class PhotoMenuController:
             "open": lambda: h.viewer.open_dialog(h.as_widget()),
             "delete_file": fo.delete_current_photo,
             "settings": lambda: h.open_settings(),
+            "photo_info": h.open_info,
             "help": h.show_keys,
             "close": h.close,
         }
@@ -183,11 +185,15 @@ class PhotoMenuController:
             m.addAction("Copy File Path", lambda: QApplication.clipboard().setText(path))
         save = m.addAction(self._action_label("Save a Copy", "save_copy"), lambda: fo.save_copy(None))
         save.setEnabled(bool(v.rotation or v.has_edits))
+        exp = m.addAction(self._action_label("Export Copy…", "export_copy"), fo.export_copy)
+        exp.setEnabled(v.path is not None and not v.image.isNull())
         m.addSeparator()
 
         m.addAction(self._action_label("Open…", "open"), lambda: h.viewer.open_dialog(h.as_widget()))
         rev = m.addAction("Show in Explorer", fo.reveal_in_explorer)
         rev.setEnabled(v.path is not None)
+        info_act = m.addAction(self._action_label("Photo Info / EXIF", "photo_info"), h.open_info)
+        info_act.setEnabled(v.path is not None)
         m.addSeparator()
 
         m.addAction(self._action_label("Settings…", "settings"), lambda: h.open_settings())

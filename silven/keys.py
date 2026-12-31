@@ -17,7 +17,7 @@ _VK = {
     0x21: "PGUP", 0x22: "PGDWN", 0x23: "END", 0x24: "HOME",
     0x25: "LEFT", 0x26: "UP", 0x27: "RIGHT", 0x28: "DOWN", 0x2E: "DEL",
     0xBB: "=", 0xBC: ",", 0xBD: "-", 0xBE: ".", 0xBF: "/",
-    0xDB: "[", 0xDD: "]", 0x6B: "=", 0x6D: "-",
+    0xDB: "[", 0xDC: "\\", 0xDD: "]", 0xE2: "\\", 0x6B: "=", 0x6D: "-",
     **{0x70 + i: f"F{i + 1}" for i in range(12)},
 }
 
@@ -35,7 +35,7 @@ _QT = {
     _v(Qt.Key_Down): "DOWN", _v(Qt.Key_Delete): "DEL",
     _v(Qt.Key_Equal): "=", _v(Qt.Key_Plus): "=", _v(Qt.Key_Comma): ",",
     _v(Qt.Key_Minus): "-", _v(Qt.Key_Period): ".", _v(Qt.Key_Slash): "/",
-    _v(Qt.Key_BracketLeft): "[", _v(Qt.Key_BracketRight): "]",
+    _v(Qt.Key_BracketLeft): "[", _v(Qt.Key_Backslash): "\\", _v(Qt.Key_BracketRight): "]",
     **{_v(Qt.Key_F1) + i: f"F{i + 1}" for i in range(12)},
 }
 

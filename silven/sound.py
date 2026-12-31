@@ -8,13 +8,33 @@ REPLAY_GAIN = (("Off", "no"), ("ReplayGain", "track"))
 AUTO_AUDIO_DEVICE = "auto"
 
 
+def _probe_wasapi_devices():
+    """Весь жизненный цикл опроса WASAPI проходит в одном рабочем потоке."""
+    import mpv
+
+    probe = mpv.MPV(config=False, vo="null", idle=True, osc=False, load_scripts=False, ytdl=False)
+    try:
+        return probe.audio_device_list or []
+    finally:
+        probe.terminate()
+
+
 def audio_output_devices(player) -> list[tuple[str, str]]:
     """Вернуть доступные устройства вывода [(id, label)] для UI (auto + wasapi/* на Windows)."""
     out: list[tuple[str, str]] = [(AUTO_AUDIO_DEVICE, "System Default")]
     if player is None:
         return out
     try:
-        raw = player.get("audio-device-list", []) or []
+        if sys.platform == "win32" and getattr(player, "mpv", None) is not None:
+            # После чтения audio-device-list завершение libmpv может снять COM
+            # с потока Qt, ломая буфер обмена у остальных окон. Изолируем и
+            # запрос, и уничтожение временного экземпляра, не трогая плеер.
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="wasapi") as pool:
+                raw = pool.submit(_probe_wasapi_devices).result()
+        else:
+            raw = player.get("audio-device-list", []) or []
     except Exception:
         return out
     seen = {AUTO_AUDIO_DEVICE}
@@ -59,9 +79,9 @@ def apply_audio_output(
     if player is None:
         return True, False
     norm_id = str(device_id or AUTO_AUDIO_DEVICE).strip() or AUTO_AUDIO_DEVICE
-    devices = audio_output_devices(player)
-    available_ids = {dev_id for dev_id, _ in devices}
-    connected = norm_id == AUTO_AUDIO_DEVICE or norm_id in available_ids
+    connected = norm_id == AUTO_AUDIO_DEVICE or any(
+        dev_id == norm_id for dev_id, _ in audio_output_devices(player)
+    )
     target_id = norm_id if connected else AUTO_AUDIO_DEVICE
     target_excl = bool(exclusive) if sys.platform == "win32" else False
 
