@@ -24,7 +24,7 @@ Windows video, audio & photo player with quick editing (PySide6 + libmpv + FFmpe
   <tr>
     <td width="50%" align="center">
       <img src="media/video-player.jpg" alt="Video Player" />
-      <br /><sub>Video — Clean playback, frame stepping &amp; A–B loop</sub>
+      <br /><sub>Video — Clean playback, instant seek preview, frame stepping &amp; A–B loop</sub>
     </td>
     <td width="50%" align="center">
       <img src="media/video-mini.jpg" alt="Video Mini Player (PiP)" />
