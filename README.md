@@ -44,21 +44,27 @@ Windows video, audio & photo player with quick editing (PySide6 + libmpv + FFmpe
   <tr>
     <td width="50%" align="center">
       <img src="media/photo-editor.jpg" alt="Photo Editor" />
-      <br /><sub>Photo Editor — Translucent backdrop, brushes, shapes, text &amp; selection</sub>
+      <br /><sub>Photo Editor — Translucent backdrop, Magic Eraser, brushes, shapes, text &amp; selection</sub>
     </td>
-    <td width="50%" align="center">
-      <img src="media/audio-mini.png" alt="Audio Mini Player" width="320" />
-      <br /><sub>Audio Mini Player</sub>
-    </td>
-  </tr>
-  <tr>
     <td width="50%" align="center">
       <img src="media/photo-viewer.jpg" alt="Photo Viewer" />
       <br /><sub>Photo — Translucent backdrop, Picture-only mode, editor</sub>
     </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="media/photo-export.png" alt="Photo Export Copy" />
+      <br /><sub>Photo Export Copy — Resize, JPEG/WebP/PNG, target file size &amp; EXIF</sub>
+    </td>
     <td width="50%" align="center">
       <img src="media/tag-editor.png" alt="Audio Tags & Cover Editor" />
       <br /><sub>Lossless Audio Tags &amp; Cover Editor</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="media/audio-mini.png" alt="Audio Mini Player" width="320" />
+      <br /><sub>Audio Mini Player</sub>
     </td>
   </tr>
 </table>
